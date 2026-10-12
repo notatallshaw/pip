@@ -286,8 +286,9 @@ class ConfigurationCommand(Command):
             raise PipError("Internal Error.")
 
     def _determine_editor(self, options: Values) -> str:
-        if options.editor is not None:
-            return options.editor
+        editor: str | None = options.editor
+        if editor is not None:
+            return editor
         elif "VISUAL" in os.environ:
             return os.environ["VISUAL"]
         elif "EDITOR" in os.environ:
