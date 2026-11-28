@@ -1035,9 +1035,6 @@ class Factory:
             )
         return DistributionNotFound(f"No matching distribution found for {req_disp}")
 
-    def _has_any_candidates(self, project_name: str) -> bool:
-        return False
-
     def get_input_conflict_error(
         self, causes: Sequence[RequirementCause], constraints: dict[str, Constraint]
     ) -> InstallationError:
@@ -1142,20 +1139,18 @@ class Factory:
             constraint_text = f"{key}{constraints[key].format_for_error()}"
             msg += f"\n    The user requested (constraint) {constraint_text}"
 
-        # Check for causes that had no candidates
-        causes = set()
-        for req, _ in requirement_causes:
-            causes.add(req.name)
-
-        no_candidates = {c for c in causes if not self._has_any_candidates(c)}
-        if no_candidates:
-            msg = (
-                msg
-                + "\n\n"
-                + "Additionally, some packages in these conflicts have no "
-                + "matching distributions available for your environment:"
-                + "\n    "
-                + "\n    ".join(sorted(no_candidates))
+        # An empty finder listing says nothing about installed or explicit sources.
+        missing = {
+            req.project_name
+            for req, _ in requirement_causes
+            if self._finder.found_no_candidates(req.project_name)
+            and req.project_name not in self._installed_dists
+            and req.project_name not in self.observed_sources
+        }
+        if missing:
+            msg += (
+                "\n\npip found no matching distributions for these projects:\n    "
+                + "\n    ".join(sorted(missing))
             )
 
         msg = (
