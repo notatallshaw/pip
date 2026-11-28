@@ -20,7 +20,7 @@ InstallRequirementProvider = Callable[
 def format_yanked_warning(name: str, version: Version, link: Link) -> str:
     """Identify the selected file and give the index's reason for yanking it."""
     reason = link.yanked_reason or "no reason given"
-    return f"The selected file for {name} {version} was yanked: {reason}\nFile: {link}"
+    return f"Using a yanked file for {name} {version} ({link.filename}): {reason}"
 
 
 class BaseResolver:

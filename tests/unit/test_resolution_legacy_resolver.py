@@ -350,8 +350,7 @@ class TestYankedWarning:
         record = caplog.records[0]
         assert record.levelname == "WARNING"
         assert record.message == (
-            "The selected file for mypackage 3.0 was yanked: bad metadata #3\n"
-            "File: https://example.com/pkg-3.0.tar.gz"
+            "Using a yanked file for mypackage 3.0 (pkg-3.0.tar.gz): bad metadata #3"
         )
 
     @pytest.mark.parametrize(
@@ -391,7 +390,6 @@ class TestYankedWarning:
         record = caplog.records[0]
         assert record.levelname == "WARNING"
         expected_message = (
-            f"The selected file for mypackage 1.0 was yanked: {expected_reason}\n"
-            "File: https://example.com/pkg-1.0.tar.gz"
+            f"Using a yanked file for mypackage 1.0 (pkg-1.0.tar.gz): {expected_reason}"
         )
         assert record.message == expected_message

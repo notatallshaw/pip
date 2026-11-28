@@ -2704,7 +2704,7 @@ def test_install_yanked_file_and_print_warning(
         expect_stderr=True,
     )
     expected_warning = (
-        "The selected file for simple 3.0 was yanked: test reason message"
+        "Using a yanked file for simple 3.0 (simple-3.0.tar.gz): test reason message"
     )
     assert expected_warning in result.stderr, str(result)
     # Make sure a "yanked" release is installed

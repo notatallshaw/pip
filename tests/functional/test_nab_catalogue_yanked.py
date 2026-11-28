@@ -38,7 +38,10 @@ def test_transitive_pin_keeps_the_parent_without_a_restart(
         "--ignore-installed", "app", find_links=listing, allow_stderr_warning=True
     )
     assert not source_restart_positions(result.stdout)
-    assert "The selected file for dep 2.0 was yanked: withdrawn" in result.stderr
+    assert (
+        "Using a yanked file for dep 2.0 (dep-2.0-py2.py3-none-any.whl): withdrawn"
+        in result.stderr
+    )
     script.assert_installed(app="2.0", dep="2.0")
 
 
@@ -98,7 +101,7 @@ def test_only_exact_pins_admit_yanks_without_a_restart(
     assert not source_restart_positions(result.stdout)
     if allowed:
         script.assert_installed(dep="2.0")
-        assert "The selected file for dep 2.0 was yanked: withdrawn" in result.stderr
+        assert "Using a yanked file for dep 2.0" in result.stderr
     else:
         script.assert_not_installed("dep")
 
@@ -341,7 +344,7 @@ def test_live_file_can_downgrade_an_independently_requested_package(
     result = script.pip_install_local(*roots, find_links=listing)
 
     script.assert_installed(dep="1.0", tools="1")
-    assert "was yanked:" not in result.stderr
+    assert "Using a yanked file" not in result.stderr
 
 
 def test_yank_can_resolve_after_live_dependencies_fail(
@@ -353,7 +356,7 @@ def test_yank_can_resolve_after_live_dependencies_fail(
     )
 
     script.assert_installed(dep="1.0", tools="2")
-    assert "The selected file for dep 1.0 was yanked:" in result.stderr
+    assert "dep-1.0-2-py3-none-any.whl" in result.stderr
 
 
 def test_exact_pin_on_an_extra_uses_the_same_withdrawn_base(
@@ -401,7 +404,7 @@ def test_extra_can_use_a_yank_after_live_metadata_was_rejected(
     )
 
     script.assert_installed(dep="1.0", tools="2")
-    assert "The selected file for dep 1.0 was yanked:" in result.stderr
+    assert "dep-1.0-2-py3-none-any.whl" in result.stderr
 
 
 @pytest.mark.parametrize("final_dependencies", [None, ["missing==1"]])
