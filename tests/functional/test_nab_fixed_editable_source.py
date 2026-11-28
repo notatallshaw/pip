@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from tests.lib import PipTestEnvironment
+from tests.lib.resolver import source_restart_positions
 from tests.lib.wheel import make_wheel
 
 BACKEND = """from pathlib import Path
@@ -72,7 +73,7 @@ def test_matching_dependency_url_uses_the_fixed_source_mode(
         "--ignore-installed", *roots, find_links=script.scratch_path
     )
 
-    assert "Nab source-domain restart" not in result.stdout
+    assert not source_restart_positions(result.stdout)
     script.assert_installed(app="1", dep="1")
     script.pip("check")
     origin = script.site_packages_path / "dep-1.dist-info" / "direct_url.json"

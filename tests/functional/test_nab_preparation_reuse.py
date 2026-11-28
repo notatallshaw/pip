@@ -7,7 +7,11 @@ from tests.lib import (
     create_basic_sdist_for_package,
     create_basic_wheel_for_package,
 )
-from tests.lib.resolver import preparation_count, tracked_install
+from tests.lib.resolver import (
+    preparation_count,
+    source_restart_positions,
+    tracked_install,
+)
 from tests.lib.wheel import make_wheel
 
 
@@ -34,7 +38,8 @@ def test_fallback_reuses_prepared_wheels_and_accepts_url_dependencies(
     result = tracked_install(script, "app")
 
     script.assert_installed(app="1.0", dep="3.0")
-    assert "Nab source-domain restart" in result.stdout
+    assert "Found a new source for dep. Checking dependencies again." in result.stdout
+    assert "Nab catalogue success" not in result.stdout
     assert preparation_count(result.stdout, newer) == 1
     assert preparation_count(result.stdout, older) == 1
 
@@ -46,7 +51,7 @@ def test_unsatisfiable_catalogue_does_not_retry(
     create_basic_wheel_for_package(script, "dep", "1.0")
     result = tracked_install(script, "app", expect_error=True)
 
-    assert "Nab source-domain restart" not in result.stdout
+    assert not source_restart_positions(result.stdout)
     assert "No matching distribution found for dep>=2" in result.stdout + result.stderr
     assert preparation_count(result.stdout, app) == 1
 
@@ -87,7 +92,7 @@ def test_unread_url_does_not_retry_after_static_failure(
     )
 
     script.assert_not_installed("dep", "bridge")
-    assert "Nab source-domain restart" not in result.stdout
+    assert not source_restart_positions(result.stdout)
     assert "PREPARE bridge-1.0-" not in result.stdout
 
 
@@ -116,7 +121,7 @@ def test_explicit_root_url_discovery_reuses_prepared_metadata(
 
     script.assert_installed(app="1.0", dep="3.0")
     assert preparation_count(result.stdout, older) == 1
-    assert result.stdout.count("Nab source-domain restart:") == 1
+    assert len(source_restart_positions(result.stdout)) == 1
     script.pip("check")
 
 

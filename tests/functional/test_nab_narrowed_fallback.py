@@ -8,6 +8,7 @@ from tests.lib import (
     create_basic_sdist_for_package,
     create_basic_wheel_for_package,
 )
+from tests.lib.resolver import source_restart_positions
 from tests.lib.wheel import make_wheel
 
 
@@ -28,7 +29,7 @@ def test_known_dependency_url_uses_fixed_input_source(
         "app", dep, find_links=script.scratch_path, build_isolation=True
     )
 
-    assert "Nab source-domain restart" not in result.stdout
+    assert not source_restart_positions(result.stdout)
     script.assert_installed(app="1", dep="1")
 
 
@@ -91,7 +92,7 @@ def test_conflicting_input_sources_fail_without_native_solve(
     result = script.pip("install", "--no-index", first, second, expect_error=True)
 
     assert "ResolutionImpossible" in result.stderr
-    assert "Nab source-domain restart" not in result.stdout
+    assert not source_restart_positions(result.stdout)
 
 
 def test_contradictory_root_ranges_fail_without_native_solve(
@@ -252,7 +253,7 @@ def test_dependency_exclusion_rejects_invalid_metadata_without_fallback(
         allow_stderr_warning=True,
     )
 
-    assert "Nab source-domain restart" not in result.stdout
+    assert not source_restart_positions(result.stdout)
     script.assert_installed(app="2", bridge="1")
 
 
@@ -326,7 +327,7 @@ def test_rejected_source_constraint_does_not_restart_or_use_the_index(
         expect_error=required,
     )
 
-    assert "Nab source-domain restart" not in result.stdout
+    assert not source_restart_positions(result.stdout)
     script.assert_not_installed("dep")
     if required:
         assert "ResolutionImpossible" in result.stderr
@@ -359,7 +360,7 @@ def test_invalid_constrained_source_metadata_errors_without_a_restart(
         expect_error=True,
     )
 
-    assert "Nab source-domain restart" not in result.stdout
+    assert not source_restart_positions(result.stdout)
     assert "has invalid metadata" in result.stderr
     assert (
         result.stdout.replace("\\", "/").count(f"Processing ./direct/{rejected.name}")
@@ -387,7 +388,7 @@ def test_invalid_metadata_in_mandatory_url_closure_errors_without_a_restart(
 
     result = script.pip("install", "--no-index", app, expect_error=True)
 
-    assert "Nab source-domain restart" not in result.stdout
+    assert not source_restart_positions(result.stdout)
     assert "has invalid metadata" in result.stderr
     assert result.stdout.replace("\\", "/").count(f"Processing ./{dep.name}") == 1
     script.assert_not_installed("app", "dep")
@@ -427,7 +428,7 @@ def test_contextual_installed_iteration_skips_invalid_index_metadata(
         allow_stderr_warning=True,
     )
 
-    assert "Nab source-domain restart" in result.stdout
+    assert source_restart_positions(result.stdout)
     assert "Ignoring version 3 of app since it has invalid metadata" in result.stderr
     script.assert_installed(app="2", other="2", bridge="1", dep="1")
 
@@ -522,7 +523,7 @@ def test_impossible_mandatory_source_does_not_read_an_unrelated_url_parent(
         expect_error=True,
     )
 
-    assert "Nab source-domain restart" not in result.stdout
+    assert not source_restart_positions(result.stdout)
     assert "bridge-1-py3-none-any.whl" not in result.stdout
     assert "ResolutionImpossible" in result.stderr
     script.assert_not_installed("dep", "bridge")

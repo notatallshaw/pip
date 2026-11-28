@@ -350,17 +350,15 @@ class TestYankedWarning:
         record = caplog.records[0]
         assert record.levelname == "WARNING"
         assert record.message == (
-            "The candidate selected for download or install is a yanked "
-            "version: 'mypackage' candidate "
-            "(version 3.0 at https://example.com/pkg-3.0.tar.gz)\n"
-            "Reason for being yanked: bad metadata #3"
+            "The selected file for mypackage 3.0 was yanked: bad metadata #3\n"
+            "File: https://example.com/pkg-3.0.tar.gz"
         )
 
     @pytest.mark.parametrize(
         "yanked_reason, expected_reason",
         [
             # Test no reason given.
-            ("", "<none given>"),
+            ("", "no reason given"),
             # Test a unicode string with a non-ascii character.
             ("curly quote: \u2018", "curly quote: \u2018"),
         ],
@@ -393,9 +391,7 @@ class TestYankedWarning:
         record = caplog.records[0]
         assert record.levelname == "WARNING"
         expected_message = (
-            "The candidate selected for download or install is a yanked "
-            "version: 'mypackage' candidate "
-            "(version 1.0 at https://example.com/pkg-1.0.tar.gz)\n"
-            "Reason for being yanked: "
-        ) + expected_reason
+            f"The selected file for mypackage 1.0 was yanked: {expected_reason}\n"
+            "File: https://example.com/pkg-1.0.tar.gz"
+        )
         assert record.message == expected_message

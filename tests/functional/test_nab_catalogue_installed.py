@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 from tests.lib import PipTestEnvironment, TestData, create_basic_wheel_for_package
-from tests.lib.resolver import tracked_install
+from tests.lib.resolver import source_restart_positions, tracked_install
 from tests.lib.wheel import make_wheel
 
 
@@ -91,7 +91,7 @@ def test_catalogue_widening_preserves_installed_only_version(
         "--upgrade", "sample", "child==1", find_links=script.scratch_path
     )
 
-    assert "Nab source-domain restart" not in result.stdout
+    assert not source_restart_positions(result.stdout)
     script.assert_installed(sample="2", child="1")
 
 

@@ -13,6 +13,7 @@ from tests.lib import (
 )
 from tests.lib.resolver import (
     preparation_count,
+    source_restart_positions,
     tracked_install,
 )
 from tests.lib.wheel import make_wheel
@@ -56,7 +57,7 @@ def test_constrained_root_expands_its_mandatory_dependency_urls(
         options=("-c", str(constraints)),
     )
 
-    assert result.stdout.count("Nab source-domain restart:") == 2
+    assert len(source_restart_positions(result.stdout)) == 2
     for artifact in (app, dep, leaf):
         assert preparation_count(result.stdout, artifact) == 1
     script.assert_installed(app="1", dep="1", leaf="1")
@@ -131,7 +132,7 @@ def test_fixed_source_closure_follows_a_named_constrained_dependency(
 
     result = tracked_install(script, app, options=("-c", str(constraints)))
 
-    assert result.stdout.count("Nab source-domain restart:") == 1
+    assert len(source_restart_positions(result.stdout)) == 1
     for artifact in (app, dep, leaf):
         assert preparation_count(result.stdout, artifact) == 1
     script.assert_installed(app="1", dep="1", leaf="1")
@@ -209,7 +210,7 @@ def test_mandatory_url_closure_keeps_root_source_constraints(
         script, app, "dep", options=("-c", str(constraints)), expect_error=True
     )
 
-    assert "Nab source-domain restart" not in result.stdout
+    assert not source_restart_positions(result.stdout)
     assert preparation_count(result.stdout, other) == 0
     script.assert_not_installed("app", "dep")
 
@@ -307,7 +308,7 @@ def test_inactive_constrained_source_is_not_prepared(
         build_isolation=True,
     )
 
-    assert "Nab source-domain restart" not in result.stdout
+    assert not source_restart_positions(result.stdout)
     script.assert_installed(app="1")
     script.assert_not_installed("dep")
 
@@ -350,7 +351,7 @@ def test_conflicting_parent_url_cannot_replace_the_constrained_source(
         build_isolation=True,
     )
 
-    assert "Nab source-domain restart" not in result.stdout
+    assert not source_restart_positions(result.stdout)
     script.assert_installed(app="1", dep="1")
     script.pip("check")
     items = {
@@ -501,7 +502,7 @@ def test_constraint_hash_checks_the_source_of_a_cached_built_wheel(
         find_links=script.scratch_path,
     )
 
-    assert "Nab source-domain restart" not in result.stdout
+    assert not source_restart_positions(result.stdout)
     script.assert_installed(dep="1")
     script.pip("check")
 
@@ -530,7 +531,7 @@ def test_unconstrained_url_does_not_discard_a_working_newer_parent(
         build_isolation=True,
     )
 
-    assert result.stdout.count("Nab source-domain restart:") == 1
+    assert len(source_restart_positions(result.stdout)) == 1
     script.assert_installed(app="2", dep="3")
     script.pip("check")
 

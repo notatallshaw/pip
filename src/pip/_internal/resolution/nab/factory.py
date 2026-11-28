@@ -715,7 +715,7 @@ class Factory:
             self.observed_self_sources.add(key)
 
         self.source_epoch += 1
-        raise SourceDomainChanged("observed candidate source")
+        raise SourceDomainChanged(f"Found a new source for {candidate.project_name}")
 
     def _make_requirements_from_install_req(
         self,
@@ -968,8 +968,9 @@ class Factory:
             # Saying "version X is yanked" isn't entirely accurate.
             # https://github.com/pypa/pip/issues/11745#issuecomment-1402805842
             logger.critical(
-                "Ignored the following yanked versions: %s",
-                ", ".join(yanked_versions) or "none",
+                "Ignored yanked versions of %s: %s",
+                req.project_name,
+                ", ".join(yanked_versions),
             )
         if skipped_by_requires_python:
             logger.critical(

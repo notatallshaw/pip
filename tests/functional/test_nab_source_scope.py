@@ -12,6 +12,7 @@ from tests.lib import PipTestEnvironment, create_basic_wheel_for_package
 from tests.lib.resolver import (
     PREPARATION_RUNNER,
     preparation_count,
+    source_restart_positions,
     tracked_install,
 )
 from tests.lib.server import MockServer
@@ -230,11 +231,7 @@ def test_named_parent_uses_exact_url_child_without_index_query(
     assert any(request["PATH_INFO"] == "/simple/uri-parent/" for request in requests)
     assert not any(request["PATH_INFO"] == "/simple/uri-child/" for request in requests)
     lines = result.stdout.splitlines()
-    restarts = [
-        position
-        for position, line in enumerate(lines)
-        if line.startswith("Nab source-domain restart:")
-    ]
+    restarts = source_restart_positions(result.stdout)
     assert len(restarts) == (2 if reconsider else 1)
     assert preparation_count(result.stdout, older) == 1
     if reconsider:

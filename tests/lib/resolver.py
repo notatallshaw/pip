@@ -58,3 +58,12 @@ def tracked_install(
 def preparation_count(output: str, wheel: Path) -> int:
     """Count calls to the real LinkCandidate preparation method for one wheel."""
     return output.splitlines().count("PREPARE " + wheel.name)
+
+
+def source_restart_positions(output: str) -> list[int]:
+    """Locate dependency rechecks so tests can compare their count and order."""
+    return [
+        index
+        for index, line in enumerate(output.splitlines())
+        if line.startswith("Found a new source for ")
+    ]

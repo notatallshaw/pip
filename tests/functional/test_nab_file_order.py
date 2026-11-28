@@ -4,6 +4,7 @@ from tests.lib import (
     PipTestEnvironment,
     create_basic_wheel_for_package,
 )
+from tests.lib.resolver import source_restart_positions
 from tests.lib.wheel import make_wheel
 
 
@@ -45,7 +46,7 @@ def test_late_exact_version_text_uses_the_matching_artifact(
     )
 
     if contextual:
-        assert "Nab source-domain restart" in result.stdout
+        assert source_restart_positions(result.stdout)
     script.assert_installed(app="1")
     if required:
         script.assert_installed(other="2", dep="1.0")
@@ -104,7 +105,7 @@ def test_installed_version_text_does_not_satisfy_another_exact_text(
     )
 
     if contextual:
-        assert "Nab source-domain restart" in result.stdout
+        assert source_restart_positions(result.stdout)
     script.assert_installed(dep="1.0")
     script.pip("check")
 

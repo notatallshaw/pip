@@ -2703,7 +2703,9 @@ def test_install_yanked_file_and_print_warning(
         data.index_url("yanked"),
         expect_stderr=True,
     )
-    expected_warning = "Reason for being yanked: test reason message"
+    expected_warning = (
+        "The selected file for simple 3.0 was yanked: test reason message"
+    )
     assert expected_warning in result.stderr, str(result)
     # Make sure a "yanked" release is installed
     assert "Successfully installed simple-3.0\n" in result.stdout, str(result)
@@ -2732,7 +2734,7 @@ def test_yanked_version_missing_from_available_versions_error_message(
     )
     assert expected_warning in result.stderr, str(result)
     # and mentioned in a separate warning:
-    expected_warning = "Ignored the following yanked versions: 3.0"
+    expected_warning = "Ignored yanked versions of simple: 3.0"
     assert expected_warning in result.stderr, str(result)
 
 

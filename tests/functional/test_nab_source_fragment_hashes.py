@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from tests.lib import PipTestEnvironment
+from tests.lib.resolver import source_restart_positions
 from tests.lib.server import MockServer
 from tests.lib.wheel import make_wheel
 
@@ -131,7 +132,7 @@ def test_metadata_only_source_checks_a_different_parent_hash(
         if request["REQUEST_METHOD"] == "GET" and not request.get("HTTP_RANGE")
     ]
     assert len(whole_downloads) <= 1
-    assert "Nab source-domain restart" not in result.stdout
+    assert not source_restart_positions(result.stdout)
     if not correct_hash:
         assert "THESE PACKAGES DO NOT MATCH THE HASHES" in result.stderr
         assert "sha512" in result.stderr

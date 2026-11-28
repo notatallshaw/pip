@@ -7,6 +7,7 @@ import pytest
 from tests.lib import PipTestEnvironment, create_basic_wheel_for_package
 from tests.lib.resolver import (
     preparation_count,
+    source_restart_positions,
     tracked_install,
     yanked_listing,
 )
@@ -36,8 +37,8 @@ def test_transitive_pin_keeps_the_parent_without_a_restart(
     result = script.pip_install_local(
         "--ignore-installed", "app", find_links=listing, allow_stderr_warning=True
     )
-    assert "Nab source-domain restart" not in result.stdout
-    assert "yanked version" in result.stderr
+    assert not source_restart_positions(result.stdout)
+    assert "The selected file for dep 2.0 was yanked: withdrawn" in result.stderr
     script.assert_installed(app="2.0", dep="2.0")
 
 
@@ -94,10 +95,10 @@ def test_only_exact_pins_admit_yanks_without_a_restart(
         allow_stderr_warning=True,
     )
 
-    assert "Nab source-domain restart" not in result.stdout
+    assert not source_restart_positions(result.stdout)
     if allowed:
         script.assert_installed(dep="2.0")
-        assert "Reason for being yanked: withdrawn" in result.stderr
+        assert "The selected file for dep 2.0 was yanked: withdrawn" in result.stderr
     else:
         script.assert_not_installed("dep")
 
@@ -299,7 +300,7 @@ def test_live_file_preference_uses_known_sources(
         options=("--report", str(report)),
     )
 
-    assert "Nab source-domain restart" not in result.stdout
+    assert not source_restart_positions(result.stdout)
     reads = [
         line
         for line in result.stdout.splitlines()
@@ -340,7 +341,7 @@ def test_live_file_can_downgrade_an_independently_requested_package(
     result = script.pip_install_local(*roots, find_links=listing)
 
     script.assert_installed(dep="1.0", tools="1")
-    assert "yanked version" not in result.stderr
+    assert "was yanked:" not in result.stderr
 
 
 def test_yank_can_resolve_after_live_dependencies_fail(
@@ -352,7 +353,7 @@ def test_yank_can_resolve_after_live_dependencies_fail(
     )
 
     script.assert_installed(dep="1.0", tools="2")
-    assert "yanked version" in result.stderr
+    assert "The selected file for dep 1.0 was yanked:" in result.stderr
 
 
 def test_exact_pin_on_an_extra_uses_the_same_withdrawn_base(
@@ -400,7 +401,7 @@ def test_extra_can_use_a_yank_after_live_metadata_was_rejected(
     )
 
     script.assert_installed(dep="1.0", tools="2")
-    assert "yanked version" in result.stderr
+    assert "The selected file for dep 1.0 was yanked:" in result.stderr
 
 
 @pytest.mark.parametrize("final_dependencies", [None, ["missing==1"]])
@@ -416,7 +417,7 @@ def test_a_yanked_final_does_not_suppress_live_prerelease_fallback(
     listing = yanked_listing(script, packages)
     result = script.pip_install_local("dep", find_links=listing)
 
-    assert "Nab source-domain restart" not in result.stdout
+    assert not source_restart_positions(result.stdout)
     script.assert_installed(dep="1.0a1")
 
 

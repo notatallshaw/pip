@@ -25,7 +25,11 @@ from pip._internal.operations.prepare import RequirementPreparer
 from pip._internal.req.constructors import install_req_extend_extras
 from pip._internal.req.req_install import InstallRequirement
 from pip._internal.req.req_set import RequirementSet
-from pip._internal.resolution.base import BaseResolver, InstallRequirementProvider
+from pip._internal.resolution.base import (
+    BaseResolver,
+    InstallRequirementProvider,
+    format_yanked_warning,
+)
 from pip._internal.resolution.nab.base import (
     Candidate,
     Constraint,
@@ -157,7 +161,7 @@ class Resolver(BaseResolver):
                     remaining = catalogue.remaining_rounds
                     # Newly observed source choices need the full admission path.
                     try_live = False
-                    logger.info("Nab source-domain restart: %s", error)
+                    logger.info("%s. Checking dependencies again.", error)
                     continue
                 except IncompletePreferenceError as error:
                     raise InstallationError(
@@ -167,7 +171,6 @@ class Resolver(BaseResolver):
                     raise InstallationError(str(error)) from error
                 break
 
-        logger.info("Nab catalogue success")
         graph: DependencyGraph = {None: set(solution.roots)}
         graph.update((name, set()) for name in solution.candidates)
         for parent, child in solution.edges:
@@ -250,17 +253,11 @@ class Resolver(BaseResolver):
 
             link = candidate.source_link
             if link and link.is_yanked:
-                msg = (
-                    "The candidate selected for download or install is a "
-                    "yanked version: {name!r} candidate (version {version} "
-                    "at {link})\nReason for being yanked: {reason}"
-                ).format(
-                    name=candidate.name,
-                    version=candidate.version,
-                    link=link,
-                    reason=link.yanked_reason or "<none given>",
+                logger.warning(
+                    format_yanked_warning(
+                        candidate.project_name, candidate.version, link
+                    )
                 )
-                logger.warning(msg)
 
             req_set.add_named_requirement(ireq)
 
