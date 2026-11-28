@@ -92,7 +92,7 @@ Cache = dict[Link, CacheValueType]
 class CollectedRootRequirements(NamedTuple):
     requirements: list[Requirement]
     constraints: dict[str, Constraint]
-    user_requested: dict[str, int]
+    user_requested: frozenset[NormalizedName]
 
 
 class Factory:
@@ -724,68 +724,55 @@ class Factory:
         *,
         parent: Candidate | None = None,
     ) -> Iterator[Requirement]:
-        """
-        Returns requirement objects associated with the given InstallRequirement. In
-        most cases this will be a single object but the following special cases exist:
-            - the InstallRequirement has markers that do not apply -> result is empty
-            - the InstallRequirement has both a constraint (or link) and extras
-                -> result is split in two requirement objects: one with the constraint
-                (or link) and one with the extra. This allows centralized constraint
-                handling for the base, resulting in fewer candidate rejections.
-        """
-        fixed_candidate: LinkCandidate | EditableCandidate | None = None
-        new_source = False
-        if (
-            self.catalogue_only
-            and ireq.link is not None
-            and ireq.match_markers(requested_extras)
-        ):
-            conflict = self._catalogue_constraint_conflict(ireq)
-            if conflict is not None:
-                yield UnsatisfiableRequirement(conflict, source_requirement=ireq)
-                return
-
-            fixed_candidate = self._known_source_for_requirement(ireq, parent)
-            new_source = fixed_candidate is None
-
+        """Split extras from base requirements and bind active direct references."""
         if not ireq.match_markers(requested_extras):
             logger.info(
                 "Ignoring %s: markers '%s' don't match your environment",
                 ireq.name,
                 ireq.markers,
             )
-        elif not ireq.link:
+            return
+
+        link = ireq.link
+        if link is None:
             if ireq.extras and ireq.req is not None and ireq.req.specifier:
                 yield SpecifierWithoutExtrasRequirement(ireq)
             yield SpecifierRequirement(ireq)
-        else:
-            self._fail_if_link_is_unsupported_wheel(ireq.link)
-            cand = (
-                fixed_candidate
-                if fixed_candidate is not None
-                else self._make_base_candidate_from_link(
-                    ireq.link,
-                    template=install_req_drop_extras(ireq) if ireq.extras else ireq,
-                    name=canonicalize_name(ireq.name) if ireq.name else None,
-                    version=None,
-                )
-            )
-            if cand is not None and new_source:
-                self._record_observed_source(cand, ireq)
+            return
 
-            if cand is None:
+        candidate: BaseCandidate | None = None
+        if self.catalogue_only:
+            conflict = self._catalogue_constraint_conflict(ireq)
+            if conflict is not None:
+                yield UnsatisfiableRequirement(conflict, source_requirement=ireq)
+                return
+
+            candidate = self._known_source_for_requirement(ireq, parent)
+
+        self._fail_if_link_is_unsupported_wheel(link)
+        if candidate is None:
+            candidate = self._make_base_candidate_from_link(
+                link,
+                template=install_req_drop_extras(ireq) if ireq.extras else ireq,
+                name=canonicalize_name(ireq.name) if ireq.name else None,
+                version=None,
+            )
+            if candidate is None:
                 # An unnamed URL is a root input, so a build failure is immediate.
                 if not ireq.name:
-                    raise self._build_failures[ireq.link]
+                    raise self._build_failures[link]
+
                 yield UnsatisfiableRequirement(canonicalize_name(ireq.name))
-            else:
-                # require the base from the link
-                yield self.make_requirement_from_candidate(cand)
-                if ireq.extras:
-                    # require the extras on top of the base candidate
-                    yield self.make_requirement_from_candidate(
-                        self.make_extras_candidate(cand, frozenset(ireq.extras))
-                    )
+                return
+
+            if self.catalogue_only:
+                self._record_observed_source(candidate, ireq)
+
+        yield self.make_requirement_from_candidate(candidate)
+        if ireq.extras:
+            yield self.make_requirement_from_candidate(
+                self.make_extras_candidate(candidate, frozenset(ireq.extras))
+            )
 
     def _collect_constraints(
         self, root_ireqs: list[InstallRequirement]
@@ -833,25 +820,26 @@ class Factory:
     ) -> CollectedRootRequirements:
         constraints = self._collect_constraints(root_ireqs)
         self._set_input_options(root_ireqs, constraints)
-        collected = CollectedRootRequirements([], constraints, {})
-        for i, ireq in enumerate(root_ireqs):
-            if not ireq.constraint:
-                reqs = list(
-                    self._make_requirements_from_install_req(
-                        ireq,
-                        requested_extras=(),
-                    )
-                )
-                if not reqs:
-                    continue
-                template = reqs[0]
-                if ireq.user_supplied and template.name not in collected.user_requested:
-                    collected.user_requested[template.name] = i
-                collected.requirements.extend(reqs)
+
+        requirements: list[Requirement] = []
+        user_requested: set[NormalizedName] = set()
+        for ireq in root_ireqs:
+            if ireq.constraint:
+                continue
+
+            for req in self._make_requirements_from_install_req(
+                ireq, requested_extras=()
+            ):
+                requirements.append(req)
+                if ireq.user_supplied:
+                    user_requested.add(req.project_name)
+
         # Admit base constraints before their extras. The stable sort preserves
         # declaration order within each group for native failure diagnostics.
-        collected.requirements.sort(key=lambda r: r.name != r.project_name)
-        return collected
+        requirements.sort(key=lambda r: r.name != r.project_name)
+        return CollectedRootRequirements(
+            requirements, constraints, frozenset(user_requested)
+        )
 
     def make_requirement_from_candidate(
         self, candidate: Candidate

@@ -183,9 +183,9 @@ class PipCatalogue(PreparedVersionCatalogue[Candidate, CandidateData]):
         self.collected = collected
         self.upgrade_all = upgrade_strategy == "eager"
         self.upgrade_projects = (
-            {self.base_name(name) for name in collected.user_requested}
+            collected.user_requested
             if upgrade_strategy == "only-if-needed"
-            else set()
+            else frozenset()
         )
 
         self.native_candidates: dict[tuple[str, Version], NativeCandidate] = {}

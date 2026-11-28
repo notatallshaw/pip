@@ -265,8 +265,7 @@ class Resolver(BaseResolver):
             req_set.add_named_requirement(ireq)
 
         if self.only_dependencies:
-            for requested in collected.user_requested:
-                project_name = requested.partition("[")[0]
+            for project_name in collected.user_requested:
                 req_set.requirements.pop(project_name, None)
 
         return req_set
