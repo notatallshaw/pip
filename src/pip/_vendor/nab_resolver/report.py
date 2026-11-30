@@ -5,13 +5,14 @@ Reference: https://github.com/dart-lang/pub/blob/master/doc/solver.md#error-repo
 
 from __future__ import annotations
 
-__lazy_modules__ = ("nab_resolver.root",)
+__lazy_modules__ = ("nab_resolver.errors", "nab_resolver.root")
 
 from typing import TYPE_CHECKING, TypeAlias
 
+from .errors import ResolutionError
 from .proofs import dependency_terms
 from .root import ROOT
-from .types import IncompatibilityCause, Term
+from .types import IncompatibilityCause, SelfDependency, Term
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -38,9 +39,9 @@ def format_error(
     """Format a human-readable error from an incompatibility derivation tree.
 
     ``narrow`` maps ``(package, constraint)`` to a display constraint and is
-    applied to positive terms except on a ``NO_VERSIONS`` line, whose stored
-    range keeps the sentence true. Negative terms are not narrowed. Rendering
-    never mutates the derivation tree.
+    applied to positive terms except on lines describing unavailable versions,
+    where the stored range keeps the sentence true. Negative terms are not
+    narrowed. Rendering never mutates the derivation tree.
 
     When narrowing leaves a line ruling out versions its causes do not account
     for, the dropped range is stated once for that package.
@@ -50,9 +51,19 @@ def format_error(
     ``str`` is a debug repr passes its own. Rendering a constraint as the
     empty string drops it from the line along with its separating space.
     """
+    return str(explain_failure(root_incompatibility, narrow, format_range))
+
+
+def explain_failure(
+    root: Incompatibility[PackageType, VersionType],
+    narrow: _NarrowRange[PackageType, VersionType] | None,
+    format_range: _FormatRange[VersionType],
+) -> ResolutionError:
+    """Render the failure and retain the listing gaps stated in its derivation."""
     lines: list[str] = []
-    explain_incompatibility(root_incompatibility, lines, set(), narrow, format_range)
-    return "\n".join(lines) if lines else "Resolution impossible"
+    unavailable = _append_proof(root, lines, set(), narrow, format_range)
+    message = "\n".join(lines) if lines else "Resolution impossible"
+    return ResolutionError(message, root, unavailable_ranges=unavailable)
 
 
 # DEPENDENCY/ROOT clauses have two terms (parent + dependency); a
@@ -73,11 +84,20 @@ def explain_incompatibility(
     narrow: _NarrowRange[PackageType, VersionType] | None = None,
     format_range: _FormatRange[VersionType] = str,
 ) -> None:
-    """Walk the cause tree appending one explanatory line per node.
+    """Append one explanatory line per node in the proof."""
+    _append_proof(incompatibility, lines, visited_ids, narrow, format_range)
 
-    The walk is iterative: the tree gains a level per conflict, so a deeply
-    backtracked resolve overflows the recursion limit.
-    """
+
+def _append_proof(
+    incompatibility: Incompatibility[PackageType, VersionType],
+    lines: list[str],
+    visited_ids: set[int],
+    narrow: _NarrowRange[PackageType, VersionType] | None,
+    format_range: _FormatRange[VersionType],
+) -> dict[PackageType, RangeProtocol[VersionType]]:
+    """Append the proof iteratively and collect the listing gaps it states."""
+    unavailable: dict[PackageType, RangeProtocol[VersionType]] = {}
+
     # The flag marks a node whose children are already pushed: it renders after them.
     stack: list[tuple[Incompatibility[PackageType, VersionType], bool]] = [
         (incompatibility, False)
@@ -94,6 +114,7 @@ def explain_incompatibility(
             for package in needed.get(id(node), ()):
                 gap = unstated.pop(package, None)
                 if gap is not None:
+                    unavailable[package] = gap
                     subject = _with_range(str(package), format_range(gap))
                     lines.append(f"because no versions of {subject} are available")
             lines.append(_render_line(node, narrow, format_range))
@@ -112,6 +133,8 @@ def explain_incompatibility(
             if node.cause_left:
                 stack.append((node.cause_left, False))
 
+    return unavailable
+
 
 def _narrow_positive(
     term: Term[PackageType, VersionType], narrow: _NarrowRange[PackageType, VersionType]
@@ -119,26 +142,32 @@ def _narrow_positive(
     """Return ``term`` with a narrowed constraint when originally positive."""
     if not term.is_positive():
         return term
-    return Term(term.package, narrow(term.package, term.constraint), positive=True)
+
+    constraint = narrow(term.package, term.constraint)
+    if constraint is term.constraint:
+        return term
+    return Term(term.package, constraint, positive=True)
 
 
 def _shown_terms(
     incompatibility: Incompatibility[PackageType, VersionType],
     narrow: _NarrowRange[PackageType, VersionType],
+    changed: set[PackageType],
 ) -> dict[PackageType, Term[PackageType, VersionType]]:
-    """Return the terms of ``incompatibility`` as its line renders them.
-
-    The comparison runs on exactly what the reader sees, so a requirement is
-    read as printed, un-narrowed, the way the line states it.
-    """
-    if incompatibility.cause in {
+    """Index the displayed terms and record which packages were narrowed."""
+    if incompatibility.cause in (
         IncompatibilityCause.NO_VERSIONS,
         IncompatibilityCause.CONTEXTUAL_NO_VERSIONS,
-    }:
+    ):
         return {term.package: term for term in incompatibility.terms}
-    return {
-        term.package: _narrow_positive(term, narrow) for term in incompatibility.terms
-    }
+
+    shown = {}
+    for term in incompatibility.terms:
+        displayed = _narrow_positive(term, narrow)
+        if displayed is not term:
+            changed.add(term.package)
+        shown[term.package] = displayed
+    return shown
 
 
 def _satisfying(
@@ -226,15 +255,23 @@ def _narrowed_away(
     ):
         return []
 
+    changed: set[PackageType] = set()
+    shown_left = _shown_terms(left, narrow, changed)
+    shown_right = _shown_terms(right, narrow, changed)
+    shown_node = _shown_terms(incompatibility, narrow, changed)
+    if not changed:
+        return []
+
     raw_left = {term.package: term for term in left.terms}
     raw_right = {term.package: term for term in right.terms}
     raw_node = {term.package: term for term in incompatibility.terms}
-    shown_left = _shown_terms(left, narrow)
-    shown_right = _shown_terms(right, narrow)
-    shown_node = _shown_terms(incompatibility, narrow)
 
     found: list[tuple[PackageType, RangeProtocol[VersionType]]] = []
     for package in {**raw_left, **raw_right}:
+        # Identical inputs give the same shortfall before and after narrowing.
+        if package not in changed:
+            continue
+
         raw_gap = _shortfall(
             raw_node.get(package), raw_left.get(package), raw_right.get(package)
         )
@@ -270,18 +307,7 @@ def _render_line(
     attributed = dependency_terms(incompatibility, terms)
     if attributed is not None:
         parent, dep = attributed
-        plural = _is_full(parent)
-        # A negative dep term holds the parent's required range (negate to
-        # show it); a positive dep term holds a version the parent forbids.
-        if dep.is_positive():
-            verb = "are" if plural else "is"
-            return (
-                f"because {format_term(parent, format_range)} {verb} "
-                f"incompatible with {format_term(dep, format_range)}"
-            )
-        verb = "depend on" if plural else "depends on"
-        requirement = _format_requirement(dep.negate(), format_range)
-        return f"because {format_term(parent, format_range)} {verb} {requirement}"
+        return _render_dependency(incompatibility, parent, dep, narrow, format_range)
 
     if cause is IncompatibilityCause.ROOT and len(terms) == _ATTRIBUTION_CLAUSE_TERMS:
         _, dep = terms
@@ -303,6 +329,42 @@ def _render_line(
         return f"because the user constrained {subject}"
 
     return _render_prefix_line(cause, terms, format_range)
+
+
+def _render_dependency(
+    incompatibility: Incompatibility[PackageType, VersionType],
+    parent: Term[PackageType, VersionType],
+    dependency: Term[PackageType, VersionType],
+    narrow: _NarrowRange[PackageType, VersionType] | None,
+    format_range: _FormatRange[VersionType],
+) -> str:
+    """Render the relationship behind a dependency clause."""
+    subject = format_term(parent, format_range)
+    plural = _is_full(parent)
+
+    # A positive dependency term describes the releases the parent rules out.
+    if dependency.is_positive():
+        verb = "are" if plural else "is"
+        return (
+            f"because {subject} {verb} incompatible with "
+            f"{format_term(dependency, format_range)}"
+        )
+
+    requirement = _format_requirement(dependency.negate(), format_range)
+    if isinstance(incompatibility, SelfDependency):
+        version = incompatibility.version
+        observed = parent.constraint.singleton(version)
+        if narrow is not None:
+            observed = narrow(parent.package, observed)
+
+        if plural or parent.constraint != observed:
+            return (
+                f"because {parent.package} {version} depends on {requirement} "
+                f"(as do all selectable releases in {subject})"
+            )
+
+    verb = "depend on" if plural else "depends on"
+    return f"because {subject} {verb} {requirement}"
 
 
 def _render_contextual_no_versions(

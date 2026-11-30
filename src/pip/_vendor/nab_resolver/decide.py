@@ -77,7 +77,7 @@ def choose_package_to_decide(
     conflict_counts = resolver.stats.package_conflict_counts
     culprit_counts = resolver.stats.package_culprit_counts
     get_range = resolver.solution.get
-    any_range = resolver.range_type.full()
+    any_range = resolver.fold_identity
     prioritize = resolver.provider.prioritize
     is_ready = resolver.provider.is_ready
     tiebreak_cache = resolver.tiebreak_cache
@@ -86,7 +86,7 @@ def choose_package_to_decide(
     def sort_key(package: PackageType) -> tuple[int, Any, tuple[int, int, str]]:
         priority = prioritize(
             package,
-            get_range(package) or any_range,
+            get_range(package, any_range),
             conflict_counts,
             culprit_counts,
         )
@@ -110,6 +110,7 @@ def choose_package_to_decide(
         changed,
         resolver.priority_epoch,
         key_inputs_arrived,
+        resolver.solution.last_required_package,
     )
 
 
@@ -126,7 +127,7 @@ def choose_version(
     forces the package into the solution. A provider already refreshed for
     this decision phase needs no second hint.
     """
-    current_range = resolver.solution.get(package) or resolver.range_type.full()
+    current_range = resolver.solution.get(package, resolver.fold_identity)
     constraint = resolver.constraints.get(package)
     if constraint is not None:
         current_range = current_range & constraint
@@ -251,7 +252,7 @@ def record_no_versions(
         resolver.deferred.packages[package] = None
         return
 
-    current_range = resolver.solution.get(package) or resolver.term_top
+    current_range = resolver.solution.get(package, resolver.term_top)
     resolver.observer.on_no_versions(package, current_range)
 
     constraint = resolver.constraints.get(package)

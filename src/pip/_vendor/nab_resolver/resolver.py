@@ -49,8 +49,10 @@ from .types import (
     IncompatibilityCause,
     IncompatibilityState,
     PackageType,
+    RangeFactory,
     RangeProtocol,
     RootRequirement,
+    SelfDependency,
     SetRelation,
     Term,
     VersionType,
@@ -633,7 +635,7 @@ class Resolver(Generic[PackageType, VersionType]):
         provider: ResolverProvider[PackageType, VersionType],
         observer: ResolverObserver[PackageType, VersionType] | None = None,
         max_iterations: int = DEFAULT_MAX_ITERATIONS,
-        range_type: type[RangeProtocol[VersionType]] = Range,
+        range_type: type[RangeFactory[VersionType]] = Range,
         root_version: Any = 1,
         format_range: Callable[[RangeProtocol[VersionType]], str] = str,
         *,
@@ -706,10 +708,10 @@ class Resolver(Generic[PackageType, VersionType]):
             list
         )
 
-        # Per clause, the contradiction epoch in which one of its terms was
-        # last seen contradicted; unit propagation skips a clause whose stamp
-        # is still current.
-        self.clause_contradicted_at: list[int] = []
+        # Per clause, the trail entry whose package contradicted one of its
+        # terms, that entry's trail index, and the contradiction epoch it was
+        # read in.  Unit propagation skips the clause while the entry stands.
+        self.clause_contradicted_by: list[Any] = []
         self.unchecked_provider_clauses: deque[int] = deque()
 
         # Keyed by (package, dep_package, dep_constraint, dep_positive); used
@@ -898,12 +900,16 @@ class Resolver(Generic[PackageType, VersionType]):
         | Sequence[RootRequirement[PackageType, VersionType]],
         preferred: Mapping[PackageType, VersionType],
         constraints: Mapping[PackageType, RangeProtocol[VersionType]] | None = None,
+        *,
+        allow_new: bool = False,
     ) -> dict[PackageType, VersionType] | None:
         """Check preferences and forced changes on a disposable solver and provider.
 
         A refusal returns None; discard both objects before ordinary resolution.
         An incoming requirement or constraint may force a different provider choice.
-        Successful trials emit decision callbacks after the complete model is checked.
+        With ``allow_new``, the provider can choose a version for a dependency
+        absent from the preferences. Successful trials publish their decisions
+        only after checking the complete model.
         """
         if self.preferred_trial_consumed or self.stats.decisions:
             message = (
@@ -923,7 +929,8 @@ class Resolver(Generic[PackageType, VersionType]):
             self._add_root_requirements(roots)
             if propagate.unit_propagation(self, ROOT) is not None:
                 return None
-            result = self._grow_preferred_model(roots, preferred)
+
+            result = self._grow_preferred_model(roots, preferred, allow_new=allow_new)
         finally:
             self.observer = observer
 
@@ -937,6 +944,8 @@ class Resolver(Generic[PackageType, VersionType]):
         self,
         roots: Sequence[RootRequirement[PackageType, VersionType]],
         preferred: Mapping[PackageType, VersionType],
+        *,
+        allow_new: bool,
     ) -> dict[PackageType, VersionType] | None:
         """Check the dependency closure and every emitted clause."""
         model: _PreferredModel[PackageType, VersionType] = _PreferredModel()
@@ -953,7 +962,9 @@ class Resolver(Generic[PackageType, VersionType]):
 
         # The queue grows as accepted packages introduce dependencies.
         for package in model.pending:
-            if not self._accept_preferred_choice(model, package, preferred):
+            if not self._accept_preferred_choice(
+                model, package, preferred, allow_new=allow_new
+            ):
                 return None
 
         if not self._recheck_preferred_ranges(model):
@@ -977,10 +988,14 @@ class Resolver(Generic[PackageType, VersionType]):
         model: _PreferredModel[PackageType, VersionType],
         package: PackageType,
         preferred: Mapping[PackageType, VersionType],
+        *,
+        allow_new: bool,
     ) -> bool:
         """Accept one actual provider choice and its declared dependencies."""
         self.stats.rounds += 1
-        if self.stats.rounds >= self.max_iterations or package not in preferred:
+        if self.stats.rounds >= self.max_iterations or (
+            not allow_new and package not in preferred
+        ):
             return False
 
         chosen = decide.choose_version(self, package)
@@ -988,7 +1003,7 @@ class Resolver(Generic[PackageType, VersionType]):
             return False
 
         # A different choice is allowed only when current constraints force it.
-        expected = preferred[package]
+        expected = preferred.get(package, chosen)
         if chosen != expected:
             required = model.required[package]
             constraint = self.constraints.get(package)
@@ -1177,36 +1192,34 @@ class Resolver(Generic[PackageType, VersionType]):
         )
         for dependency_package, supplied_range in dependencies.items():
             dependency_range = self.as_term_range(supplied_range)
-            cross_package = dependency_package != package
-            if not cross_package:
-                # An incompatibility holds at most one term per package,
-                # so self-dependency terms merge to {v} & ~range: empty
-                # (a vacuous clause) when the range contains the chosen
-                # version, else exactly {v}.  The exact singleton is kept:
-                # widening a single-term clause only degrades error text.
-                if version in dependency_range:
-                    continue
-                terms = [Term(package, exact_range, positive=True)]
-            else:
-                terms = [
+            if dependency_package == package:
+                if version not in dependency_range:
+                    # Keep the whole decision point. A literal requirement can
+                    # distinguish equal versions such as 2 and 2.0 within it.
+                    excluded = exact_range
+                    if widened is not None:
+                        outside = parent_range - dependency_range
+                        excluded = (
+                            outside if exact_range.is_subset(outside) else exact_range
+                        )
+                    incompat_index.add_incompatibility(
+                        self,
+                        SelfDependency(package, version, excluded, dependency_range),
+                    )
+                continue
+
+            incompatibility = Incompatibility(
+                [
                     Term(package, parent_range, positive=True),
                     Term(dependency_package, dependency_range, positive=False),
-                ]
-
-            # The merged term drops the required range, so the clause carries
-            # it for the report.
-            incompatibility = Incompatibility(
-                terms,
+                ],
                 cause=IncompatibilityCause.DEPENDENCY,
-                dependency_range=None if cross_package else dependency_range,
             )
             incompat_index.add_incompatibility(self, incompatibility)
-
-            if cross_package:
-                record.refinement_causes.append(incompatibility)
-                decide.absorb_redundant_requirement(
-                    self, dependency_package, dependency_range, incompatibility
-                )
+            record.refinement_causes.append(incompatibility)
+            decide.absorb_redundant_requirement(
+                self, dependency_package, dependency_range, incompatibility
+            )
         self.recorded_dependencies[record_key] = record
 
     def _build_result(self) -> Solution[PackageType, VersionType]:
@@ -1232,7 +1245,7 @@ class Resolver(Generic[PackageType, VersionType]):
             self.deferred.clear()
         self.incompatibilities.clear()
         self.package_to_incompatibilities.clear()
-        self.clause_contradicted_at.clear()
+        self.clause_contradicted_by.clear()
         self.unchecked_provider_clauses.clear()
         self.dependency_index.clear()
         self.recorded_dependencies.clear()
@@ -1261,16 +1274,15 @@ class Resolver(Generic[PackageType, VersionType]):
     def _add_root_requirements(
         self, requirements: Sequence[RootRequirement[PackageType, VersionType]]
     ) -> None:
-        """Create one root incompatibility per requirement, and decide root."""
+        """Decide the virtual root and record each requirement as its dependency."""
+        root_range = self.solution.decide(ROOT, self.root_version)
+        self.stats.decisions += 1
+
         for idx, root in enumerate(requirements):
             term_range = self.as_term_range(root.constraint)
             root_clause: Incompatibility[object, Any] = Incompatibility(
                 [
-                    Term(
-                        ROOT,
-                        self.range_type.singleton(self.root_version),
-                        positive=True,
-                    ),
+                    Term(ROOT, root_range, positive=True),
                     Term(root.package, term_range, positive=False),
                 ],
                 cause=IncompatibilityCause.ROOT,
@@ -1280,5 +1292,3 @@ class Resolver(Generic[PackageType, VersionType]):
             # First mention fixes the tiebreak, so naming a package twice
             # does not push its decision later.
             self.root_package_order.setdefault(root.package, (0, idx, ""))
-        self.solution.decide(ROOT, self.root_version)
-        self.stats.decisions += 1
