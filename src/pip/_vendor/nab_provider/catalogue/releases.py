@@ -21,10 +21,10 @@ from pip._vendor.nab_resolver.types import Incompatibility, IncompatibilityCause
 
 from ._compat import override
 from .lookahead import (
-    LOOKAHEAD_ABORT_THRESHOLD,
     DecisionConflict,
     find_dependency_conflict,
     queue_blocker,
+    scan_release_batch,
 )
 from .resolution import PreparedResolution
 from .versions import VersionCandidate
@@ -135,6 +135,7 @@ class _ReleaseProvider(BaseProvider[_Package, Version], Generic[_Choice]):
         self.exact_dependencies = session.provider.preference.exact_dependencies
 
         self.files: dict[tuple[str, Version], _Choice] = {}
+        self.skipped_withdrawn: set[_Choice] = set()
         self.pins: dict[str, set[Requirement]] = {}
         for pin in session.provider.input_pins:
             self.pins.setdefault(self.catalogue.pin_project(pin), set()).add(pin)
@@ -205,13 +206,33 @@ class _ReleaseProvider(BaseProvider[_Package, Version], Generic[_Choice]):
         # PreparedVersionResolution constructs its resolver with this backend.
         return cast("VersionRange", value)
 
-    def _prepare(self, choice: _Choice) -> DependencyData[VersionRange, Requirement]:
+    def _prepare(
+        self, choice: _Choice
+    ) -> DependencyData[VersionRange, Requirement] | None:
         data = self.catalogue.prepare(choice)
         if data is None:
-            # Rejected or unavailable metadata says nothing about another file.
-            raise _NeedsFileSearchError
+            return None
+
+        # Even a release rejected by lookahead may declare an admitting pin.
+        for pin in data.pins:
+            self.pins.setdefault(self.catalogue.pin_project(pin), set()).add(pin)
 
         return data
+
+    def _exclude_rejected_release(self, package: str, choice: _Choice) -> None:
+        """Exclude a release only when every file has a definitive rejection."""
+        if not self._file_rejected(choice) or any(
+            candidate.version == choice.version and not self._file_rejected(candidate)
+            for candidate in self.catalogue.choices(package)
+        ):
+            raise _NeedsFileSearchError
+
+        term: Term[_Package, Version] = Term(
+            package, VersionRange.singleton(choice.version), positive=True
+        )
+        self.clauses.append(
+            Incompatibility([term], cause=IncompatibilityCause.NO_VERSIONS)
+        )
 
     def choose_version(
         self, package: _Package, version_range: RangeProtocol[Version]
@@ -223,7 +244,31 @@ class _ReleaseProvider(BaseProvider[_Package, Version], Generic[_Choice]):
                 else None
             )
 
-        choices = self._live_files(package, self._version_range(version_range))
+        allowed = self._version_range(version_range)
+        base = self.catalogue.base_name(package)
+        if base != package and (base_range := self.ranges.get(base)) is not None:
+            narrowed = allowed & base_range
+            if narrowed.is_empty and not allowed.is_empty and not base_range.is_empty:
+                # Every extra requires its base at the same release. The
+                # base range is a condition, since backtracking can change it.
+                extra_term: Term[_Package, Version] = Term(
+                    package, allowed, positive=True
+                )
+                base_term: Term[_Package, Version] = Term(
+                    base, base_range, positive=True
+                )
+                self.clauses.append(
+                    Incompatibility(
+                        [extra_term, base_term], cause=IncompatibilityCause.DEPENDENCY
+                    )
+                )
+                return None
+            if narrowed != allowed:
+                matching = next(self._live_files(package, narrowed), None)
+                if matching is not None:
+                    return matching.version
+
+        choices = self._live_files(package, allowed)
         first = next(choices, None)
         if first is None:
             return None
@@ -239,6 +284,8 @@ class _ReleaseProvider(BaseProvider[_Package, Version], Generic[_Choice]):
             if self.catalogue.candidate_withdrawn(choice):
                 if self._matches_pin(choice):
                     raise _NeedsFileSearchError
+
+                self.skipped_withdrawn.add(choice)
                 continue
 
             if self.files.setdefault((package, choice.version), choice) != choice:
@@ -271,6 +318,11 @@ class _ReleaseProvider(BaseProvider[_Package, Version], Generic[_Choice]):
 
     def has_untried_alternatives(self, selected: Mapping[str, _Choice]) -> bool:
         """Check whether a discarded release still has another eligible file."""
+        # A pin can be discovered after the release scan skipped the yanked file.
+        # The exact search still has to prove that a selected parent permits it.
+        if any(self._matches_pin(file) for file in self.skipped_withdrawn):
+            return True
+
         discarded: dict[str, dict[Version, _Choice]] = {}
         for (package, version), choice in self.files.items():
             # An extra can lose on its required base version before its file's
@@ -300,17 +352,29 @@ class _ReleaseProvider(BaseProvider[_Package, Version], Generic[_Choice]):
         """Keep the dependency clauses for releases skipped during this scan."""
         rejected: list[Incompatibility[_Package, Version]] = []
         blockers: set[tuple[str, Version] | None] = set()
-        for choice in chain((first,), rest):
+        first_prepared: _Choice | None = None
+        last_blocker: DecisionConflict | None = None
+
+        def probe(name: str, choice: _Choice, *, check_decisions: bool) -> bool | None:
+            nonlocal first_prepared, last_blocker
             data = self._prepare(choice)
+            if data is None:
+                self._exclude_rejected_release(name, choice)
+                return None
+            if first_prepared is None:
+                first_prepared = choice
+
             conflict = find_dependency_conflict(
-                data.dependencies, self.roots, self.decisions, self.ranges
+                data.dependencies,
+                self.roots,
+                self.decisions if check_decisions else None,
+                self.ranges,
             )
-            if conflict is None or conflict.package == package:
-                self.clauses.extend(rejected)
-                return choice.version
+            if conflict is None or conflict.package == name:
+                return True
 
             parent: Term[_Package, Version] = Term(
-                package, VersionRange.singleton(choice.version), positive=True
+                name, VersionRange.singleton(choice.version), positive=True
             )
             child: Term[_Package, Version] = Term(
                 conflict.package, conflict.required, positive=False
@@ -320,18 +384,28 @@ class _ReleaseProvider(BaseProvider[_Package, Version], Generic[_Choice]):
             )
 
             if isinstance(conflict, DecisionConflict):
+                last_blocker = conflict
                 blockers.add((conflict.package, conflict.version))
-                if len(rejected) >= LOOKAHEAD_ABORT_THRESHOLD and len(blockers) == 1:
-                    # Let the first release's actual dependency drive the backjump.
-                    queue_blocker(
-                        conflict.package, self.backtrack_counts, self.backtracks
-                    )
-                    return first.version
             else:
+                last_blocker = None
                 blockers.add(None)
+            return False
 
-        self.clauses.extend(rejected)
-        return None
+        def reconsider(_name: str) -> bool:
+            if last_blocker is None or len(blockers) != 1:
+                return False
+            # Let the first prepared release's dependency drive the backjump.
+            queue_blocker(last_blocker.package, self.backtrack_counts, self.backtracks)
+            return True
+
+        selected, _, reconsidered = scan_release_batch(
+            package, chain((first,), rest), probe, reconsider=reconsider
+        )
+        if reconsidered:
+            selected = first_prepared
+        else:
+            self.clauses.extend(rejected)
+        return None if selected is None else selected.version
 
     @override
     def consume_pending_clauses(self) -> list[Incompatibility[_Package, Version]]:
@@ -379,8 +453,9 @@ class _ReleaseProvider(BaseProvider[_Package, Version], Generic[_Choice]):
                 raise _NeedsFileSearchError
 
         data = self._prepare(choice)
-        for pin in data.pins:
-            self.pins.setdefault(self.catalogue.pin_project(pin), set()).add(pin)
+        if data is None:
+            raise _NeedsFileSearchError
+
         dependencies: dict[_Package, RangeProtocol[Version]] = dict(
             data.dependencies.items()
         )

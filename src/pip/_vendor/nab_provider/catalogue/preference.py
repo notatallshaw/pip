@@ -18,6 +18,8 @@ from pip._vendor.nab_resolver.errors import (
 from pip._vendor.nab_resolver.ranges import Range
 from pip._vendor.nab_resolver.resolver import BaseProvider, Resolver, ResolverStats
 
+from .candidate_tokens import CandidateTokenRange
+
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Mapping, Sequence
     from collections.abc import Set as AbstractSet
@@ -641,7 +643,9 @@ class PreferenceSearch(ABC, Generic[CandidateType, RangeType, PinnedRequirementT
             context,
             exact_dependencies=self.exact_dependencies,
         )
-        solver: Resolver[str, int] = Resolver(provider, max_iterations=self.remaining)
+        solver: Resolver[str, int] = Resolver(
+            provider, range_type=CandidateTokenRange, max_iterations=self.remaining
+        )
         refuted = False
         try:
             roots = {
@@ -779,7 +783,7 @@ class _KnownFacts(
         ):
             return Range[int].empty()
 
-        return Range[int].singleton(self.identify(candidate))
+        return CandidateTokenRange.singleton(self.identify(candidate))
 
     def singleton_token(self, package: str, allowed: RangeProtocol[int]) -> int | None:
         """Recognize a registered exact domain without consulting the catalogue."""
@@ -788,13 +792,13 @@ class _KnownFacts(
                 token
                 for token, candidate in self.items.items()
                 if self.catalogue.candidate_package(candidate) == package
-                and allowed == Range.singleton(token)
+                and allowed == CandidateTokenRange.singleton(token)
             ),
             None,
         )
 
     def encode(self, package: str, allowed: RangeType) -> Range[int]:
-        return Range[int].from_versions(
+        return CandidateTokenRange.from_versions(
             self.identify(candidate) for candidate in self.choices(package, allowed)
         )
 
@@ -861,7 +865,7 @@ class _KnownFacts(
         if base != package:
             underlying = self.catalogue.base_candidate(candidate)
             if self.exact_dependencies is None:
-                result[base] = Range.singleton(self.identify(underlying))
+                result[base] = CandidateTokenRange.singleton(self.identify(underlying))
             else:
                 result[base] = result.get(
                     base, Range[int].full()

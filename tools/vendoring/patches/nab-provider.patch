@@ -22,7 +22,7 @@ diff --git a/src/pip/_vendor/nab_provider/catalogue/__init__.py b/src/pip/_vendo
 new file mode 100644
 --- /dev/null
 +++ b/src/pip/_vendor/nab_provider/catalogue/__init__.py
-@@ -0,0 +1,18 @@
+@@ -0,0 +1,19 @@
 +"""Select compatible Python package files and explain why a yanked file was chosen.
 +
 +Supported imports:
@@ -37,7 +37,8 @@ new file mode 100644
 +                               DependencyData, PreparationStatus,
 +                               IncompletePreferenceError, UnavailableMetadataError
 +    nab_candidates.lookahead  DecisionConflict, RangeConflict, find_dependency_conflict,
-+                              queue_blocker, LOOKAHEAD_ABORT_THRESHOLD,
++                              queue_blocker, scan_release_batch,
++                              LOOKAHEAD_ABORT_THRESHOLD,
 +                              MAX_FORCE_BACKTRACKS_PER_PACKAGE
 +    nab_candidates.records  Record, HashableRecord, record_fields
 +"""
@@ -59,22 +60,74 @@ new file mode 100644
 +    from typing_extensions import override
 +else:
 +    override = getattr(typing, "override", lambda method: method)
+diff --git a/src/pip/_vendor/nab_provider/catalogue/candidate_tokens.py b/src/pip/_vendor/nab_provider/catalogue/candidate_tokens.py
+new file mode 100644
+--- /dev/null
++++ b/src/pip/_vendor/nab_provider/catalogue/candidate_tokens.py
+@@ -0,0 +1,46 @@
++"""Range constructors for a solver query whose only versions are integer tokens."""
++
++from __future__ import annotations
++
++from typing import TYPE_CHECKING
++
++from nab_resolver.ranges import Range
++
++from ._compat import override
++
++if TYPE_CHECKING:
++    from collections.abc import Iterable
++
++
++class CandidateTokenRange(Range[int]):
++    """Represent token n by [n, n+1) throughout a private query.
++
++    Touching cells coalesce under the resolver's ordinary range operations.
++    Neither a later token nor an omitted token lies between consecutive IDs.
++    """
++
++    @classmethod
++    @override
++    def singleton(cls, version: int) -> Range[int]:
++        """Return the cell for one token, including a decision on the trail."""
++        return Range.between(version, version + 1)
++
++    @classmethod
++    @override
++    def from_versions(cls, versions: Iterable[int]) -> Range[int]:
++        """Build one half-open interval for each run of consecutive tokens."""
++        ordered = iter(sorted(set(versions)))
++        start = next(ordered, None)
++        if start is None:
++            return Range.empty()
++
++        runs = []
++        end = start
++        for value in ordered:
++            if value != end + 1:
++                runs.append((start, True, end + 1, False))
++                start = value
++            end = value
++
++        runs.append((start, True, end + 1, False))
++        return Range(tuple(runs))
 diff --git a/src/pip/_vendor/nab_provider/catalogue/lookahead.py b/src/pip/_vendor/nab_provider/catalogue/lookahead.py
 new file mode 100644
 --- /dev/null
 +++ b/src/pip/_vendor/nab_provider/catalogue/lookahead.py
-@@ -0,0 +1,100 @@
+@@ -0,0 +1,165 @@
 +"""Check whether a release's dependencies fit the current package choices."""
 +
 +from __future__ import annotations
 +
-+from typing import TYPE_CHECKING, NamedTuple
++from typing import TYPE_CHECKING, NamedTuple, TypeVar
++
++from packaging.ranges import VersionRange
 +
 +if TYPE_CHECKING:
-+    from collections.abc import Callable, Mapping
-+    from typing import Protocol, TypeVar
++    from collections.abc import Callable, Iterable, Mapping
++    from typing import Protocol
 +
-+    from packaging.ranges import VersionRange
 +    from packaging.version import Version
 +
 +    _Value_co = TypeVar("_Value_co", covariant=True)
@@ -84,6 +137,16 @@ new file mode 100644
 +
 +        def get(self, package: str, /) -> _Value_co | None: ...
 +
++    _Choice_contra = TypeVar("_Choice_contra", contravariant=True)
++
++    class _ReleaseProbe(Protocol[_Choice_contra]):
++        def __call__(
++            self, package: str, candidate: _Choice_contra, /, *, check_decisions: bool
++        ) -> bool | None: ...
++
++    class _ScanStats(Protocol):
++        look_ahead_rejections: int
++
 +
 +__all__ = [
 +    "LOOKAHEAD_ABORT_THRESHOLD",
@@ -92,12 +155,14 @@ new file mode 100644
 +    "RangeConflict",
 +    "find_dependency_conflict",
 +    "queue_blocker",
++    "scan_release_batch",
 +]
 +
 +# Reconsider a blocker only when every rejection in a scan points to its
 +# same decision. Repeated backtracks help on long histories but can oscillate.
 +LOOKAHEAD_ABORT_THRESHOLD = 4
 +MAX_FORCE_BACKTRACKS_PER_PACKAGE = 3
++_Choice = TypeVar("_Choice")
 +
 +
 +class DecisionConflict(NamedTuple):
@@ -123,15 +188,29 @@ new file mode 100644
 +    decisions: _PackageLookup[Version] | None,
 +    ranges: _PackageLookup[VersionRange],
 +    *,
++    candidate: tuple[str, Version] | None = None,
 +    normalize: Callable[[str], str] | None = None,
 +) -> DecisionConflict | RangeConflict | None:
 +    """Return the first conflicted declaration, checking root bounds first.
 +
-+    Passing no decisions limits the scan to root requirements. A concrete
-+    decision takes precedence over the wider range from which it was chosen.
++    Check a self-dependency against the candidate itself. For other packages,
++    a concrete decision takes precedence over its wider search range. Passing
++    no decisions skips the partial solution checks.
 +    """
 +    for name, required in dependencies.items():
 +        package = normalize(name) if normalize is not None else name
++        if candidate is not None and package == candidate[0]:
++            candidate_version = candidate[1]
++            if candidate_version not in required:
++                return RangeConflict(
++                    package,
++                    required,
++                    VersionRange.singleton(candidate_version),
++                    root=False,
++                )
++
++            continue
++
 +        root = roots.get(package)
 +        if root is not None and required.is_disjoint(root):
 +            return RangeConflict(package, required, root, root=True)
@@ -164,11 +243,49 @@ new file mode 100644
 +    if package not in pending and count < limit:
 +        pending.append(package)
 +        counts[package] = count + 1
++
++
++def scan_release_batch(
++    package: str,
++    choices: Iterable[_Choice],
++    probe: _ReleaseProbe[_Choice],
++    *,
++    decision_rejections: int = 0,
++    decision_limit: int | None = None,
++    reconsider_after: int = LOOKAHEAD_ABORT_THRESHOLD,
++    reconsider: Callable[[str], bool] | None = None,
++    stats: _ScanStats | None = None,
++) -> tuple[_Choice, int, bool] | tuple[None, int, bool]:
++    """Return a choice, the decision-rejection count, and whether to reconsider.
++
++    A probe can return None for a metadata rejection that contributes no
++    dependency conflict. The caller owns the prepared facts and clauses.
++    """
++    for choice in choices:
++        check_decisions = decision_limit is None or decision_rejections < decision_limit
++        compatible = probe(package, choice, check_decisions=check_decisions)
++        if compatible is True:
++            return choice, decision_rejections, False
++
++        if stats is not None:
++            stats.look_ahead_rejections += 1
++        if compatible is None or not check_decisions:
++            continue
++
++        decision_rejections += 1
++        if (
++            reconsider is not None
++            and decision_rejections >= reconsider_after
++            and reconsider(package)
++        ):
++            return None, decision_rejections, True
++
++    return None, decision_rejections, False
 diff --git a/src/pip/_vendor/nab_provider/catalogue/preference.py b/src/pip/_vendor/nab_provider/catalogue/preference.py
 new file mode 100644
 --- /dev/null
 +++ b/src/pip/_vendor/nab_provider/catalogue/preference.py
-@@ -0,0 +1,869 @@
+@@ -0,0 +1,873 @@
 +"""Check whether selected requirements permit using a yanked package file."""
 +
 +from __future__ import annotations
@@ -188,6 +305,8 @@ new file mode 100644
 +)
 +from nab_resolver.ranges import Range
 +from nab_resolver.resolver import BaseProvider, Resolver, ResolverStats
++
++from .candidate_tokens import CandidateTokenRange
 +
 +if TYPE_CHECKING:
 +    from collections.abc import Callable, Collection, Mapping, Sequence
@@ -812,7 +931,9 @@ new file mode 100644
 +            context,
 +            exact_dependencies=self.exact_dependencies,
 +        )
-+        solver: Resolver[str, int] = Resolver(provider, max_iterations=self.remaining)
++        solver: Resolver[str, int] = Resolver(
++            provider, range_type=CandidateTokenRange, max_iterations=self.remaining
++        )
 +        refuted = False
 +        try:
 +            roots = {
@@ -950,7 +1071,7 @@ new file mode 100644
 +        ):
 +            return Range[int].empty()
 +
-+        return Range[int].singleton(self.identify(candidate))
++        return CandidateTokenRange.singleton(self.identify(candidate))
 +
 +    def singleton_token(self, package: str, allowed: RangeProtocol[int]) -> int | None:
 +        """Recognize a registered exact domain without consulting the catalogue."""
@@ -959,13 +1080,13 @@ new file mode 100644
 +                token
 +                for token, candidate in self.items.items()
 +                if self.catalogue.candidate_package(candidate) == package
-+                and allowed == Range.singleton(token)
++                and allowed == CandidateTokenRange.singleton(token)
 +            ),
 +            None,
 +        )
 +
 +    def encode(self, package: str, allowed: RangeType) -> Range[int]:
-+        return Range[int].from_versions(
++        return CandidateTokenRange.from_versions(
 +            self.identify(candidate) for candidate in self.choices(package, allowed)
 +        )
 +
@@ -1032,7 +1153,7 @@ new file mode 100644
 +        if base != package:
 +            underlying = self.catalogue.base_candidate(candidate)
 +            if self.exact_dependencies is None:
-+                result[base] = Range.singleton(self.identify(underlying))
++                result[base] = CandidateTokenRange.singleton(self.identify(underlying))
 +            else:
 +                result[base] = result.get(
 +                    base, Range[int].full()
@@ -1042,7 +1163,7 @@ diff --git a/src/pip/_vendor/nab_provider/catalogue/provider.py b/src/pip/_vendo
 new file mode 100644
 --- /dev/null
 +++ b/src/pip/_vendor/nab_provider/catalogue/provider.py
-@@ -0,0 +1,890 @@
+@@ -0,0 +1,900 @@
 +"""Enforce grounded candidate admission using shared PubGrub proxy packages."""
 +
 +from __future__ import annotations
@@ -1225,6 +1346,9 @@ new file mode 100644
 +):
 +    """Choose compatible candidates and check the pins that permit yanked files."""
 +
++    _full_integer_range: Range[int] = Range.full()
++    _metadata_version: Range[int] = Range.singleton(0)
++
 +    def __init__(
 +        self,
 +        preference: CataloguePreference[
@@ -1248,6 +1372,7 @@ new file mode 100644
 +        """Configure the metadata checks and candidate preferences for this query."""
 +        self._bound_preference = preference
 +        self._bound_catalogue = preference.catalogue
++        self._token_ranges: type[Range[int]] = Range
 +        self.roots = preference.roots
 +        self.constraints = preference.constraints
 +        self.input_pins = preference.input_pins
@@ -1577,7 +1702,7 @@ new file mode 100644
 +        if isinstance(package, MetadataProxy):
 +            return package.candidate in self.supports
 +        if isinstance(package, PermissionProxy):
-+            allowed: RangeProtocol[int] = self.positive.get(package, Range[int].full())
++            allowed = self.positive.get(package, self._full_integer_range)
 +            return any(v in allowed for v in self.proofs.get(package, {}).values())
 +        return True
 +
@@ -1634,10 +1759,10 @@ new file mode 100644
 +    def block_context(self, package: Package) -> None:
 +        """Reject selected choices without excluding a candidate globally."""
 +        terms: list[Term[Package, int]] = [
-+            Term(package, Range[int].full(), positive=True)
++            Term(package, self._full_integer_range, positive=True)
 +        ]
 +        terms.extend(
-+            Term(name, Range.singleton(value), positive=True)
++            Term(name, self._token_ranges.singleton(value), positive=True)
 +            for name, value in self.decisions.items()
 +            if isinstance(name, str)
 +        )
@@ -1814,21 +1939,23 @@ new file mode 100644
 +        """Return dependencies for a candidate or selected permission reason."""
 +        if isinstance(package, str):
 +            candidate = self.items[version]
++            catalogue = self.catalogue
 +            result: dict[Package, Range[int]] = {
-+                MetadataProxy(version): Range.singleton(0)
++                MetadataProxy(version): self._metadata_version,
 +            }
-+            if self.catalogue.candidate_withdrawn(candidate):
-+                result[PermissionProxy(version)] = Range.full()
-+            base = self.catalogue.candidate_base(candidate)
++            if catalogue.candidate_withdrawn(candidate):
++                result[PermissionProxy(version)] = self._full_integer_range
++            base = catalogue.candidate_base(candidate)
 +            if base != package:
 +                # The extra must bind to the same version text and withdrawn files.
-+                underlying = self.catalogue.base_candidate(candidate)
-+                result[base] = Range.singleton(self.identify(underlying))
++                underlying = catalogue.base_candidate(candidate)
++                result[base] = self._token_ranges.singleton(self.identify(underlying))
 +            return result
 +        if isinstance(package, PermissionProxy):
 +            support = next(s for s, v in self.proofs[package].items() if v == version)
++            candidate_package = self.catalogue.candidate_package
 +            return {
-+                self.catalogue.candidate_package(self.items[i]): Range.singleton(i)
++                candidate_package(self.items[i]): self._token_ranges.singleton(i)
 +                for i in support
 +            }
 +
@@ -1890,7 +2017,11 @@ new file mode 100644
 +        """Resolve this scope and charge the rounds before returning its choices."""
 +        self.preference.require_remaining_rounds()
 +        solver = (
-+            Resolver(self, max_iterations=self.preference.remaining)
++            Resolver(
++                self,
++                range_type=self._token_ranges,
++                max_iterations=self.preference.remaining,
++            )
 +            if self.resolver_factory is None
 +            else self.resolver_factory(self, self.preference.remaining)
 +        )
@@ -2014,7 +2145,7 @@ diff --git a/src/pip/_vendor/nab_provider/catalogue/releases.py b/src/pip/_vendo
 new file mode 100644
 --- /dev/null
 +++ b/src/pip/_vendor/nab_provider/catalogue/releases.py
-@@ -0,0 +1,405 @@
+@@ -0,0 +1,480 @@
 +"""Search ordinary release versions before resolving individual file identities."""
 +
 +from __future__ import annotations
@@ -2038,10 +2169,10 @@ new file mode 100644
 +
 +from ._compat import override
 +from .lookahead import (
-+    LOOKAHEAD_ABORT_THRESHOLD,
 +    DecisionConflict,
 +    find_dependency_conflict,
 +    queue_blocker,
++    scan_release_batch,
 +)
 +from .resolution import PreparedResolution
 +from .versions import VersionCandidate
@@ -2152,6 +2283,7 @@ new file mode 100644
 +        self.exact_dependencies = session.provider.preference.exact_dependencies
 +
 +        self.files: dict[tuple[str, Version], _Choice] = {}
++        self.skipped_withdrawn: set[_Choice] = set()
 +        self.pins: dict[str, set[Requirement]] = {}
 +        for pin in session.provider.input_pins:
 +            self.pins.setdefault(self.catalogue.pin_project(pin), set()).add(pin)
@@ -2222,13 +2354,33 @@ new file mode 100644
 +        # PreparedVersionResolution constructs its resolver with this backend.
 +        return cast("VersionRange", value)
 +
-+    def _prepare(self, choice: _Choice) -> DependencyData[VersionRange, Requirement]:
++    def _prepare(
++        self, choice: _Choice
++    ) -> DependencyData[VersionRange, Requirement] | None:
 +        data = self.catalogue.prepare(choice)
 +        if data is None:
-+            # Rejected or unavailable metadata says nothing about another file.
-+            raise _NeedsFileSearchError
++            return None
++
++        # Even a release rejected by lookahead may declare an admitting pin.
++        for pin in data.pins:
++            self.pins.setdefault(self.catalogue.pin_project(pin), set()).add(pin)
 +
 +        return data
++
++    def _exclude_rejected_release(self, package: str, choice: _Choice) -> None:
++        """Exclude a release only when every file has a definitive rejection."""
++        if not self._file_rejected(choice) or any(
++            candidate.version == choice.version and not self._file_rejected(candidate)
++            for candidate in self.catalogue.choices(package)
++        ):
++            raise _NeedsFileSearchError
++
++        term: Term[_Package, Version] = Term(
++            package, VersionRange.singleton(choice.version), positive=True
++        )
++        self.clauses.append(
++            Incompatibility([term], cause=IncompatibilityCause.NO_VERSIONS)
++        )
 +
 +    def choose_version(
 +        self, package: _Package, version_range: RangeProtocol[Version]
@@ -2240,7 +2392,31 @@ new file mode 100644
 +                else None
 +            )
 +
-+        choices = self._live_files(package, self._version_range(version_range))
++        allowed = self._version_range(version_range)
++        base = self.catalogue.base_name(package)
++        if base != package and (base_range := self.ranges.get(base)) is not None:
++            narrowed = allowed & base_range
++            if narrowed.is_empty and not allowed.is_empty and not base_range.is_empty:
++                # Every extra requires its base at the same release. The
++                # base range is a condition, since backtracking can change it.
++                extra_term: Term[_Package, Version] = Term(
++                    package, allowed, positive=True
++                )
++                base_term: Term[_Package, Version] = Term(
++                    base, base_range, positive=True
++                )
++                self.clauses.append(
++                    Incompatibility(
++                        [extra_term, base_term], cause=IncompatibilityCause.DEPENDENCY
++                    )
++                )
++                return None
++            if narrowed != allowed:
++                matching = next(self._live_files(package, narrowed), None)
++                if matching is not None:
++                    return matching.version
++
++        choices = self._live_files(package, allowed)
 +        first = next(choices, None)
 +        if first is None:
 +            return None
@@ -2256,6 +2432,8 @@ new file mode 100644
 +            if self.catalogue.candidate_withdrawn(choice):
 +                if self._matches_pin(choice):
 +                    raise _NeedsFileSearchError
++
++                self.skipped_withdrawn.add(choice)
 +                continue
 +
 +            if self.files.setdefault((package, choice.version), choice) != choice:
@@ -2288,6 +2466,11 @@ new file mode 100644
 +
 +    def has_untried_alternatives(self, selected: Mapping[str, _Choice]) -> bool:
 +        """Check whether a discarded release still has another eligible file."""
++        # A pin can be discovered after the release scan skipped the yanked file.
++        # The exact search still has to prove that a selected parent permits it.
++        if any(self._matches_pin(file) for file in self.skipped_withdrawn):
++            return True
++
 +        discarded: dict[str, dict[Version, _Choice]] = {}
 +        for (package, version), choice in self.files.items():
 +            # An extra can lose on its required base version before its file's
@@ -2317,17 +2500,29 @@ new file mode 100644
 +        """Keep the dependency clauses for releases skipped during this scan."""
 +        rejected: list[Incompatibility[_Package, Version]] = []
 +        blockers: set[tuple[str, Version] | None] = set()
-+        for choice in chain((first,), rest):
++        first_prepared: _Choice | None = None
++        last_blocker: DecisionConflict | None = None
++
++        def probe(name: str, choice: _Choice, *, check_decisions: bool) -> bool | None:
++            nonlocal first_prepared, last_blocker
 +            data = self._prepare(choice)
++            if data is None:
++                self._exclude_rejected_release(name, choice)
++                return None
++            if first_prepared is None:
++                first_prepared = choice
++
 +            conflict = find_dependency_conflict(
-+                data.dependencies, self.roots, self.decisions, self.ranges
++                data.dependencies,
++                self.roots,
++                self.decisions if check_decisions else None,
++                self.ranges,
 +            )
-+            if conflict is None or conflict.package == package:
-+                self.clauses.extend(rejected)
-+                return choice.version
++            if conflict is None or conflict.package == name:
++                return True
 +
 +            parent: Term[_Package, Version] = Term(
-+                package, VersionRange.singleton(choice.version), positive=True
++                name, VersionRange.singleton(choice.version), positive=True
 +            )
 +            child: Term[_Package, Version] = Term(
 +                conflict.package, conflict.required, positive=False
@@ -2337,18 +2532,28 @@ new file mode 100644
 +            )
 +
 +            if isinstance(conflict, DecisionConflict):
++                last_blocker = conflict
 +                blockers.add((conflict.package, conflict.version))
-+                if len(rejected) >= LOOKAHEAD_ABORT_THRESHOLD and len(blockers) == 1:
-+                    # Let the first release's actual dependency drive the backjump.
-+                    queue_blocker(
-+                        conflict.package, self.backtrack_counts, self.backtracks
-+                    )
-+                    return first.version
 +            else:
++                last_blocker = None
 +                blockers.add(None)
++            return False
 +
-+        self.clauses.extend(rejected)
-+        return None
++        def reconsider(_name: str) -> bool:
++            if last_blocker is None or len(blockers) != 1:
++                return False
++            # Let the first prepared release's dependency drive the backjump.
++            queue_blocker(last_blocker.package, self.backtrack_counts, self.backtracks)
++            return True
++
++        selected, _, reconsidered = scan_release_batch(
++            package, chain((first,), rest), probe, reconsider=reconsider
++        )
++        if reconsidered:
++            selected = first_prepared
++        else:
++            self.clauses.extend(rejected)
++        return None if selected is None else selected.version
 +
 +    @override
 +    def consume_pending_clauses(self) -> list[Incompatibility[_Package, Version]]:
@@ -2396,8 +2601,9 @@ new file mode 100644
 +                raise _NeedsFileSearchError
 +
 +        data = self._prepare(choice)
-+        for pin in data.pins:
-+            self.pins.setdefault(self.catalogue.pin_project(pin), set()).add(pin)
++        if data is None:
++            raise _NeedsFileSearchError
++
 +        dependencies: dict[_Package, RangeProtocol[Version]] = dict(
 +            data.dependencies.items()
 +        )

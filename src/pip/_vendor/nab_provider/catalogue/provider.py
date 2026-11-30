@@ -180,6 +180,9 @@ class PreferenceProvider(
 ):
     """Choose compatible candidates and check the pins that permit yanked files."""
 
+    _full_integer_range: Range[int] = Range.full()
+    _metadata_version: Range[int] = Range.singleton(0)
+
     def __init__(
         self,
         preference: CataloguePreference[
@@ -203,6 +206,7 @@ class PreferenceProvider(
         """Configure the metadata checks and candidate preferences for this query."""
         self._bound_preference = preference
         self._bound_catalogue = preference.catalogue
+        self._token_ranges: type[Range[int]] = Range
         self.roots = preference.roots
         self.constraints = preference.constraints
         self.input_pins = preference.input_pins
@@ -532,7 +536,7 @@ class PreferenceProvider(
         if isinstance(package, MetadataProxy):
             return package.candidate in self.supports
         if isinstance(package, PermissionProxy):
-            allowed: RangeProtocol[int] = self.positive.get(package, Range[int].full())
+            allowed = self.positive.get(package, self._full_integer_range)
             return any(v in allowed for v in self.proofs.get(package, {}).values())
         return True
 
@@ -589,10 +593,10 @@ class PreferenceProvider(
     def block_context(self, package: Package) -> None:
         """Reject selected choices without excluding a candidate globally."""
         terms: list[Term[Package, int]] = [
-            Term(package, Range[int].full(), positive=True)
+            Term(package, self._full_integer_range, positive=True)
         ]
         terms.extend(
-            Term(name, Range.singleton(value), positive=True)
+            Term(name, self._token_ranges.singleton(value), positive=True)
             for name, value in self.decisions.items()
             if isinstance(name, str)
         )
@@ -769,21 +773,23 @@ class PreferenceProvider(
         """Return dependencies for a candidate or selected permission reason."""
         if isinstance(package, str):
             candidate = self.items[version]
+            catalogue = self.catalogue
             result: dict[Package, Range[int]] = {
-                MetadataProxy(version): Range.singleton(0)
+                MetadataProxy(version): self._metadata_version,
             }
-            if self.catalogue.candidate_withdrawn(candidate):
-                result[PermissionProxy(version)] = Range.full()
-            base = self.catalogue.candidate_base(candidate)
+            if catalogue.candidate_withdrawn(candidate):
+                result[PermissionProxy(version)] = self._full_integer_range
+            base = catalogue.candidate_base(candidate)
             if base != package:
                 # The extra must bind to the same version text and withdrawn files.
-                underlying = self.catalogue.base_candidate(candidate)
-                result[base] = Range.singleton(self.identify(underlying))
+                underlying = catalogue.base_candidate(candidate)
+                result[base] = self._token_ranges.singleton(self.identify(underlying))
             return result
         if isinstance(package, PermissionProxy):
             support = next(s for s, v in self.proofs[package].items() if v == version)
+            candidate_package = self.catalogue.candidate_package
             return {
-                self.catalogue.candidate_package(self.items[i]): Range.singleton(i)
+                candidate_package(self.items[i]): self._token_ranges.singleton(i)
                 for i in support
             }
 
@@ -845,7 +851,11 @@ class PreferenceProvider(
         """Resolve this scope and charge the rounds before returning its choices."""
         self.preference.require_remaining_rounds()
         solver = (
-            Resolver(self, max_iterations=self.preference.remaining)
+            Resolver(
+                self,
+                range_type=self._token_ranges,
+                max_iterations=self.preference.remaining,
+            )
             if self.resolver_factory is None
             else self.resolver_factory(self, self.preference.remaining)
         )

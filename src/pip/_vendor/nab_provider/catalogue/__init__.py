@@ -12,7 +12,8 @@ Supported imports:
                                DependencyData, PreparationStatus,
                                IncompletePreferenceError, UnavailableMetadataError
     nab_candidates.lookahead  DecisionConflict, RangeConflict, find_dependency_conflict,
-                              queue_blocker, LOOKAHEAD_ABORT_THRESHOLD,
+                              queue_blocker, scan_release_batch,
+                              LOOKAHEAD_ABORT_THRESHOLD,
                               MAX_FORCE_BACKTRACKS_PER_PACKAGE
     nab_candidates.records  Record, HashableRecord, record_fields
 """
