@@ -123,13 +123,13 @@
   {
     "scenario": "help",
     "variant": "new",
-    "commit": "253efd5e1fc32884dddae8b082e03bc48720b1c3",
+    "commit": "bffe7aff53a50e86015432a2cb732ac12f6043a7",
     "returncode": 0,
     "rows": 42,
     "columns": 80,
     "preview": "help-new.png",
-    "preview_sha256": "c65006c002c3b30ec13b28676231937f25ab09cbf605d3ac128fbcff0960ed00",
-    "cast_sha256": "296cfacdc8b1d1df60d198c26dc4e8f9b260db95d41db22afdd37918f8175fec"
+    "preview_sha256": "06d4abb034a13908fd232e299d62fd16e2bb49516faa0b83d40e3c74f32434bc",
+    "cast_sha256": "30fb9392f2fc794403776404a8e5c673c5f8e14ffdf51fca66878c4dac0ede48"
   },
   {
     "scenario": "json",
@@ -167,12 +167,12 @@
   {
     "scenario": "diagnostic",
     "variant": "new",
-    "commit": "253efd5e1fc32884dddae8b082e03bc48720b1c3",
+    "commit": "bffe7aff53a50e86015432a2cb732ac12f6043a7",
     "returncode": 1,
     "rows": 16,
     "columns": 80,
     "preview": "diagnostic-new.png",
-    "preview_sha256": "4c55fb9581551dc04e8fb5a8397bb9aa1db65e4c041b0f04f36469c213626292",
-    "cast_sha256": "c7e70000fac88cffc82d3ddbf42f7f1d82c53954fbbd1bb428478bf317c30d90"
+    "preview_sha256": "388a3d13d0c473328ef96cfac155412fecf6d31f82990a4035cb67dbf441576e",
+    "cast_sha256": "69ad143e983516c792922c5727c956834357d0c056c70f2c7d23d0a19daa76ee"
   }
 ]
