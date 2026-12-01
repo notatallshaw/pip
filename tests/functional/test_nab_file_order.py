@@ -2,6 +2,7 @@ import pytest
 
 from tests.lib import (
     PipTestEnvironment,
+    create_basic_sdist_for_package,
     create_basic_wheel_for_package,
 )
 from tests.lib.resolver import source_restart_positions
@@ -163,3 +164,23 @@ def test_try_another_file_when_preferred_wheel_has_inconsistent_metadata(
 
     script.pip_install_local("pkg", find_links=script.scratch_path)
     script.assert_installed(pkg="1.0")
+
+
+def test_shared_dependency_conflict_avoids_an_older_source_build(
+    script: PipTestEnvironment,
+) -> None:
+    for version in ("1", "2"):
+        create_basic_wheel_for_package(script, "runtime", version)
+        create_basic_wheel_for_package(script, "library", version)
+    create_basic_wheel_for_package(script, "plugin", "5", depends=["runtime<2"])
+    for version in ("4", "3", "2"):
+        create_basic_wheel_for_package(
+            script, "plugin", version, depends=["library<2", "runtime<2"]
+        )
+    create_basic_sdist_for_package(script, "plugin", "1", fails_build=True)
+
+    script.pip_install_local(
+        "runtime", "library", "plugin", find_links=script.scratch_path
+    )
+
+    script.assert_installed(runtime="1", library="2", plugin="5")
