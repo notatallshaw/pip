@@ -351,18 +351,15 @@ class _ReleaseProvider(BaseProvider[_Package, Version], Generic[_Choice]):
     ) -> Version | None:
         """Keep the dependency clauses for releases skipped during this scan."""
         rejected: list[Incompatibility[_Package, Version]] = []
-        blockers: set[tuple[str, Version] | None] = set()
-        first_prepared: _Choice | None = None
-        last_blocker: DecisionConflict | None = None
+        first_blocked: _Choice | None = None
+        common_blocker: DecisionConflict | None = None
 
         def probe(name: str, choice: _Choice, *, check_decisions: bool) -> bool | None:
-            nonlocal first_prepared, last_blocker
+            nonlocal first_blocked, common_blocker
             data = self._prepare(choice)
             if data is None:
                 self._exclude_rejected_release(name, choice)
                 return None
-            if first_prepared is None:
-                first_prepared = choice
 
             conflict = find_dependency_conflict(
                 data.dependencies,
@@ -373,6 +370,19 @@ class _ReleaseProvider(BaseProvider[_Package, Version], Generic[_Choice]):
             if conflict is None or conflict.package == name:
                 return True
 
+            if not rejected and isinstance(conflict, DecisionConflict):
+                first_blocked = choice
+                common_blocker = conflict
+            elif (
+                common_blocker is not None
+                and conflict.package != common_blocker.package
+            ):
+                # Another dependency can fail first. Reconsider the original decision
+                # only if this release independently rules out that same version.
+                required = data.dependencies.get(common_blocker.package)
+                if required is None or common_blocker.version in required:
+                    common_blocker = None
+
             parent: Term[_Package, Version] = Term(
                 name, VersionRange.singleton(choice.version), positive=True
             )
@@ -382,27 +392,23 @@ class _ReleaseProvider(BaseProvider[_Package, Version], Generic[_Choice]):
             rejected.append(
                 Incompatibility([parent, child], cause=IncompatibilityCause.DEPENDENCY)
             )
-
-            if isinstance(conflict, DecisionConflict):
-                last_blocker = conflict
-                blockers.add((conflict.package, conflict.version))
-            else:
-                last_blocker = None
-                blockers.add(None)
             return False
 
         def reconsider(_name: str) -> bool:
-            if last_blocker is None or len(blockers) != 1:
+            if common_blocker is None:
                 return False
-            # Let the first prepared release's dependency drive the backjump.
-            queue_blocker(last_blocker.package, self.backtrack_counts, self.backtracks)
+
+            # Let the first blocked release's dependency drive the backjump.
+            queue_blocker(
+                common_blocker.package, self.backtrack_counts, self.backtracks
+            )
             return True
 
         selected, _, reconsidered = scan_release_batch(
             package, chain((first,), rest), probe, reconsider=reconsider
         )
         if reconsidered:
-            selected = first_prepared
+            selected = first_blocked
         else:
             self.clauses.extend(rejected)
         return None if selected is None else selected.version
