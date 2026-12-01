@@ -22,7 +22,7 @@ from .provider import MetadataProxy, Package, PreferenceProvider
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
 
-    from pip._vendor.nab_resolver.resolver import ResolverProvider, ResolverStats
+    from pip._vendor.nab_resolver.resolver import ResolverStats
     from pip._vendor.nab_resolver.types import RangeProtocol
 
     from .provider import CataloguePreference, PreparedCatalogue
@@ -112,15 +112,17 @@ class PreparedResolution(Generic[CandidateType, RangeType, PinnedRequirementType
         )
         if max_rounds is not None:
             provider.preference.remaining = max_rounds
-        session = cls(
+        if refresh_incomplete:
+            # The provider outlives individual queries. Binding the session here
+            # would keep its catalogue alive until cyclic collection runs.
+            provider.resolver_factory = provider.preference.new_resolver
+
+        return cls(
             provider,
             metadata_admission=admission,
             preferred_candidate=preferred_candidate,
             try_live=try_live,
         )
-        if refresh_incomplete:
-            provider.resolver_factory = session._new_resolver
-        return session
 
     @property
     def stats(self) -> ResolverStats[Hashable]:
@@ -131,16 +133,6 @@ class PreparedResolution(Generic[CandidateType, RangeType, PinnedRequirementType
     def remaining_rounds(self) -> int:
         """Return the solver rounds remaining across this session's queries."""
         return self.provider.preference.remaining
-
-    def _new_resolver(
-        self, provider: ResolverProvider[Package, int], limit: int
-    ) -> Resolver[Package, int]:
-        """Refresh deferred queries only when this snapshot gains a real fact."""
-        return Resolver(
-            provider,
-            max_iterations=limit,
-            availability_generation=lambda: len(self.provider.catalogue.facts),
-        )
 
     def _try_preferred(self) -> dict[str, CandidateType] | None:
         """Validate a disposable incumbent-only view without proving global absence."""
@@ -192,7 +184,7 @@ class PreparedResolution(Generic[CandidateType, RangeType, PinnedRequirementType
         trial.items = self.provider.items
         trial.identities = self.provider.identities
         trial.package_tokens = self.provider.package_tokens
-        resolver = self._new_resolver(trial, self.remaining_rounds)
+        resolver = self.provider.preference.new_resolver(trial, self.remaining_rounds)
         try:
             roots: dict[Package, Range[int]] = {
                 name: trial.encode_range(name, allowed)

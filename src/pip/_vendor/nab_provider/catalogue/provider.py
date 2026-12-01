@@ -113,6 +113,16 @@ class CataloguePreference(
         """Return the catalogue whose immutable facts the search shares."""
         return self._catalogue
 
+    def new_resolver(
+        self, provider: ResolverProvider[Package, int], limit: int
+    ) -> Resolver[Package, int]:
+        """Refresh deferred queries only when this snapshot gains a real fact."""
+        return Resolver(
+            provider,
+            max_iterations=limit,
+            availability_generation=lambda: len(self.catalogue.facts),
+        )
+
 
 class PermissionProxy(HashableRecord):
     """Choose selected parents that permit a yanked candidate."""
