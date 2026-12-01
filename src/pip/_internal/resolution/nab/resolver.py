@@ -158,7 +158,9 @@ class Resolver(BaseResolver):
                     if factory.source_epoch == epoch:
                         raise InstallationError(str(error)) from error
 
-                    remaining = catalogue.remaining_rounds
+                    # Listing candidates can stop a query before its first solver
+                    # round. Count at least one round for the discarded attempt.
+                    remaining = min(catalogue.remaining_rounds, remaining - 1)
                     # Newly observed source choices need the full admission path.
                     try_live = False
                     logger.info("%s. Checking dependencies again.", error)

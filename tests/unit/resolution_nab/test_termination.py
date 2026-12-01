@@ -15,7 +15,8 @@ from pip._internal.index.package_finder import PackageFinder
 from pip._internal.operations.prepare import RequirementPreparer
 from pip._internal.req.constructors import install_req_from_line
 from pip._internal.resolution.nab import resolver as resolver_module
-from pip._internal.resolution.nab.catalogue import PipCatalogue
+from pip._internal.resolution.nab.base import SourceDomainChanged
+from pip._internal.resolution.nab.catalogue import Candidate, PipCatalogue
 from pip._internal.resolution.nab.resolver import Resolver
 
 
@@ -47,6 +48,32 @@ def test_resolver_reports_exhausted_work_budget(
     with pytest.raises(InstallationError) as failure:
         resolver._resolve(collected)
 
+    assert isinstance(failure.value.__cause__, ResolutionLimitError)
+
+
+def test_source_change_during_listing_uses_the_last_round(
+    resolver: Resolver, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(resolver_module, "DEFAULT_MAX_ITERATIONS", 1)
+    listings: list[str] = []
+
+    def list_candidates(catalogue: PipCatalogue, package: str) -> tuple[Candidate, ...]:
+        listings.append(package)
+        if len(listings) == 1:
+            catalogue.factory.source_epoch += 1
+            raise SourceDomainChanged("Found a new source")
+
+        return ()
+
+    monkeypatch.setattr(PipCatalogue, "read_choices", list_candidates)
+    collected = resolver.factory.collect_root_requirements(
+        [install_req_from_line("probe")]
+    )
+
+    with pytest.raises(InstallationError) as failure:
+        resolver._resolve(collected)
+
+    assert listings == ["probe"]
     assert isinstance(failure.value.__cause__, ResolutionLimitError)
 
 
