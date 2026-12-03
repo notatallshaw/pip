@@ -184,12 +184,13 @@ def installed_metadata_listing(
     if not yanked:
         return script.scratch_path
 
-    yanked = create_basic_wheel_for_package(script, "app", "4")
+    yanked_wheel = create_basic_wheel_for_package(script, "app", "4")
     listing = script.scratch_path / "links.html"
     listing.write_text(
         f'<a href="{valid.name}">{valid.name}</a>\n'
         f'<a href="{rejected.name}">{rejected.name}</a>\n'
-        f'<a href="{yanked.name}" data-yanked="yanked">{yanked.name}</a>\n'
+        f'<a href="{yanked_wheel.name}" data-yanked="withdrawn">'
+        f"{yanked_wheel.name}</a>\n"
     )
     return listing
 
