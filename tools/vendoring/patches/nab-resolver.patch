@@ -13,6 +13,81 @@ diff --git a/src/pip/_vendor/nab_resolver/__init__.py b/src/pip/_vendor/nab_reso
      nab_resolver.root       ROOT
      nab_resolver.testing    ProviderConformanceError, ProviderScenario, check_provider,
                              check_provider_scenarios
+diff --git a/src/pip/_vendor/nab_resolver/conflict.py b/src/pip/_vendor/nab_resolver/conflict.py
+--- a/src/pip/_vendor/nab_resolver/conflict.py
++++ b/src/pip/_vendor/nab_resolver/conflict.py
+@@ -13,7 +13,6 @@
+     "nab_resolver.errors",
+     "nab_resolver.incompat_index",
+     "nab_resolver.partial_solution",
+-    "nab_resolver.report",
+     "nab_resolver.root",
+     "nab_resolver.types",
+ )
+@@ -23,7 +22,6 @@
+ from .errors import ResolutionInvariantError, ResolutionStalledError
+ from .incompat_index import add_incompatibility
+ from .partial_solution import PartialSolution
+-from .report import explain_failure
+ from .root import ROOT
+ from .types import Incompatibility, IncompatibilityCause
+ 
+@@ -93,11 +91,7 @@
+ 
+     for _ in range(step_budget):
+         if is_terminal_incompatibility(current_incompatibility):
+-            raise explain_failure(
+-                current_incompatibility,
+-                resolver.provider.narrow_for_display,
+-                resolver.format_range,
+-            )
++            break
+ 
+         satisfier_result = find_most_recent_satisfier(
+             resolver.solution, current_incompatibility
+@@ -153,11 +147,7 @@
+             backjump_target = max(backjump_target, 0)
+ 
+             if backjump_target == 0:
+-                raise explain_failure(
+-                    current_incompatibility,
+-                    resolver.provider.narrow_for_display,
+-                    resolver.format_range,
+-                )
++                break
+ 
+             from_level = resolver.solution.decision_level
+             resolver.solution.backtrack(backjump_target)
+@@ -204,13 +194,22 @@
+             cause_right=cause,
+         )
+ 
+-    stalled_message = (
+-        f"Conflict resolution made no progress in {step_budget} steps; this is "
+-        "a resolver bug rather than an unsatisfiable requirement. Stalled on "
+-        f"{current_incompatibility!r}"
+-    )
+-    raise ResolutionStalledError(
+-        stalled_message, incompatibility=current_incompatibility
++    else:
++        stalled_message = (
++            f"Conflict resolution made no progress in {step_budget} steps; this is "
++            "a resolver bug rather than an unsatisfiable requirement. Stalled on "
++            f"{current_incompatibility!r}"
++        )
++        raise ResolutionStalledError(
++            stalled_message, incompatibility=current_incompatibility
++        )
++
++    from .report import explain_failure  # noqa: PLC0415 - format only terminal proofs.
++
++    raise explain_failure(
++        current_incompatibility,
++        resolver.provider.narrow_for_display,
++        resolver.format_range,
+     )
+ 
+ 
 diff --git a/src/pip/_vendor/nab_resolver/decide.py b/src/pip/_vendor/nab_resolver/decide.py
 --- a/src/pip/_vendor/nab_resolver/decide.py
 +++ b/src/pip/_vendor/nab_resolver/decide.py
