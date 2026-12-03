@@ -12,7 +12,7 @@ from collections import defaultdict
 from collections.abc import Iterator
 from typing import NamedTuple
 
-from pip._vendor.nab_provider.catalogue.preference import IncompletePreferenceError
+from pip._vendor.nab_provider.catalogue.admission import IncompleteAdmissionError
 from pip._vendor.nab_resolver.errors import ResolutionError
 from pip._vendor.nab_resolver.resolver import DEFAULT_MAX_ITERATIONS
 from pip._vendor.packaging.utils import canonicalize_name
@@ -32,11 +32,11 @@ from pip._internal.resolution.base import (
 )
 from pip._internal.resolution.nab.base import (
     Candidate,
+    CandidateSourcesChanged,
     Constraint,
     Requirement,
-    SourceDomainChanged,
 )
-from pip._internal.resolution.nab.catalogue import PipCatalogue
+from pip._internal.resolution.nab.catalogue import PipCandidateCatalogue
 from pip._internal.resolution.nab.factory import CollectedRootRequirements, Factory
 from pip._internal.resolution.nab.reporter import (
     PipDebuggingReporter,
@@ -141,7 +141,7 @@ class Resolver(BaseResolver):
         with _collector_paused(), factory.catalogue_context():
             while True:
                 epoch = factory.source_epoch
-                catalogue = PipCatalogue(
+                catalogue = PipCandidateCatalogue(
                     factory,
                     collected,
                     ignore_dependencies=self.ignore_dependencies,
@@ -154,7 +154,7 @@ class Resolver(BaseResolver):
                         on_candidate_considered=progress.candidate_considered,
                         try_live=try_live,
                     )
-                except SourceDomainChanged as error:
+                except CandidateSourcesChanged as error:
                     if factory.source_epoch == epoch:
                         raise InstallationError(str(error)) from error
 
@@ -165,7 +165,7 @@ class Resolver(BaseResolver):
                     try_live = False
                     logger.info("%s. Checking dependencies again.", error)
                     continue
-                except IncompletePreferenceError as error:
+                except IncompleteAdmissionError as error:
                     raise InstallationError(
                         f"No matching installation found: {error}"
                     ) from error
@@ -186,7 +186,7 @@ class Resolver(BaseResolver):
         selected = {}
         index_reinstalls = set()
         for name, choice in solution.candidates.items():
-            selected[name] = catalogue.selected_data(choice).native
+            selected[name] = catalogue.selected_data(choice).pip_candidate
             if (
                 choice.artifact is not None
                 and catalogue.installed_version(name) == choice.version

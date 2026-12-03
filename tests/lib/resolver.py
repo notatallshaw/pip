@@ -11,11 +11,11 @@ def yanked_listing(
     script: PipTestEnvironment,
     packages: list[tuple[str, str, list[str]]],
     *,
-    withdrawn: set[tuple[str, str]] | None = None,
+    yanked: set[tuple[str, str]] | None = None,
 ) -> Path:
-    """Build wheels and a local listing with the requested withdrawn files."""
-    if withdrawn is None:
-        withdrawn = {("dep", "2.0")}
+    """Build wheels and a local listing with the requested yanked files."""
+    if yanked is None:
+        yanked = {("dep", "2.0")}
     files = script.scratch_path / "files"
     files.mkdir()
     links = []
@@ -24,7 +24,7 @@ def yanked_listing(
             script, name, version, depends=dependencies
         )
         wheel = wheel.rename(files / wheel.name)
-        flag = ' data-yanked="withdrawn"' if (name, version) in withdrawn else ""
+        flag = ' data-yanked="yanked"' if (name, version) in yanked else ""
         links.append(f'<a href="files/{wheel.name}"{flag}>{wheel.name}</a>')
     path = script.scratch_path / "links.html"
     path.write_text("\n".join(links))

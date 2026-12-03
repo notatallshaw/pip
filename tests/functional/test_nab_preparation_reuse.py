@@ -76,14 +76,13 @@ def test_unread_url_does_not_retry_after_static_failure(
             script, "bridge", "1.0.0", depends=[f"dep @ {direct.as_uri()}"]
         )
     elif group == "yanked":
-        withdrawn = create_basic_wheel_for_package(script, "bridge", "2.0")
-        files = script.scratch_path / "withdrawn"
+        yanked = create_basic_wheel_for_package(script, "bridge", "2.0")
+        files = script.scratch_path / "yanked"
         files.mkdir()
-        withdrawn = withdrawn.rename(files / withdrawn.name)
+        yanked = yanked.rename(files / yanked.name)
         listing = script.scratch_path / "links.html"
         listing.write_text(
-            f'<a href="{withdrawn.as_uri()}" data-yanked="withdrawn">'
-            f"{withdrawn.name}</a>"
+            f'<a href="{yanked.as_uri()}" data-yanked="yanked">{yanked.name}</a>'
         )
         options = ("--find-links", str(listing))
 

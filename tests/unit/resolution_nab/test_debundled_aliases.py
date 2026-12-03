@@ -28,11 +28,13 @@ except IncompleteSelectionError as error:
 else:
     raise AssertionError("incomplete external selection was accepted")
 
-from pip._internal.resolution.nab.catalogue import Candidate
+from pip._internal.resolution.nab.catalogue import CatalogueCandidate
 from pip._vendor.packaging.version import Version
 from nab_provider.catalogue.versions import VersionCandidate
 
-assert isinstance(Candidate("probe", Version("1"), withdrawn=False), VersionCandidate)
+assert isinstance(
+    CatalogueCandidate("probe", Version("1"), yanked=False), VersionCandidate
+)
 
 assert Path(sys.modules["nab_resolver.result"].__file__).is_relative_to(external)
 external_versions = sys.modules["nab_provider.catalogue.versions"]
@@ -43,13 +45,13 @@ from nab_resolver.root import ROOT as canonical_root
 
 assert ROOT is canonical_root
 
-from pip._vendor.nab_provider.catalogue.releases import PreparedVersionResolution
+from pip._vendor.nab_provider.catalogue.release_search import PythonFileResolution
 from pip._vendor.nab_provider.catalogue.versions import (
-    PreparedVersionCatalogue, VersionCandidateData,
+    VersionCandidateCatalogue, VersionCandidateMetadata,
 )
 from pip._vendor.packaging.ranges import VersionRange
 
-class Catalogue(PreparedVersionCatalogue):
+class Catalogue(VersionCandidateCatalogue):
     range_type = VersionRange
 
     @staticmethod
@@ -62,7 +64,7 @@ class Catalogue(PreparedVersionCatalogue):
 
     def read_choices(self, package):
         version = Version({"app": "1", "dep": "2"}[package])
-        return (VersionCandidate(package, version, withdrawn=False),)
+        return (VersionCandidate(package, version, yanked=False),)
 
     def ordered(self, package, allowed):
         return self.order_candidates(package, allowed, self.choices(package))
@@ -72,10 +74,10 @@ class Catalogue(PreparedVersionCatalogue):
             {"dep": VersionRange.singleton(Version("2"))}
             if candidate.package == "app" else {}
         )
-        return VersionCandidateData(dependencies, ())
+        return VersionCandidateMetadata(dependencies, ())
 
 catalogue = Catalogue(unavailable_reason="unavailable")
-session = PreparedVersionResolution.from_catalogue(
+session = PythonFileResolution.from_catalogue(
     catalogue, {"app": VersionRange.singleton(Version("1"))}, (), {}, try_live=True,
 )
 solution = session.solve()

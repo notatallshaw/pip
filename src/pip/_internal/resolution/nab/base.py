@@ -17,7 +17,7 @@ from pip._internal.utils.hashes import FAVORITE_HASH, Hashes
 CandidateLookup = tuple[Optional["Candidate"], InstallRequirement | None]
 
 
-class SourceDomainChanged(Exception):
+class CandidateSourcesChanged(Exception):
     """A newly observed source invalidates the current query."""
 
 

@@ -8,13 +8,15 @@ from pip._vendor.packaging.version import Version
 from pip._internal.metadata import MemoryWheel
 from pip._internal.metadata.importlib import Distribution
 from pip._internal.req.constructors import install_req_from_line
-from pip._internal.resolution.nab.catalogue import PipCatalogue
+from pip._internal.resolution.nab.catalogue import PipCandidateCatalogue
 from pip._internal.resolution.nab.factory import Factory
 
 from tests.lib.wheel import make_wheel
 
 
-def installed_catalogue(factory: Factory, requirements: list[str]) -> PipCatalogue:
+def installed_catalogue(
+    factory: Factory, requirements: list[str]
+) -> PipCandidateCatalogue:
     """Build a catalogue with probe1 installed and the given inputs."""
     wheel = make_wheel("probe", "1")
     dist = Distribution.from_wheel(
@@ -24,7 +26,7 @@ def installed_catalogue(factory: Factory, requirements: list[str]) -> PipCatalog
     collected = factory.collect_root_requirements(
         [install_req_from_line(requirement) for requirement in requirements]
     )
-    return PipCatalogue(
+    return PipCandidateCatalogue(
         factory,
         collected,
         ignore_dependencies=False,

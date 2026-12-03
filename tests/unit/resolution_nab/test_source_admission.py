@@ -3,7 +3,7 @@
 import pytest
 
 from pip._internal.req.constructors import install_req_from_line
-from pip._internal.resolution.nab.catalogue import PipCatalogue
+from pip._internal.resolution.nab.catalogue import PipCandidateCatalogue
 from pip._internal.resolution.nab.factory import Factory
 
 from tests.lib import TestData
@@ -26,7 +26,7 @@ def test_known_source_needs_an_active_declaration(
         if rooted
         else [install_req_from_line("simplewheel")]
     )
-    catalogue = PipCatalogue(
+    catalogue = PipCandidateCatalogue(
         factory,
         collected,
         ignore_dependencies=False,

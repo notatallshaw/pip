@@ -11,13 +11,13 @@ def test_unmatched_yank_cannot_admit_a_prerelease(
     packages = [("dep", "4", ["missing==1"]), ("dep", "4rc1", [])]
     if unrelated:
         packages += [("other", "2", []), ("other", "1", [])]
-        withdrawn = {("other", "2")}
+        yanked = {("other", "2")}
         roots = ["dep>=3", "other"]
     else:
         packages += [("dep", "2", [])]
-        withdrawn = {("dep", "2")}
+        yanked = {("dep", "2")}
         roots = ["dep>=3"]
-    listing = yanked_listing(script, packages, withdrawn=withdrawn)
+    listing = yanked_listing(script, packages, yanked=yanked)
 
     script.pip_install_local(*roots, find_links=listing, expect_error=True)
     script.assert_not_installed("dep")

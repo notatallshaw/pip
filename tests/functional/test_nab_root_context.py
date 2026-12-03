@@ -60,7 +60,8 @@ def test_root_extras_keep_requested_metadata_after_transitive_preparation(
     app = next(item for item in report["install"] if item["metadata"]["name"] == "app")
     assert app["requested"] is True
     assert app["requested_extras"] == ["feature"]
-    assert script.site_packages / "app-2.0.dist-info/REQUESTED" in result.files_created
+    site_packages = script.site_packages_path.relative_to(script.base_path)
+    result.did_create(site_packages / "app-2.0.dist-info/REQUESTED")
 
 
 @pytest.mark.parametrize("ignore_installed", [False, True])

@@ -5,7 +5,7 @@ import pytest
 
 from pip._internal.req.constructors import install_req_from_line
 from pip._internal.resolution.nab.base import Candidate, Requirement
-from pip._internal.resolution.nab.catalogue import PipCatalogue
+from pip._internal.resolution.nab.catalogue import PipCandidateCatalogue
 from pip._internal.resolution.nab.factory import Factory
 
 from tests.lib import TestData
@@ -14,7 +14,7 @@ from tests.lib import TestData
 def candidates_for(factory: Factory, spec: str) -> tuple[Requirement, list[Candidate]]:
     collected = factory.collect_root_requirements([install_req_from_line(spec)])
     (requirement,) = collected.requirements
-    catalogue = PipCatalogue(
+    catalogue = PipCandidateCatalogue(
         factory,
         collected,
         ignore_dependencies=False,
@@ -96,7 +96,7 @@ def test_new_resolver_full_resolve(factory: Factory) -> None:
     collected = factory.collect_root_requirements(
         [install_req_from_line("simplewheel")]
     )
-    catalogue = PipCatalogue(
+    catalogue = PipCandidateCatalogue(
         factory,
         collected,
         ignore_dependencies=False,

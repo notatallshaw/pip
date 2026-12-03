@@ -51,10 +51,10 @@ from pip._internal.utils.virtualenv import running_under_virtualenv
 
 from .base import (
     Candidate,
+    CandidateSourcesChanged,
     Constraint,
     Requirement,
     RequirementCause,
-    SourceDomainChanged,
     intersect_hash_options,
     source_link_without_hashes,
     source_links_equivalent,
@@ -111,7 +111,7 @@ class Factory:
         self._finder = finder
         self.preparer = preparer
         self._wheel_cache = wheel_cache
-        self._python_candidate = RequiresPythonCandidate(py_version_info)
+        self.python_candidate = RequiresPythonCandidate(py_version_info)
         self._make_install_req_from_spec = make_install_req
         self._use_user_site = use_user_site
         self._force_reinstall = force_reinstall
@@ -715,7 +715,9 @@ class Factory:
             self.observed_self_sources.add(key)
 
         self.source_epoch += 1
-        raise SourceDomainChanged(f"Found a new source for {candidate.project_name}")
+        raise CandidateSourcesChanged(
+            f"Found a new source for {candidate.project_name}"
+        )
 
     def _make_requirements_from_install_req(
         self,
@@ -877,7 +879,7 @@ class Factory:
         # Don't bother creating a dependency for an empty Requires-Python.
         if not str(specifier):
             return None
-        return RequiresPythonRequirement(specifier, self._python_candidate)
+        return RequiresPythonRequirement(specifier, self.python_candidate)
 
     def get_wheel_cache_entry(self, link: Link, name: str | None) -> CacheEntry | None:
         """Look up a cached wheel matching the link, package and supported tags."""
@@ -923,7 +925,7 @@ class Factory:
     ) -> UnsupportedPythonVersion:
         assert causes, "Requires-Python error reported with no cause"
 
-        version = self._python_candidate.version
+        version = self.python_candidate.version
 
         if len(causes) == 1:
             specifier = str(causes[0].requirement.specifier)
@@ -1056,7 +1058,7 @@ class Factory:
             cause
             for cause in requirement_causes
             if isinstance(cause.requirement, RequiresPythonRequirement)
-            and not cause.requirement.is_satisfied_by(self._python_candidate)
+            and not cause.requirement.is_satisfied_by(self.python_candidate)
         ]
         if requires_python_causes:
             # The comprehension above makes sure all Requirement instances are

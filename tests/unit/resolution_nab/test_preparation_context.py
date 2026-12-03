@@ -13,7 +13,7 @@ from pip._internal.models.link import Link
 from pip._internal.req.constructors import install_req_from_line
 from pip._internal.req.req_install import InstallRequirement
 from pip._internal.resolution.nab.candidates import LinkCandidate
-from pip._internal.resolution.nab.catalogue import PipCatalogue
+from pip._internal.resolution.nab.catalogue import PipCandidateCatalogue
 from pip._internal.resolution.nab.factory import Factory
 
 from tests.lib.wheel import make_wheel
@@ -54,7 +54,7 @@ def test_direct_metadata_does_not_reuse_a_configured_index_dependency_list(
         name=canonicalize_name("probe"),
     )
     collected = factory.collect_root_requirements([])
-    catalogue = PipCatalogue(
+    catalogue = PipCandidateCatalogue(
         factory,
         collected,
         ignore_dependencies=False,

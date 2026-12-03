@@ -15,16 +15,19 @@ from pip._internal.resolution.nab.base import RequirementCause
 from pip._internal.resolution.nab.requirements import UnsatisfiableRequirement
 
 if TYPE_CHECKING:
-    from pip._vendor.nab_provider.catalogue.provider import PreferenceProvider
+    from pip._vendor.nab_provider.catalogue.file_search import FileSearchProvider
     from pip._vendor.nab_resolver.types import RangeProtocol
     from pip._vendor.packaging.ranges import VersionRange
     from pip._vendor.packaging.requirements import Requirement as PinDeclaration
 
-    from pip._internal.resolution.nab.catalogue import Candidate, PipCatalogue
+    from pip._internal.resolution.nab.catalogue import (
+        CatalogueCandidate,
+        PipCandidateCatalogue,
+    )
 
 
 def native_requirement_causes(
-    catalogue: PipCatalogue,
+    catalogue: PipCandidateCatalogue,
     *,
     parent: object | None,
     child: object,
@@ -51,7 +54,7 @@ def native_requirement_causes(
         for requirement in data.requirements:
             if requirement.name != child:
                 continue
-            yield RequirementCause(requirement, data.native)
+            yield RequirementCause(requirement, data.pip_candidate)
 
             # A rejected URL still needs its conflicting mandatory source.
             if (
@@ -67,8 +70,8 @@ def native_requirement_causes(
 
 def catalogue_installation_error(
     error: ResolutionError,
-    proxy: PreferenceProvider[Candidate, VersionRange, PinDeclaration],
-    catalogue: PipCatalogue,
+    proxy: FileSearchProvider[CatalogueCandidate, VersionRange, PinDeclaration],
+    catalogue: PipCandidateCatalogue,
 ) -> Exception:
     """Render a prepared-query failure using Pip's original declarations."""
     selected = select_dependency_causes(

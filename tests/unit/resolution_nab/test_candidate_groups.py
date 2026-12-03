@@ -9,7 +9,7 @@ from pip._internal.index.package_finder import PackageFinder
 from pip._internal.models.candidate import InstallationCandidate
 from pip._internal.models.link import Link
 from pip._internal.req.constructors import install_req_from_line
-from pip._internal.resolution.nab.catalogue import PipCatalogue
+from pip._internal.resolution.nab.catalogue import PipCandidateCatalogue
 from pip._internal.resolution.nab.factory import Factory
 
 
@@ -59,7 +59,7 @@ def test_excluded_groups_do_not_change_the_provider(
     inputs = [install_req_from_line(item) for item in requirements]
     inputs.extend(install_req_from_line(item, constraint=True) for item in constraints)
     collected = factory.collect_root_requirements(inputs)
-    catalogue = PipCatalogue(
+    catalogue = PipCandidateCatalogue(
         factory,
         collected,
         ignore_dependencies=False,
@@ -99,7 +99,7 @@ def test_temporary_solver_bounds_cannot_hide_an_input_eligible_group(
         )
     monkeypatch.setattr(finder, "find_all_candidates", lambda _name: artifacts)
     collected = factory.collect_root_requirements([install_req_from_line("probe")])
-    catalogue = PipCatalogue(
+    catalogue = PipCandidateCatalogue(
         factory,
         collected,
         ignore_dependencies=False,

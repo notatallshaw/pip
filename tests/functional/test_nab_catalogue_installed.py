@@ -7,6 +7,12 @@ import pytest
 
 from tests.lib import PipTestEnvironment, TestData, create_basic_wheel_for_package
 from tests.lib.resolver import source_restart_positions, tracked_install
+from tests.lib.server import (
+    file_response,
+    make_mock_server,
+    package_page,
+    server_running,
+)
 from tests.lib.wheel import make_wheel
 
 
@@ -77,6 +83,40 @@ def test_catalogue_can_replace_an_installed_dependency_conflict(
     script.pip_install_local("sample", "child==1", find_links=script.scratch_path)
 
     script.assert_installed(sample="2", child="1")
+
+
+def test_requested_replacement_reuses_installed_dependencies(
+    script: PipTestEnvironment,
+) -> None:
+    install_initial(script, "1", ["child>=1"])
+    bridge = create_basic_wheel_for_package(
+        script, "bridge", "1", depends=["sample>=1", "child>=1"]
+    )
+    child = create_basic_wheel_for_package(script, "child", "1")
+    script.pip("install", "--no-index", bridge, child)
+
+    replacement = create_basic_wheel_for_package(
+        script, "sample", "2", depends=["child>=1"]
+    )
+    download = f"/files/{replacement.name}"
+    responses = {
+        "/simple/sample/": package_page({replacement.name: download}),
+        "/simple/bridge/": package_page({}),
+        "/simple/child/": package_page({}),
+        download: file_response(replacement),
+    }
+    server = make_mock_server()
+    server.mock.side_effect = lambda environ, start_response: responses[
+        environ["PATH_INFO"]
+    ]
+    index = f"http://{server.host}:{server.port}/simple/"
+
+    with server_running(server):
+        script.pip("install", "--index-url", index, "bridge", "sample>=2")
+
+    script.assert_installed(sample="2", bridge="1", child="1")
+    requested = [call.args[0]["PATH_INFO"] for call in server.mock.call_args_list]
+    assert requested == ["/simple/sample/", download]
 
 
 def test_catalogue_widening_preserves_installed_only_version(

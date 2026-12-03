@@ -9,7 +9,10 @@ from pip._vendor.packaging.version import Version
 from pip._internal.models.candidate import InstallationCandidate
 from pip._internal.models.link import Link
 from pip._internal.resolution.nab.candidates import as_base_candidate
-from pip._internal.resolution.nab.catalogue import Candidate, PipCatalogue
+from pip._internal.resolution.nab.catalogue import (
+    CatalogueCandidate,
+    PipCandidateCatalogue,
+)
 from pip._internal.resolution.nab.factory import Factory
 
 
@@ -18,9 +21,9 @@ def test_catalogue_identity_rehashes_after_cross_seed_pickle() -> None:
 from pip._vendor.packaging.version import Version
 from pip._internal.models.candidate import InstallationCandidate
 from pip._internal.models.link import Link
-from pip._internal.resolution.nab.catalogue import Candidate
+from pip._internal.resolution.nab.catalogue import CatalogueCandidate
 artifact = InstallationCandidate('probe', '1.0', Link('https://index.invalid/probe-1.0-py3-none-any.whl'))
-candidate = Candidate('probe', Version('1.0'), withdrawn=False, artifact=artifact)
+candidate = CatalogueCandidate('probe', Version('1.0'), yanked=False, artifact=artifact)
 """
     payload = subprocess.check_output(
         [
@@ -45,10 +48,10 @@ candidate = Candidate('probe', Version('1.0'), withdrawn=False, artifact=artifac
 
 def test_equal_versions_keep_distinct_files_and_original_labels() -> None:
     choices = [
-        Candidate(
+        CatalogueCandidate(
             "probe",
             Version(version),
-            withdrawn=False,
+            yanked=False,
             artifact=InstallationCandidate("probe", version, Link(url)),
         )
         for version, url in (
@@ -61,8 +64,8 @@ def test_equal_versions_keep_distinct_files_and_original_labels() -> None:
     assert len(set(choices)) == 3
     assert [choice.label for choice in choices] == ["1", "1", "1.0"]
     for choice in choices:
-        assert PipCatalogue.base_candidate(choice) == choice
-        assert PipCatalogue.base_candidate(choice).artifact is choice.artifact
+        assert PipCandidateCatalogue.base_candidate(choice) == choice
+        assert PipCandidateCatalogue.base_candidate(choice).artifact is choice.artifact
 
 
 def test_prepared_source_keys_keep_direct_and_index_provenance(
@@ -95,16 +98,16 @@ def test_source_modes_remain_distinct_in_candidate_sets() -> None:
     link = Link("file:///source/probe-1-py3-none-any.whl")
     modes = [(False, False), (True, False), (False, True)]
     choices = [
-        Candidate(
-            "probe", Version("1"), withdrawn=False, source_key=(link, editable, direct)
+        CatalogueCandidate(
+            "probe", Version("1"), yanked=False, source_key=(link, editable, direct)
         )
         for editable, direct in modes
     ]
     equivalent = [
-        Candidate(
+        CatalogueCandidate(
             "probe",
             Version("1"),
-            withdrawn=False,
+            yanked=False,
             source_key=(Link(link.url), editable, direct),
         )
         for editable, direct in modes

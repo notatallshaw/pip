@@ -39,7 +39,7 @@ def test_transitive_pin_keeps_the_parent_without_a_restart(
     )
     assert not source_restart_positions(result.stdout)
     assert (
-        "Using a yanked file for dep 2.0 (dep-2.0-py2.py3-none-any.whl): withdrawn"
+        "Using a yanked file for dep 2.0 (dep-2.0-py2.py3-none-any.whl): yanked"
         in result.stderr
     )
     script.assert_installed(app="2.0", dep="2.0")
@@ -139,9 +139,9 @@ def mixed_files_listing(
     withdrawn_dependency: str | None = "tools==2",
     extra_only: bool = False,
 ) -> Path:
-    """Give one version live and withdrawn wheels with different dependencies."""
+    """Give one version live and yanked wheels with different dependencies."""
     links = []
-    for build, dependency, withdrawn in [
+    for build, dependency, yanked in [
         (1, live_dependency, False),
         (2, withdrawn_dependency, True),
     ]:
@@ -159,7 +159,7 @@ def mixed_files_listing(
                 **({} if requirement is None else {"Requires-Dist": requirement}),
             },
         ).save_to(script.scratch_path / filename)
-        flag = ' data-yanked="withdrawn"' if withdrawn else ""
+        flag = ' data-yanked="yanked"' if yanked else ""
         links.append(f'<a href="{filename}"{flag}>{filename}</a>')
     for version in ("1", "2"):
         wheel = create_basic_wheel_for_package(script, "tools", version)
@@ -294,7 +294,7 @@ def test_live_file_preference_uses_known_sources(
     if upfront:
         requirements.append(f"{name} @ {direct.as_uri()}")
 
-    # The exact dep pin permits the withdrawn artifact in the known source domain.
+    # The exact dep pin permits the yanked artifact in the known source domain.
     script.pip_expect_warning = True
     result = tracked_install(
         script,
@@ -376,7 +376,7 @@ def test_yanked_pin_rejects_an_incompatible_python(script: PipTestEnvironment) -
         name="dep", version="2.0", metadata_updates={"Requires-Python": ">=100"}
     ).save_to(wheel)
     listing = script.scratch_path / "links.html"
-    listing.write_text(f'<a href="{wheel.name}" data-yanked="withdrawn">wheel</a>')
+    listing.write_text(f'<a href="{wheel.name}" data-yanked="yanked">wheel</a>')
     result = script.pip_install_local("dep==2.0", find_links=listing, expect_error=True)
 
     assert ">=100" in result.stderr
@@ -443,7 +443,7 @@ def test_yanking_preserves_a_satisfied_installed_prerelease(
     listing = yanked_listing(
         script,
         [("dep", "1.0", []), ("app", "2.0", ["dep>=1"])],
-        withdrawn={("app", "2.0")},
+        yanked={("app", "2.0")},
     )
     script.pip_install_local("app==2.0", find_links=listing, allow_stderr_warning=True)
 

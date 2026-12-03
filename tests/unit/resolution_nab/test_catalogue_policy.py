@@ -13,7 +13,7 @@ from pip._internal.models.link import Link
 from pip._internal.req.constructors import install_req_from_line
 from pip._internal.req.req_install import InstallRequirement
 from pip._internal.resolution.nab.candidates import LinkCandidate
-from pip._internal.resolution.nab.catalogue import PipCatalogue
+from pip._internal.resolution.nab.catalogue import PipCandidateCatalogue
 from pip._internal.resolution.nab.factory import Factory
 
 from tests.lib.wheel import make_wheel
@@ -36,7 +36,7 @@ def test_upgrade_policy_uses_requested_base_names(
     collected = factory.collect_root_requirements(
         [install_req_from_line(item, user_supplied=True) for item in requested]
     )
-    catalogue = PipCatalogue(
+    catalogue = PipCandidateCatalogue(
         factory, collected, ignore_dependencies=False, upgrade_strategy=strategy
     )
 
@@ -75,7 +75,7 @@ def test_no_deps_preserves_requires_python(
         name=canonicalize_name("probe"),
         version=Version("1"),
     )
-    catalogue = PipCatalogue(
+    catalogue = PipCandidateCatalogue(
         factory,
         factory.collect_root_requirements([]),
         ignore_dependencies=ignore_dependencies,

@@ -10,7 +10,7 @@ from pip._internal.index.package_finder import PackageFinder
 from pip._internal.models.release_control import ReleaseControl
 from pip._internal.models.search_scope import SearchScope
 from pip._internal.req.constructors import install_req_from_line
-from pip._internal.resolution.nab.catalogue import PipCatalogue
+from pip._internal.resolution.nab.catalogue import PipCandidateCatalogue
 from pip._internal.resolution.nab.factory import Factory
 
 from tests.lib.wheel import make_wheel
@@ -23,7 +23,7 @@ def local_catalogue(
     graph: dict[str, dict[str, list[str]]],
     roots: list[str],
     constraints: tuple[str, ...] = (),
-) -> PipCatalogue:
+) -> PipCandidateCatalogue:
     # Pip caches local directory listings beyond the parametrized test case.
     directory = Path(mkdtemp(dir=directory))
     for package, releases in graph.items():
@@ -35,7 +35,7 @@ def local_catalogue(
     finder.search_scope = SearchScope([str(directory)], [], True)
     inputs = [install_req_from_line(root) for root in roots]
     inputs.extend(install_req_from_line(item, constraint=True) for item in constraints)
-    return PipCatalogue(
+    return PipCandidateCatalogue(
         factory,
         factory.collect_root_requirements(inputs),
         ignore_dependencies=False,
@@ -57,7 +57,7 @@ def test_selected_graph_retains_the_finder_files(
 
     assert solution.edges == (("app", "dep"),)
     for name, choice in solution.candidates.items():
-        link = catalogue.selected_data(choice).native.source_link
+        link = catalogue.selected_data(choice).pip_candidate.source_link
         assert link is not None
         assert link.file_path == str(next(tmp_path.rglob(f"{name}-1-*.whl")))
 

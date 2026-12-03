@@ -2,7 +2,7 @@
 
 import pytest
 
-from pip._vendor.nab_provider.preference import IncompletePreferenceError
+from pip._vendor.nab_provider.catalogue.admission import IncompleteAdmissionError
 from pip._vendor.nab_resolver.errors import (
     ResolutionError,
     ResolutionInvariantError,
@@ -15,8 +15,11 @@ from pip._internal.index.package_finder import PackageFinder
 from pip._internal.operations.prepare import RequirementPreparer
 from pip._internal.req.constructors import install_req_from_line
 from pip._internal.resolution.nab import resolver as resolver_module
-from pip._internal.resolution.nab.base import SourceDomainChanged
-from pip._internal.resolution.nab.catalogue import Candidate, PipCatalogue
+from pip._internal.resolution.nab.base import CandidateSourcesChanged
+from pip._internal.resolution.nab.catalogue import (
+    CatalogueCandidate,
+    PipCandidateCatalogue,
+)
 from pip._internal.resolution.nab.resolver import Resolver
 
 
@@ -57,15 +60,17 @@ def test_source_change_during_listing_uses_the_last_round(
     monkeypatch.setattr(resolver_module, "DEFAULT_MAX_ITERATIONS", 1)
     listings: list[str] = []
 
-    def list_candidates(catalogue: PipCatalogue, package: str) -> tuple[Candidate, ...]:
+    def list_candidates(
+        catalogue: PipCandidateCatalogue, package: str
+    ) -> tuple[CatalogueCandidate, ...]:
         listings.append(package)
         if len(listings) == 1:
             catalogue.factory.source_epoch += 1
-            raise SourceDomainChanged("Found a new source")
+            raise CandidateSourcesChanged("Found a new source")
 
         return ()
 
-    monkeypatch.setattr(PipCatalogue, "read_choices", list_candidates)
+    monkeypatch.setattr(PipCandidateCatalogue, "read_choices", list_candidates)
     collected = resolver.factory.collect_root_requirements(
         [install_req_from_line("probe")]
     )
@@ -81,7 +86,7 @@ def test_source_change_during_listing_uses_the_last_round(
     "error_type",
     [
         ResolutionError,
-        IncompletePreferenceError,
+        IncompleteAdmissionError,
         ResolutionLimitError,
         ResolutionStalledError,
         ResolutionInvariantError,
@@ -95,13 +100,15 @@ def test_terminal_errors_do_not_restart_after_source_discovery(
     attempts = 0
     original = error_type("analysis interrupted")
 
-    def stop(catalogue: PipCatalogue, *_args: object, **_kwargs: object) -> None:
+    def stop(
+        catalogue: PipCandidateCatalogue, *_args: object, **_kwargs: object
+    ) -> None:
         nonlocal attempts
         attempts += 1
         catalogue.factory.source_epoch += 1
         raise original
 
-    monkeypatch.setattr(PipCatalogue, "solve", stop)
+    monkeypatch.setattr(PipCandidateCatalogue, "solve", stop)
     collected = resolver.factory.collect_root_requirements([])
 
     with pytest.raises(InstallationError, match="analysis interrupted") as failure:
