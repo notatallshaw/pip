@@ -178,7 +178,7 @@ substitute = [
 ]
 drop = [
   # Keep the modules used by pip's prepared candidate catalogue.
-  '^nab_provider/(?!catalogue/|(?:__init__|preference)\.py$|py\.typed$).*',
+  '^nab_provider/(?!catalogue/|__init__\.py$|py\.typed$).*',
   # Don't include dist-info directories in the vendored code
   "*.dist-info/",
   # contains unnecessary scripts
