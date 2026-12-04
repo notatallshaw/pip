@@ -953,7 +953,7 @@ diff --git a/src/pip/_vendor/nab_provider/catalogue/file_search.py b/src/pip/_ve
 new file mode 100644
 --- /dev/null
 +++ b/src/pip/_vendor/nab_provider/catalogue/file_search.py
-@@ -0,0 +1,895 @@
+@@ -0,0 +1,903 @@
 +"""Enforce grounded candidate admission using shared PubGrub proxy packages."""
 +
 +from __future__ import annotations
@@ -1013,7 +1013,7 @@ new file mode 100644
 +    AdmissionCatalogue[CandidateType, RangeType, PinnedRequirementType],
 +    Protocol[CandidateType, RangeType, PinnedRequirementType],
 +):
-+    """A admission catalogue that can prepare a selected candidate's metadata."""
++    """An admission catalogue that can prepare a selected candidate's metadata."""
 +
 +    @property
 +    def unavailable(self) -> AbstractSet[CandidateType]:
@@ -1029,6 +1029,10 @@ new file mode 100644
 +        self, candidate: CandidateType
 +    ) -> DependencyMetadata[RangeType, PinnedRequirementType] | None:
 +        """Prepare metadata only after the provider has established admission."""
++        ...
++
++    def allows_metadata_lookahead(self, candidate: CandidateType) -> bool:
++        """Whether release lookahead may prepare metadata before a decision."""
 +        ...
 +
 +
@@ -1102,13 +1106,17 @@ new file mode 100644
 +class FileMetadataKey(HashableRecord):
 +    """Expose a candidate's dependencies after establishing permission."""
 +
-+    __slots__ = __match_args__ = ("candidate",)
++    __slots__ = ("_hash", "candidate")
++    __match_args__ = ("candidate",)
 +
 +    candidate: Final[int]
++    _hash: Final[int]
 +
 +    def __init__(self, candidate: int) -> None:
 +        """Retain the selected candidate identifier."""
 +        self.candidate = candidate
++        # Propagation repeatedly hashes the same metadata key.
++        self._hash = hash((candidate,))
 +
 +    @override
 +    def __hash__(self) -> int:
@@ -1116,7 +1124,7 @@ new file mode 100644
 +        if type(self) is not FileMetadataKey:
 +            return super().__hash__()
 +
-+        return hash((self.candidate,))
++        return self._hash
 +
 +    @override
 +    def _comparison_values(self) -> tuple[object, ...]:
@@ -1853,11 +1861,12 @@ diff --git a/src/pip/_vendor/nab_provider/catalogue/lookahead.py b/src/pip/_vend
 new file mode 100644
 --- /dev/null
 +++ b/src/pip/_vendor/nab_provider/catalogue/lookahead.py
-@@ -0,0 +1,164 @@
+@@ -0,0 +1,175 @@
 +"""Check whether a release's dependencies fit the current package choices."""
 +
 +from __future__ import annotations
 +
++from enum import Enum, auto
 +from typing import TYPE_CHECKING, NamedTuple, TypeVar
 +
 +from packaging.ranges import VersionRange
@@ -1880,7 +1889,7 @@ new file mode 100644
 +    class _ReleaseProbe(Protocol[_Choice_contra]):
 +        def __call__(
 +            self, package: str, candidate: _Choice_contra, /, *, check_decisions: bool
-+        ) -> bool | None: ...
++        ) -> bool | ReleaseProbeOutcome | None: ...
 +
 +    class _ScanStats(Protocol):
 +        look_ahead_rejections: int
@@ -1891,6 +1900,7 @@ new file mode 100644
 +    "MAX_FORCE_BACKTRACKS_PER_PACKAGE",
 +    "DecisionConflict",
 +    "RangeConflict",
++    "ReleaseProbeOutcome",
 +    "find_dependency_conflict",
 +    "queue_blocker",
 +    "scan_release_batch",
@@ -1901,6 +1911,12 @@ new file mode 100644
 +LOOKAHEAD_ABORT_THRESHOLD = 4
 +MAX_FORCE_BACKTRACKS_PER_PACKAGE = 3
 +_Choice = TypeVar("_Choice")
++
++
++class ReleaseProbeOutcome(Enum):
++    """Request reconsideration without inspecting the next release."""
++
++    RECONSIDER = auto()
 +
 +
 +class DecisionConflict(NamedTuple):
@@ -1996,13 +2012,16 @@ new file mode 100644
 +    """Return a choice, the decision-rejection count, and whether to reconsider.
 +
 +    A probe can return None for a metadata rejection that contributes no
-+    dependency conflict. The caller owns the prepared facts and clauses.
++    dependency conflict, or ``RECONSIDER`` to stop before it reads more metadata.
++    The caller owns the prepared facts and clauses.
 +    """
 +    for choice in choices:
 +        check_decisions = decision_limit is None or decision_rejections < decision_limit
 +        compatible = probe(package, choice, check_decisions=check_decisions)
 +        if compatible is True:
 +            return choice, decision_rejections, False
++        if compatible is ReleaseProbeOutcome.RECONSIDER:
++            return None, decision_rejections, True
 +
 +        if stats is not None:
 +            stats.look_ahead_rejections += 1
@@ -2127,7 +2146,7 @@ diff --git a/src/pip/_vendor/nab_provider/catalogue/release_search.py b/src/pip/
 new file mode 100644
 --- /dev/null
 +++ b/src/pip/_vendor/nab_provider/catalogue/release_search.py
-@@ -0,0 +1,482 @@
+@@ -0,0 +1,549 @@
 +"""Search ordinary release versions before resolving individual file identities."""
 +
 +from __future__ import annotations
@@ -2152,6 +2171,7 @@ new file mode 100644
 +from ._compat import override
 +from .lookahead import (
 +    DecisionConflict,
++    ReleaseProbeOutcome,
 +    find_dependency_conflict,
 +    queue_blocker,
 +    scan_release_batch,
@@ -2165,6 +2185,7 @@ new file mode 100644
 +    from nab_resolver.types import RangeProtocol
 +
 +    from .admission import DependencyMetadata
++    from .lookahead import RangeConflict
 +
 +__all__ = ["PythonFileResolution"]
 +
@@ -2208,12 +2229,20 @@ new file mode 100644
 +    @override
 +    def try_live_candidates(self) -> dict[str, _Choice] | None:
 +        """Try release ranges, falling back when a file identity matters."""
++        selected = self.try_live_releases()
++        if selected is not None:
++            return selected
++
++        return super().try_live_candidates()
++
++    def try_live_releases(self) -> dict[str, _Choice] | None:
++        """Try live files using their release versions as solver choices."""
 +        self.provider.admission.require_remaining_rounds()
 +
 +        # A nonempty model needs a decision and a completion round. Preserve
 +        # the file query's failure path when the release trial cannot finish.
 +        if not self.provider.roots or self.remaining_rounds == 1:
-+            return self.try_live_files()
++            return None
 +
 +        query = _ReleaseProvider(self)
 +        resolver: Resolver[_Package, Version] = Resolver(
@@ -2246,11 +2275,7 @@ new file mode 100644
 +            self.provider.admission.record_solver_stats(resolver.stats)
 +            self.provider.admission.spend(resolver.stats.rounds)
 +
-+        return self.try_live_files()
-+
-+    def try_live_files(self) -> dict[str, _Choice] | None:
-+        """Try individual files using the host's ordering and metadata rules."""
-+        return super().try_live_candidates()
++        return None
 +
 +
 +class _ReleaseProvider(BaseProvider[_Package, Version], Generic[_Choice]):
@@ -2259,6 +2284,7 @@ new file mode 100644
 +    def __init__(self, session: PythonFileResolution[_Choice]) -> None:
 +        self.catalogue = session.provider.catalogue
 +        self.roots = session.provider.roots
++        self.constraints = session.provider.constraints
 +        self.root_order = {name: index for index, name in enumerate(self.roots)}
 +        self.preferred = session.preferred_candidate
 +        self.considered = session.provider.on_candidate_considered
@@ -2472,16 +2498,71 @@ new file mode 100644
 +                    return True
 +        return False
 +
++    def _range_blocking_parent(
++        self, conflict: DecisionConflict | RangeConflict
++    ) -> str | None:
++        """Find a selected file whose metadata imposes a disjoint child range."""
++        child = conflict.package
++        required = conflict.required
++        root = self.roots.get(child)
++        if root is not None:
++            required &= root
++        constraint = self.constraints.get(child)
++        if constraint is not None:
++            required &= constraint
++        if required.is_empty:
++            return None
++
++        for name, version in self.decisions.items():
++            if not isinstance(name, str):
++                continue
++
++            # Each release decision has already registered its exact file.
++            data = self.catalogue.facts.get(self.files[name, version])
++            imposed = data.dependencies.get(child) if data is not None else None
++            if imposed is not None and imposed.is_disjoint(required):
++                return name
++
++        return None
++
++    def _reconsider_before_preparing(
++        self,
++        choice: _Choice,
++        conflict: DecisionConflict | RangeConflict | None,
++        rejected: list[Incompatibility[_Package, Version]],
++    ) -> bool:
++        if conflict is None or self.catalogue.allows_metadata_lookahead(choice):
++            return False
++        if choice in self.catalogue.facts:
++            return False
++
++        blocker = self._range_blocking_parent(conflict)
++        if blocker is None:
++            return False
++
++        queue_blocker(blocker, self.backtrack_counts, self.backtracks)
++
++        # Keep the dependency clause even if the parent cannot be revisited
++        # directly. The solver can use it during ordinary conflict resolution.
++        self.clauses.extend(rejected)
++        return True
++
 +    def _scan_dependencies(
 +        self, package: str, first: _Choice, rest: Iterable[_Choice]
 +    ) -> Version | None:
 +        """Keep the dependency clauses for releases skipped during this scan."""
 +        rejected: list[Incompatibility[_Package, Version]] = []
-+        first_blocked: _Choice | None = None
++        first_rejection: tuple[_Choice | None, DecisionConflict | RangeConflict | None]
++        first_rejection = (None, None)
 +        common_blocker: DecisionConflict | None = None
 +
-+        def probe(name: str, choice: _Choice, *, check_decisions: bool) -> bool | None:
-+            nonlocal first_blocked, common_blocker
++        def probe(
++            name: str, choice: _Choice, *, check_decisions: bool
++        ) -> bool | ReleaseProbeOutcome | None:
++            nonlocal first_rejection, common_blocker
++            if self._reconsider_before_preparing(choice, first_rejection[1], rejected):
++                return ReleaseProbeOutcome.RECONSIDER
++
 +            data = self._prepare(choice)
 +            if data is None:
 +                self._exclude_rejected_release(name, choice)
@@ -2496,8 +2577,10 @@ new file mode 100644
 +            if conflict is None or conflict.package == name:
 +                return True
 +
++            first_rejection = (
++                (choice, conflict) if first_rejection[1] is None else first_rejection
++            )
 +            if not rejected and isinstance(conflict, DecisionConflict):
-+                first_blocked = choice
 +                common_blocker = conflict
 +            elif (
 +                common_blocker is not None
@@ -2506,8 +2589,11 @@ new file mode 100644
 +                # Another dependency can fail first. Reconsider the original decision
 +                # only if this release independently rules out that same version.
 +                required = data.dependencies.get(common_blocker.package)
-+                if required is None or common_blocker.version in required:
-+                    common_blocker = None
++                common_blocker = (
++                    common_blocker
++                    if required is not None and common_blocker.version not in required
++                    else None
++                )
 +
 +            parent: Term[_Package, Version] = Term(
 +                name, VersionRange.singleton(choice.version), positive=True
@@ -2534,7 +2620,7 @@ new file mode 100644
 +            package, chain((first,), rest), probe, reconsider=reconsider
 +        )
 +        if reconsidered:
-+            selected = first_blocked
++            selected = first_rejection[0]
 +        else:
 +            self.clauses.extend(rejected)
 +        return None if selected is None else selected.version
@@ -3099,7 +3185,7 @@ diff --git a/src/pip/_vendor/nab_provider/catalogue/versions.py b/src/pip/_vendo
 new file mode 100644
 --- /dev/null
 +++ b/src/pip/_vendor/nab_provider/catalogue/versions.py
-@@ -0,0 +1,241 @@
+@@ -0,0 +1,246 @@
 +"""PEP 440 candidate identities and exact-pin rules for prepared catalogues."""
 +
 +from __future__ import annotations
@@ -3265,6 +3351,11 @@ new file mode 100644
 +        """Return the prerelease setting, or None for automatic selection."""
 +        del package
 +        return None
++
++    def allows_metadata_lookahead(self, candidate: CandidateType) -> bool:
++        """Whether release lookahead may prepare metadata before a decision."""
++        del candidate
++        return True
 +
 +    def order_candidate_batch(
 +        self, package: str, candidates: Sequence[CandidateType]

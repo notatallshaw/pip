@@ -57,7 +57,7 @@ class CandidateCatalogue(
     AdmissionCatalogue[CandidateType, RangeType, PinnedRequirementType],
     Protocol[CandidateType, RangeType, PinnedRequirementType],
 ):
-    """A admission catalogue that can prepare a selected candidate's metadata."""
+    """An admission catalogue that can prepare a selected candidate's metadata."""
 
     @property
     def unavailable(self) -> AbstractSet[CandidateType]:
@@ -73,6 +73,10 @@ class CandidateCatalogue(
         self, candidate: CandidateType
     ) -> DependencyMetadata[RangeType, PinnedRequirementType] | None:
         """Prepare metadata only after the provider has established admission."""
+        ...
+
+    def allows_metadata_lookahead(self, candidate: CandidateType) -> bool:
+        """Whether release lookahead may prepare metadata before a decision."""
         ...
 
 
@@ -146,13 +150,17 @@ class YankAdmissionKey(HashableRecord):
 class FileMetadataKey(HashableRecord):
     """Expose a candidate's dependencies after establishing permission."""
 
-    __slots__ = __match_args__ = ("candidate",)
+    __slots__ = ("_hash", "candidate")
+    __match_args__ = ("candidate",)
 
     candidate: Final[int]
+    _hash: Final[int]
 
     def __init__(self, candidate: int) -> None:
         """Retain the selected candidate identifier."""
         self.candidate = candidate
+        # Propagation repeatedly hashes the same metadata key.
+        self._hash = hash((candidate,))
 
     @override
     def __hash__(self) -> int:
@@ -160,7 +168,7 @@ class FileMetadataKey(HashableRecord):
         if type(self) is not FileMetadataKey:
             return super().__hash__()
 
-        return hash((self.candidate,))
+        return self._hash
 
     @override
     def _comparison_values(self) -> tuple[object, ...]:
