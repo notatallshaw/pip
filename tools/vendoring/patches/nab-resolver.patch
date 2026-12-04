@@ -796,7 +796,23 @@ diff --git a/src/pip/_vendor/nab_resolver/report.py b/src/pip/_vendor/nab_resolv
 diff --git a/src/pip/_vendor/nab_resolver/resolver.py b/src/pip/_vendor/nab_resolver/resolver.py
 --- a/src/pip/_vendor/nab_resolver/resolver.py
 +++ b/src/pip/_vendor/nab_resolver/resolver.py
-@@ -38,6 +38,7 @@
+@@ -11,7 +11,7 @@
+ holds shared state and delegates to those modules.  State attributes are
+ named without leading underscores so the phase modules can read and mutate
+ them directly; the supported public API is ``__init__``, ``resolve``,
+-``solve``, ``try_resolve_preferred``, and ``stats``.
++``solve``, ``try_resolve_preferred``, ``iter_rounds``, and ``stats``.
+ 
+ Specification: https://github.com/dart-lang/pub/blob/master/doc/solver.md
+ Original blog post: https://nex3.medium.com/pubgrub-2fb6470504f
+@@ -32,12 +32,13 @@
+ )
+ 
+ from collections import defaultdict, deque
+-from collections.abc import Callable, Mapping, Sequence
++from collections.abc import Callable, Iterable, Mapping, Sequence
+ from typing import Any, Final, Generic, Protocol
+ 
  from . import conflict, decide, incompat_index, propagate
  from ._compat import override
  from .decision_queue import DecisionQueue
@@ -874,7 +890,16 @@ diff --git a/src/pip/_vendor/nab_resolver/resolver.py b/src/pip/_vendor/nab_reso
          """
          if self.preferred_trial_consumed:
              message = (
-@@ -843,13 +864,32 @@
+@@ -824,7 +845,7 @@
+ 
+         changed_package: Any = ROOT
+ 
+-        for _ in range(self.max_iterations):
++        for _ in self.iter_rounds():
+             self.stats.rounds += 1
+ 
+             # Phase 1: Unit propagation.
+@@ -843,16 +864,39 @@
                  continue
  
              # Phase 3: Decision making.
@@ -911,7 +936,14 @@ diff --git a/src/pip/_vendor/nab_resolver/resolver.py b/src/pip/_vendor/nab_reso
  
          exceeded_message = f"Resolution exceeded {self.max_iterations} iterations"
          raise ResolutionLimitError(exceeded_message)
-@@ -1065,6 +1105,8 @@
++
++    def iter_rounds(self) -> Iterable[int]:
++        """Yield at most ``max_iterations`` rounds for this solve."""
++        return range(self.max_iterations)
+ 
+     def try_resolve_preferred(
+         self,
+@@ -1065,6 +1109,8 @@
          restarts_remaining: int,
      ) -> tuple[Any, int, int]:
          """Run conflict resolution, targeted backtrack, and restart phases."""
@@ -920,7 +952,7 @@ diff --git a/src/pip/_vendor/nab_resolver/resolver.py b/src/pip/_vendor/nab_reso
          self.stats.conflicts += 1
          self.observer.on_conflict(conflicting_incompatibility)
          learned = conflict.conflict_resolution(self, conflicting_incompatibility)
-@@ -1082,9 +1124,16 @@
+@@ -1082,9 +1128,16 @@
              changed_package = ROOT
          return changed_package, restart_threshold, restarts_remaining
  
@@ -939,7 +971,7 @@ diff --git a/src/pip/_vendor/nab_resolver/resolver.py b/src/pip/_vendor/nab_reso
          had_pending = decide.absorb_pending_clauses(self)
  
          # Provider-driven force back-track. When the provider returns
-@@ -1095,6 +1144,8 @@
+@@ -1095,6 +1148,8 @@
              self.priority_epoch += 1
              triggering = conflict.force_targeted_backtrack(self, force_targets)
              if triggering is not None:
@@ -948,7 +980,7 @@ diff --git a/src/pip/_vendor/nab_resolver/resolver.py b/src/pip/_vendor/nab_reso
                  return triggering
  
          if chosen_version is None:
-@@ -1190,6 +1241,8 @@
+@@ -1190,6 +1245,8 @@
          constraints: Mapping[PackageType, RangeProtocol[VersionType]] | None,
      ) -> None:
          """Reset solver state for a new resolution."""

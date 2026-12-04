@@ -11,7 +11,7 @@ The phase functions live in :mod:`nab_resolver.propagate`,
 holds shared state and delegates to those modules.  State attributes are
 named without leading underscores so the phase modules can read and mutate
 them directly; the supported public API is ``__init__``, ``resolve``,
-``solve``, ``try_resolve_preferred``, and ``stats``.
+``solve``, ``try_resolve_preferred``, ``iter_rounds``, and ``stats``.
 
 Specification: https://github.com/dart-lang/pub/blob/master/doc/solver.md
 Original blog post: https://nex3.medium.com/pubgrub-2fb6470504f
@@ -32,7 +32,7 @@ __lazy_modules__ = (
 )
 
 from collections import defaultdict, deque
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any, Final, Generic, Protocol
 
 from . import conflict, decide, incompat_index, propagate
@@ -845,7 +845,7 @@ class Resolver(Generic[PackageType, VersionType]):
 
         changed_package: Any = ROOT
 
-        for _ in range(self.max_iterations):
+        for _ in self.iter_rounds():
             self.stats.rounds += 1
 
             # Phase 1: Unit propagation.
@@ -893,6 +893,10 @@ class Resolver(Generic[PackageType, VersionType]):
 
         exceeded_message = f"Resolution exceeded {self.max_iterations} iterations"
         raise ResolutionLimitError(exceeded_message)
+
+    def iter_rounds(self) -> Iterable[int]:
+        """Yield at most ``max_iterations`` rounds for this solve."""
+        return range(self.max_iterations)
 
     def try_resolve_preferred(
         self,
