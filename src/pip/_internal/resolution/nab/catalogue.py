@@ -505,6 +505,18 @@ class PipCandidateCatalogue(
         )
 
     @override
+    def allows_metadata_lookahead(self, candidate: CatalogueCandidate) -> bool:
+        """Check whether a finder artifact can supply metadata without a build."""
+        artifact = candidate.artifact
+        if artifact is None or artifact.link.is_wheel:
+            return True
+
+        return (
+            artifact.link.metadata_file_data is not None
+            and not self.factory.preparer.require_hashes
+        )
+
+    @override
     def order_candidate_batch(
         self, package: str, candidates: Sequence[CatalogueCandidate]
     ) -> list[CatalogueCandidate]:
