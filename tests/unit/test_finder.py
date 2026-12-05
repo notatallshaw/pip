@@ -567,7 +567,10 @@ def test_process_project_url(data: TestData) -> None:
 def test_find_all_candidates_nothing() -> None:
     """Find nothing without anything"""
     finder = make_test_finder()
+    assert not finder.found_no_candidates("pip")
+
     assert not finder.find_all_candidates("pip")
+    assert finder.found_no_candidates("pip")
 
 
 def test_find_all_candidates_find_links(data: TestData) -> None:

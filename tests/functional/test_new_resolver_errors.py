@@ -43,6 +43,7 @@ def test_new_resolver_conflict_requirements_file(
 
     message = "package versions have conflicting dependencies"
     assert message in result.stderr, str(result)
+    assert "no matching distributions" not in result.stdout.lower()
 
 
 def test_new_resolver_conflict_constraints_file(
@@ -189,7 +190,6 @@ def test_new_resolver_no_versions_available_hint(script: PipTestEnvironment) -> 
 
     # Check that the new hint message is present
     assert (
-        "Additionally, some packages in these conflicts have no "
-        "matching distributions available for your environment:\n"
-        "    incompatible-dep\n" in result.stdout
+        "pip found no matching distributions for these projects:\n"
+        "    incompatible-dep\n\n" in result.stdout
     ), str(result)
