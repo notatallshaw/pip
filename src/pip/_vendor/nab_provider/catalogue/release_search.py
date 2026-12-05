@@ -142,6 +142,7 @@ class _ReleaseProvider(BaseProvider[_Package, Version], Generic[_Choice]):
 
         self.files: dict[tuple[str, Version], _Choice] = {}
         self.prepared_sources: dict[str, Mapping[str, VersionRange]] = {}
+        self.source_root_conflicts: dict[str, str] = {}
         self.files_by_version: dict[str, dict[Version, list[_Choice]]] = {}
         self.skipped_yanked: set[_Choice] = set()
         self.pins: dict[str, set[Requirement]] = {}
@@ -303,6 +304,10 @@ class _ReleaseProvider(BaseProvider[_Package, Version], Generic[_Choice]):
 
                 self.skipped_yanked.add(choice)
                 continue
+
+            if not VersionRange.singleton(choice.version).is_subset(allowed):
+                # A release decision cannot represent a bound on one equal label.
+                raise _NeedsFileSearchError
 
             known = self.files.setdefault((package, choice.version), choice)
             if known is not choice and known != choice:
@@ -469,6 +474,23 @@ class _ReleaseProvider(BaseProvider[_Package, Version], Generic[_Choice]):
         ):
             queue_blocker(blocker, self.backtrack_counts, self.backtracks)
 
+    def _record_prepared_source(
+        self, package: str, dependencies: Mapping[str, VersionRange]
+    ) -> None:
+        """Hand off repeated source conflicts to the stable file order."""
+        self.prepared_sources[package] = dependencies
+        conflict = self._dependency_conflict(dependencies, check_decisions=False)
+        if not isinstance(conflict, RangeConflict) or not conflict.root:
+            self.source_root_conflicts.pop(package, None)
+            return
+
+        if self.source_root_conflicts.get(package) == conflict.package:
+            # An unchanged root rejects successive source releases. File
+            # search can keep scanning without reordering a narrowed listing.
+            raise _NeedsFileSearchError
+
+        self.source_root_conflicts[package] = conflict.package
+
     def _dependency_conflict(
         self, dependencies: Mapping[str, VersionRange], *, check_decisions: bool
     ) -> DecisionConflict | RangeConflict | None:
@@ -624,7 +646,7 @@ class _ReleaseProvider(BaseProvider[_Package, Version], Generic[_Choice]):
             raise _NeedsFileSearchError
 
         if deferred:
-            self.prepared_sources[choice.package] = data.dependencies
+            self._record_prepared_source(choice.package, data.dependencies)
 
         dependencies: dict[_Package, RangeProtocol[Version]] = dict(
             data.dependencies.items()

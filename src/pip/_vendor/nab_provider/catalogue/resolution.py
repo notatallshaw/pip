@@ -88,7 +88,7 @@ class CandidateResolution(Generic[CandidateType, RangeType, PinnedRequirementTyp
         constraints: Mapping[str, RangeType],
         *,
         refresh_incomplete: bool = False,
-        extend_exact_listings: bool = True,
+        extend_exact_listings: bool | None = None,
         selection_policy: Callable[[Mapping[str, CandidateType]], bool] | None = None,
         preferred_candidate: Callable[[str], CandidateType | None] | None = None,
         on_candidate_considered: Callable[[CandidateType], None] | None = None,
@@ -101,8 +101,11 @@ class CandidateResolution(Generic[CandidateType, RangeType, PinnedRequirementTyp
 
         ``try_live`` first excludes yanked choices, returning to admission
         proofs when a matching exact pin could permit one.
-        Set ``extend_exact_listings=False`` if the host restarts the resolution
-        with a fresh listing whenever an exact dependency discovers a new file.
+        The default expands listings when prepared exact edges or known
+        extra files identify an unlisted artifact. Set
+        ``extend_exact_listings=True`` if reading other candidates can
+        introduce sources needed to recover from a version conflict. Set it
+        to ``False`` when the host supplies a fresh listing after discovery.
         """
         admission = (
             None
@@ -122,10 +125,6 @@ class CandidateResolution(Generic[CandidateType, RangeType, PinnedRequirementTyp
         )
         if max_rounds is not None:
             provider.admission.remaining = max_rounds
-        if refresh_incomplete:
-            # The provider outlives individual queries. Binding the session here
-            # would keep its catalogue alive until cyclic collection runs.
-            provider.resolver_factory = provider.admission.new_resolver
 
         return cls(
             provider,
@@ -194,7 +193,7 @@ class CandidateResolution(Generic[CandidateType, RangeType, PinnedRequirementTyp
         trial.items = self.provider.items
         trial.identities = self.provider.identities
         trial.package_tokens = self.provider.package_tokens
-        resolver = self.provider.admission.new_resolver(trial, self.remaining_rounds)
+        resolver = trial.new_resolver(self.remaining_rounds)
         try:
             pins = resolver.resolve(trial.encode_roots())
         except (_NeedsYankAdmissionError, CatalogueExpandedError):

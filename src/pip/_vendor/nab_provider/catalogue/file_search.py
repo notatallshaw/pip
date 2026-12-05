@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Hashable
 from functools import partial
+from itertools import chain
 from typing import TYPE_CHECKING, Final, Generic, Protocol, TypeVar
 
 from pip._vendor.nab_resolver.errors import (
@@ -36,7 +37,7 @@ from .admission import (
 from .records import HashableRecord
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Mapping, Sequence
+    from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
     from collections.abc import Set as AbstractSet
 
     from pip._vendor.nab_resolver.resolver import ResolverProvider
@@ -105,7 +106,7 @@ class CatalogueAdmission(
         *,
         max_steps: int = 100_000,
         refresh_incomplete: bool = False,
-        extend_exact_listings: bool = False,
+        extend_exact_listings: bool | None = False,
         exact_dependencies: Callable[[CandidateType], Sequence[CandidateType]]
         | None = None,
     ) -> None:
@@ -117,8 +118,9 @@ class CatalogueAdmission(
             max_steps=max_steps,
             refresh_incomplete=refresh_incomplete,
             exact_dependencies=exact_dependencies,
-            extend_exact_listings=extend_exact_listings,
+            extend_exact_listings=extend_exact_listings is not False,
         )
+        self.discover_unseen = extend_exact_listings is True
         self._catalogue = catalogue
 
     @property
@@ -128,16 +130,6 @@ class CatalogueAdmission(
     ) -> CandidateCatalogue[CandidateType, RangeType, PinnedRequirementType]:
         """Return the catalogue whose immutable facts the search shares."""
         return self._catalogue
-
-    def new_resolver(
-        self, provider: ResolverProvider[FileSearchKey, int], limit: int
-    ) -> Resolver[FileSearchKey, int]:
-        """Refresh deferred queries only when this snapshot gains a real fact."""
-        return Resolver(
-            provider,
-            max_iterations=limit,
-            availability_generation=lambda: len(self.catalogue.facts),
-        )
 
 
 class YankAdmissionKey(HashableRecord):
@@ -298,7 +290,7 @@ class FileSearchProvider(
         constraints: Mapping[str, RangeType],
         *,
         refresh_incomplete: bool = False,
-        extend_exact_listings: bool = False,
+        extend_exact_listings: bool | None = False,
         metadata_is_admitted: Callable[
             [CandidateType, Mapping[str, CandidateType]], bool
         ]
@@ -1079,21 +1071,201 @@ class FileSearchProvider(
             except CatalogueExpandedError:  # noqa: PERF203 - Rebuild the solver trail.
                 continue
 
+    def new_resolver(self, limit: int) -> Resolver[FileSearchKey, int]:
+        """Refresh deferred queries when this snapshot gains a real fact."""
+        return Resolver(
+            self,
+            max_iterations=limit,
+            availability_generation=lambda: len(self.catalogue.facts),
+            availability_support=(
+                self._availability_support
+                if self.extend_exact_listings and self._metadata_is_admitted is None
+                else None
+            ),
+        )
+
+    def _availability_support(
+        self, package: FileSearchKey, decisions: Mapping[FileSearchKey, int]
+    ) -> Iterable[FileSearchKey]:
+        """Keep decisions that could change which files the query discovers."""
+        if not isinstance(package, str) or UNLISTED_FILE_TOKEN not in self.positive.get(
+            package, self._full_integer_range
+        ):
+            return decisions
+
+        # A project whose files have no dependencies can change its selection
+        # without discovering new files. Drop its metadata decision as well.
+        leaves = {
+            token
+            for name, token in decisions.items()
+            if isinstance(name, str) and self._is_leaf_listing(name)
+        }
+        return [
+            name
+            for name, token in decisions.items()
+            if (token if isinstance(name, str) else name.candidate) not in leaves
+        ]
+
+    def _is_leaf_listing(self, package: str) -> bool:
+        listed = self._ordinary_listings.get(package)
+        if not listed or self.admission.exact_files.get(package):
+            return False
+
+        facts = self.catalogue.facts
+        for candidate in listed:
+            if candidate.base != package or candidate.yanked or candidate not in facts:
+                return False
+
+            data = facts[candidate]
+            if data is not None and (data.dependencies or data.pins):
+                return False
+        return True
+
+    def _open_failed_domains(self, proof: Incompatibility[FileSearchKey, int]) -> bool:
+        """Retry a conflict whose version bounds could admit an unseen exact file."""
+        domains = {
+            term.package
+            for clause in proof.walk()
+            for term in clause.terms
+            if isinstance(term.package, str)
+            and term.package in self._ordinary_domains
+            and term.package not in self.admission.open_file_domains
+        }
+        if not domains or not self._can_discover_files(domains):
+            return False
+
+        self.admission.open_file_domains.update(domains)
+        return True
+
+    def _can_discover_files(self, domains: set[str]) -> bool:
+        """Check whether an open trail could reach an unlisted file."""
+        catalogue = self.catalogue
+        full = catalogue.full_range()
+        facts = catalogue.facts
+        exact_dependencies = self.admission.exact_dependencies
+        pending: deque[tuple[str, RangeType, CandidateType | None]] = deque(
+            (name, allowed, None) for name, allowed in self.roots.items()
+        )
+        visited: set[CandidateType] = set()
+        while pending:
+            name, allowed, fixed_file = pending.popleft()
+            allowed = self._bounded_range(name, allowed)
+            if catalogue.range_is_empty(allowed):
+                continue
+
+            files = self._discovery_files(name, fixed_file)
+            if files is None:
+                return True
+
+            for file, base in self._reachable_files(files, allowed, visited):
+                if self._unlisted_source(file, domains) or self._unlisted_source(
+                    base, domains
+                ):
+                    return True
+
+                if file not in facts and self.admission.discover_unseen:
+                    return True
+
+                data = facts.get(file)
+                if data is None:
+                    continue
+
+                if file.base != name:
+                    pending.append((file.base, full, base))
+
+                pending.extend(
+                    (child, required, None)
+                    for child, required in data.dependencies.items()
+                )
+                if exact_dependencies is not None:
+                    pending.extend(
+                        (child.package, data.dependencies[child.package], child)
+                        for child in exact_dependencies(file)
+                        if child.package in data.dependencies
+                    )
+
+        return False
+
+    def _discovery_files(
+        self, package: str, fixed_file: CandidateType | None
+    ) -> Iterable[CandidateType] | None:
+        """Return known identities or report a listing that may reveal more sources."""
+        if fixed_file is not None:
+            return (fixed_file,)
+
+        listed = self._ordinary_listings.get(package)
+        if listed is None and self.admission.discover_unseen:
+            return None
+
+        return chain(listed or (), self.admission.exact_files.get(package, ()))
+
+    def _reachable_files(
+        self,
+        files: Iterable[CandidateType],
+        allowed: RangeType,
+        visited: set[CandidateType],
+    ) -> Iterator[tuple[CandidateType, CandidateType]]:
+        """Visit an identity once, even when multiple requirements reach it."""
+        for file in files:
+            if file in visited or not self.catalogue.range_contains(file, allowed):
+                continue
+
+            visited.add(file)
+            base = self.catalogue.base_candidate(file)
+            if self._can_select_file(file, base):
+                yield file, base
+
+    def _can_select_file(self, file: CandidateType, base: CandidateType) -> bool:
+        """Apply restrictions fixed for the whole discovery check."""
+        catalogue = self.catalogue
+        if not self.eligible(file) or not self.eligible(base):
+            return False
+
+        facts = catalogue.facts
+        if (file in facts and facts[file] is None) or (
+            base in facts and facts[base] is None
+        ):
+            return False
+
+        allowed = self._bounded_range(base.package, catalogue.full_range())
+        return catalogue.range_contains(base, allowed)
+
+    def _bounded_range(self, package: str, allowed: RangeType) -> RangeType:
+        catalogue = self.catalogue
+        root = self.roots.get(package)
+        if root is not None:
+            allowed = catalogue.intersect_ranges(allowed, root)
+
+        constraint = self.constraints.get(package)
+        if constraint is not None:
+            allowed = catalogue.intersect_ranges(allowed, constraint)
+
+        return allowed
+
+    def _unlisted_source(self, file: CandidateType, domains: set[str]) -> bool:
+        package = file.package
+        return (
+            package in domains
+            and file not in self._ordinary_listings.get(package, ())
+            and file not in self.admission.exact_files.get(package, ())
+            and self.eligible(file)
+            and self.catalogue.range_contains(
+                file, self._bounded_range(package, self.catalogue.full_range())
+            )
+        )
+
     def solve_query(self) -> dict[str, CandidateType]:
         """Resolve this scope and charge the rounds before returning its choices."""
         self.admission.require_remaining_rounds()
         factory = self.resolver_factory
-        if factory is None and self.extend_exact_listings:
-            factory = self.admission.new_resolver
-        solver = (
-            Resolver(
-                self,
-                range_type=self._token_ranges,
-                max_iterations=self.admission.remaining,
-            )
-            if factory is None
-            else factory(self, self.admission.remaining)
-        )
+        limit = self.admission.remaining
+        if factory is not None:
+            solver = factory(self, limit)
+        elif self.extend_exact_listings or self.admission.refresh_incomplete:
+            solver = self.new_resolver(limit)
+        else:
+            solver = Resolver(self, range_type=self._token_ranges, max_iterations=limit)
+
         try:
             roots = self.encode_roots()
         except ResolutionTerminatedError:
@@ -1119,6 +1291,11 @@ class FileSearchProvider(
                     self.catalogue.unavailable_reason if self.incomplete else str(exc)
                 )
                 raise _incomplete_query(detail) from exc
+
+            if self.extend_exact_listings and self._open_failed_domains(
+                exc.incompatibility
+            ):
+                raise CatalogueExpandedError from exc
 
             raise
         finally:

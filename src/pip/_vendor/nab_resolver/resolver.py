@@ -640,6 +640,10 @@ class Resolver(Generic[PackageType, VersionType]):
         format_range: Callable[[RangeProtocol[VersionType]], str] = str,
         *,
         availability_generation: Callable[[], int] | None = None,
+        availability_support: Callable[
+            [PackageType, Mapping[PackageType, VersionType]], Iterable[PackageType]
+        ]
+        | None = None,
     ) -> None:
         """Create a resolver with the given provider and optional observer.
 
@@ -661,6 +665,9 @@ class Resolver(Generic[PackageType, VersionType]):
         of later cache population. Availability must not change asynchronously
         between the final generation check and clause recording. Omitting this
         callback keeps the static candidate-universe contract.
+        With deferred availability, ``availability_support`` may return a
+        subset of the current decisions whose versions suffice to rule out
+        the unavailable package.
 
         ``format_range`` renders a constraint in a failure report.  It travels
         with ``range_type``: the default ``str`` reads well for
@@ -669,6 +676,7 @@ class Resolver(Generic[PackageType, VersionType]):
         """
         self.provider = provider
         self.preferred_trial_consumed = False
+        self.availability_support = availability_support
         self.deferred = (
             None
             if availability_generation is None

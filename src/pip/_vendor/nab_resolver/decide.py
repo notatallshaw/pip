@@ -287,12 +287,16 @@ def record_no_versions(
 def record_contextual_no_versions(
     resolver: Resolver[PackageType, VersionType], package: PackageType
 ) -> None:
-    """Guard an exhausted availability query by every other current decision."""
-    decisions = resolver.solution.decisions()
+    """Guard an exhausted availability query by its supporting decisions."""
+    snapshot = resolver.solution.decisions()
+    support = resolver.availability_support
+    decisions = {
+        name: version for name, version in snapshot.items() if name is not ROOT
+    }
+    packages = decisions if support is None else support(package, decisions)
     guards = [
-        Term(name, resolver.range_type.singleton(version), positive=True)
-        for name, version in decisions.items()
-        if name is not ROOT
+        Term(name, resolver.range_type.singleton(decisions[name]), positive=True)
+        for name in packages
     ]
     if not guards:
         record_no_versions(resolver, package, had_pending=False, deferrable=False)
