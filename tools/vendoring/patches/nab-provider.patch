@@ -953,7 +953,7 @@ diff --git a/src/pip/_vendor/nab_provider/catalogue/file_search.py b/src/pip/_ve
 new file mode 100644
 --- /dev/null
 +++ b/src/pip/_vendor/nab_provider/catalogue/file_search.py
-@@ -0,0 +1,903 @@
+@@ -0,0 +1,924 @@
 +"""Enforce grounded candidate admission using shared PubGrub proxy packages."""
 +
 +from __future__ import annotations
@@ -1194,6 +1194,7 @@ new file mode 100644
 +        self.package_tokens: dict[str, set[int]] = {}
 +        self.matching_counts: dict[tuple[str, RangeProtocol[int]], int] = {}
 +        self._metadata_dependencies: dict[int, dict[FileSearchKey, Range[int]]] = {}
++        self._dependency_ranges: dict[str, dict[int, RangeType]] = {}
 +        self.proofs: dict[YankAdmissionKey, dict[Support, int]] = {}
 +        self.supports: dict[int, Support] = {}
 +        self._grounded_choices: dict[str, int] | None = None
@@ -1628,27 +1629,26 @@ new file mode 100644
 +    ) -> int | None:
 +        """Choose an identity without listing an already registered exact domain."""
 +        allowed = self.constraints.get(package, self.catalogue.full_range())
-+        if self.admission.exact_dependencies is not None:
-+            token = self._exact_token(package, version_range)
-+            if token is not None:
-+                candidate = self.items[token]
-+                if (
-+                    candidate in self.catalogue.facts
-+                    and self.catalogue.facts[candidate] is None
-+                ):
-+                    self._reject_candidates(package, [token])
-+                    return None
++        token = self._exact_token(package, version_range)
++        if token is not None:
++            candidate = self.items[token]
++            if (
++                candidate in self.catalogue.facts
++                and self.catalogue.facts[candidate] is None
++            ):
++                self._reject_candidates(package, [token])
++                return None
 +
-+                return (
-+                    token
-+                    if self.eligible(candidate)
-+                    and self.catalogue.range_contains(candidate, allowed)
-+                    else None
-+                )
++            return (
++                token
++                if self.eligible(candidate)
++                and self.catalogue.range_contains(candidate, allowed)
++                else None
++            )
 +
 +        rejected: list[int] = []
 +        chosen: int | None = None
-+        for candidate in self.catalogue.ordered(package, allowed):
++        for candidate in self._ordered_candidates(package, allowed):
 +            if not self.eligible(candidate):
 +                continue
 +            token = self.identify(candidate)
@@ -1665,6 +1665,25 @@ new file mode 100644
 +        if rejected:
 +            self._reject_candidates(package, rejected)
 +        return chosen
++
++    def _ordered_candidates(
++        self, package: str, constraint: RangeType
++    ) -> Iterator[CandidateType]:
++        """Rank eligible identities using the requirements active on this trail."""
++        catalogue = self.catalogue
++        required = constraint
++        root = self.roots.get(package)
++        if root is not None:
++            required = catalogue.intersect_ranges(required, root)
++
++        for token, allowed in self._dependency_ranges.get(package, {}).items():
++            if FileMetadataKey(token) in self.decisions:
++                required = catalogue.intersect_ranges(required, allowed)
++
++        # The token range owns eligibility. These ranges only rank its choices.
++        if required != constraint:
++            yield from catalogue.ordered(package, required)
++        yield from catalogue.ordered(package, constraint)
 +
 +    def _reject_candidates(self, package: str, tokens: Sequence[int]) -> None:
 +        """Publish final catalogue rejections before skipping their identities."""
@@ -1769,6 +1788,8 @@ new file mode 100644
 +        # Metadata and registered identities keep their meaning within this query.
 +        encoded: dict[FileSearchKey, Range[int]] = dict(dependencies.items())
 +        self._metadata_dependencies[token] = encoded
++        for child, allowed in data.dependencies.items():
++            self._dependency_ranges.setdefault(child, {})[token] = allowed
 +        return encoded.copy()
 +
 +    def widen_decision(self, package: FileSearchKey, version: int) -> None:
@@ -2146,7 +2167,7 @@ diff --git a/src/pip/_vendor/nab_provider/catalogue/release_search.py b/src/pip/
 new file mode 100644
 --- /dev/null
 +++ b/src/pip/_vendor/nab_provider/catalogue/release_search.py
-@@ -0,0 +1,607 @@
+@@ -0,0 +1,609 @@
 +"""Search ordinary release versions before resolving individual file identities."""
 +
 +from __future__ import annotations
@@ -2558,27 +2579,28 @@ new file mode 100644
 +
 +        return None
 +
-+    def _reconsider_before_preparing(
++    def _defer_preparation(
 +        self,
 +        choice: _Choice,
 +        conflict: DecisionConflict | RangeConflict | None,
 +        rejected: list[Incompatibility[_Package, Version]],
-+    ) -> bool:
-+        if conflict is None or self.catalogue.allows_metadata_lookahead(choice):
-+            return False
-+        if choice in self.catalogue.facts:
-+            return False
++    ) -> bool | ReleaseProbeOutcome | None:
++        """Decide or reconsider before preparing build-backed metadata."""
++        if choice in self.catalogue.facts or self.catalogue.allows_metadata_lookahead(
++            choice
++        ):
++            return None
 +
-+        blocker = self._blocking_decision(conflict)
++        blocker = None if conflict is None else self._blocking_decision(conflict)
 +        if blocker is None:
-+            return False
++            return True
 +
 +        queue_blocker(blocker, self.backtrack_counts, self.backtracks)
 +
 +        # Keep the dependency clause even if the parent cannot be revisited
 +        # directly. The solver can use it during ordinary conflict resolution.
 +        self.clauses.extend(rejected)
-+        return True
++        return ReleaseProbeOutcome.RECONSIDER
 +
 +    def _dependency_conflict(
 +        self, dependencies: Mapping[str, VersionRange], *, check_decisions: bool
@@ -2613,8 +2635,9 @@ new file mode 100644
 +            name: str, choice: _Choice, *, check_decisions: bool
 +        ) -> bool | ReleaseProbeOutcome | None:
 +            nonlocal first_rejection, first_contextual_rejection, common_blocker
-+            if self._reconsider_before_preparing(choice, first_rejection[1], rejected):
-+                return ReleaseProbeOutcome.RECONSIDER
++            deferred = self._defer_preparation(choice, first_rejection[1], rejected)
++            if deferred is not None:
++                return deferred
 +
 +            data = self._prepare(choice)
 +            if data is None:
@@ -3244,7 +3267,7 @@ diff --git a/src/pip/_vendor/nab_provider/catalogue/versions.py b/src/pip/_vendo
 new file mode 100644
 --- /dev/null
 +++ b/src/pip/_vendor/nab_provider/catalogue/versions.py
-@@ -0,0 +1,246 @@
+@@ -0,0 +1,261 @@
 +"""PEP 440 candidate identities and exact-pin rules for prepared catalogues."""
 +
 +from __future__ import annotations
@@ -3254,6 +3277,8 @@ new file mode 100644
 +
 +from packaging.ranges import VersionRange
 +from packaging.utils import canonicalize_name
++
++from nab_resolver.errors import ResolutionInvariantError
 +
 +from ._compat import override
 +from .records import CandidateIdentity, HashableRecord, Record
@@ -3316,8 +3341,8 @@ new file mode 100644
 +    @property
 +    @override
 +    def base(self) -> str:
-+        """Return the project identifier for a candidate without an extras proxy."""
-+        return self.package
++        """Strip a bracketed extra from the solver key."""
++        return self.package.partition("[")[0]
 +
 +
 +class VersionCandidateMetadata(Record):
@@ -3460,6 +3485,8 @@ new file mode 100644
 +        cached = self.candidates.get(package)
 +        if cached is None:
 +            cached = tuple(dict.fromkeys(self.read_choices(package)))
++            for candidate in cached:
++                self._check_base(candidate)
 +            self.candidates[package] = cached
 +        return cached
 +
@@ -3481,11 +3508,22 @@ new file mode 100644
 +        if candidate in self.unavailable:
 +            return None
 +
++        self._check_base(candidate)
 +        data = self.read_candidate(candidate)
 +        # An unavailable read cannot certify that this candidate is rejected.
 +        if candidate not in self.unavailable:
 +            self.facts[candidate] = data
 +        return data
++
++    def _check_base(self, candidate: CandidateType) -> None:
++        """Validate the shared identifier before using a listing or direct file."""
++        expected = self.base_name(candidate.package)
++        if candidate.base != expected:
++            message = (
++                f"Candidate {candidate.package!r} has base {candidate.base!r}, "
++                f"but the catalogue reports {expected!r}"
++            )
++            raise ResolutionInvariantError(message)
 +
 +    @abstractmethod
 +    def read_candidate(self, candidate: CandidateType) -> CandidateDataType | None:
