@@ -55,6 +55,23 @@ def test_only_final_package_specific(script: PipTestEnvironment) -> None:
     )
 
 
+def test_only_final_allows_a_direct_prerelease_required_by_another_package(
+    script: PipTestEnvironment,
+) -> None:
+    wheel = create_basic_wheel_for_package(script, "lib", "2rc1")
+    create_basic_wheel_for_package(script, "lib", "1")
+    create_basic_wheel_for_package(script, "peer", "1", depends=["lib"])
+    create_basic_wheel_for_package(
+        script, "app", "1", depends=[f"lib @ {wheel.as_uri()}"]
+    )
+
+    script.pip_install_local(
+        "--only-final=lib", "peer", "app", find_links=[wheel.parent]
+    )
+
+    script.assert_installed(lib="2rc1")
+
+
 def test_pre_transforms_to_all_releases(script: PipTestEnvironment) -> None:
     """Test that --pre is equivalent to --all-releases :all:."""
     pkg_path = create_basic_wheel_for_package(script, "simple", "1.0a1")

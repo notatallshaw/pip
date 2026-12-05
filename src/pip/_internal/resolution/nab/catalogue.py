@@ -464,6 +464,21 @@ class PipCandidateCatalogue(
     ) -> list[CatalogueCandidate]:
         installed = None if package.startswith("<") else self.installed_version(package)
         result = self.order_candidates(package, version_range, available)
+
+        # --only-final filters finder results. A named wheel can also satisfy
+        # an ordinary dependency once a selected requirement authorizes its URL.
+        if (
+            self.factory.observed_sources
+            and self.candidate_prereleases(package) is False
+        ):
+            result.extend(
+                item
+                for item in available
+                if item.origin is not None
+                and item.version.is_prerelease
+                and item.version in version_range
+            )
+
         if installed is None:
             return result
 
