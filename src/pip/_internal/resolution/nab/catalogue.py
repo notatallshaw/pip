@@ -78,6 +78,7 @@ else:
     override = getattr(typing, "override", lambda method: method)
 
 logger = logging.getLogger(__name__)
+_UNRESTRICTED = VersionRange.full()
 
 
 class CatalogueCandidate(VersionCandidate):
@@ -196,8 +197,12 @@ class PipCandidateCatalogue(
         self.invalid_versions: set[tuple[str, Version, bool]] = set()
         self.templates: dict[str, InstallRequirement] = {}
         self._ordered: dict[
-            tuple[str, VersionRange],
-            tuple[tuple[CatalogueCandidate, ...], tuple[CatalogueCandidate, ...]],
+            tuple[str, bool],
+            tuple[
+                VersionRange,
+                tuple[CatalogueCandidate, ...],
+                tuple[CatalogueCandidate, ...],
+            ],
         ] = {}
         self.file_groups: dict[
             tuple[str, str, bool], tuple[CatalogueCandidate, ...]
@@ -441,15 +446,15 @@ class PipCandidateCatalogue(
             return tuple(self._order_native_choices(package, version_range, choices))
 
         available = self.choices(package)
-        key = package, version_range
+        # Keep the unrestricted order when backtracking replaces a narrower one.
+        key = package, version_range == _UNRESTRICTED
         cached = self._ordered.get(key)
-        if cached is None or cached[0] is not available:
-            ordered = tuple(
-                self._order_native_choices(package, version_range, available)
-            )
-            cached = available, ordered
-            self._ordered[key] = cached
-        return cached[1]
+        if cached is not None and cached[0] == version_range and cached[1] is available:
+            return cached[2]
+
+        ordered = tuple(self._order_native_choices(package, version_range, available))
+        self._ordered[key] = version_range, available, ordered
+        return ordered
 
     def _order_native_choices(
         self,

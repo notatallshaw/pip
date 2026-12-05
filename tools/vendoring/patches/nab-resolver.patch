@@ -582,11 +582,27 @@ new file mode 100644
 diff --git a/src/pip/_vendor/nab_resolver/ranges.py b/src/pip/_vendor/nab_resolver/ranges.py
 --- a/src/pip/_vendor/nab_resolver/ranges.py
 +++ b/src/pip/_vendor/nab_resolver/ranges.py
-@@ -283,6 +283,15 @@
-         ):
+@@ -15,14 +15,14 @@
+
+ __lazy_modules__ = ("bisect",)
+
+-from bisect import bisect_right
++from bisect import bisect_left, bisect_right
+ from typing import TYPE_CHECKING, Any, Generic, TypeAlias, cast
+
+ from ._compat import override
+ from .types import RangeRelation, VersionType
+
+ if TYPE_CHECKING:
+-    from collections.abc import Iterable
++    from collections.abc import Iterable, Sequence
+
+     from .types import RangeProtocol
+
+@@ -284,6 +284,15 @@
              return cls(())
          return cls(((lower, True, upper, False),))
-+
+
 +    def single_version(self) -> VersionType | None:
 +        """Return the value of a closed point, or None for any other range."""
 +        if len(self._intervals) == 1:
@@ -595,12 +611,41 @@ diff --git a/src/pip/_vendor/nab_resolver/ranges.py b/src/pip/_vendor/nab_resolv
 +                # Infinite bounds are exclusive, so a closed point is a version.
 +                return cast("VersionType", lower)
 +        return None
- 
++
      @property
      def is_empty(self) -> bool:
-@@ -746,6 +755,13 @@
+         """``True`` if this range contains no versions."""
+@@ -302,6 +311,27 @@
+                 continue
+             return True
+         return False
++
++    def count_sorted_members(self, values: Sequence[VersionType], *, limit: int) -> int:
++        """Count members of an ascending sequence, up to the given limit."""
++        if not values or limit <= 0:
++            return 0
++
++        count = 0
++        for lower, lower_inclusive, upper, upper_inclusive in self._intervals:
++            left = bisect_left if lower_inclusive else bisect_right
++            right = bisect_right if upper_inclusive else bisect_left
++            start = 0 if lower is NEGATIVE_INFINITY else left(values, lower)
++            end = (
++                len(values)
++                if upper is POSITIVE_INFINITY
++                else right(values, upper, start)
++            )
++            count += end - start
++            if count >= limit:
++                return limit
++
++        return count
+
+     def __and__(self, other: object) -> Range[VersionType]:
+         """Compute the intersection of two ranges (versions in both)."""
+@@ -746,6 +776,13 @@
          return not self.is_empty
- 
+
  
 +def _lower_bound_key(interval: Interval) -> tuple[Any, ...]:
 +    lower, lower_inclusive, _upper, _upper_inclusive = interval
@@ -611,11 +656,11 @@ diff --git a/src/pip/_vendor/nab_resolver/ranges.py b/src/pip/_vendor/nab_resolv
 +
  def _normalize_intervals(intervals: list[Interval]) -> tuple[Interval, ...]:
      """Sort intervals by lower bound and merge overlapping or adjacent ones.
- 
-@@ -757,13 +773,7 @@
+
+@@ -757,13 +794,7 @@
      if not intervals:
          return ()
- 
+
 -    def sort_key(interval: Interval) -> tuple[Any, ...]:
 -        lower, lower_inclusive, _upper, _upper_inclusive = interval
 -        if lower is NEGATIVE_INFINITY:
@@ -624,7 +669,7 @@ diff --git a/src/pip/_vendor/nab_resolver/ranges.py b/src/pip/_vendor/nab_resolv
 -
 -    intervals.sort(key=sort_key)
 +    intervals.sort(key=_lower_bound_key)
- 
+
      merged: list[Interval] = [intervals[0]]
      for lower, lower_inclusive, upper, upper_inclusive in intervals[1:]:
 diff --git a/src/pip/_vendor/nab_resolver/report.py b/src/pip/_vendor/nab_resolver/report.py
