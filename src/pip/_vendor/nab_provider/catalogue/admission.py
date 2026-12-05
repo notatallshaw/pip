@@ -744,7 +744,13 @@ class _KnownFacts(
         ):
             return Range[int].empty()
 
-        return CandidateTokenRange.singleton(self.identify(candidate))
+        token = self.identify(candidate)
+        cell = CandidateTokenRange.singleton(token)
+        if self.exact_dependencies is None:
+            # An extra can name its base file without an exact-edge callback.
+            self._exact_cells[cell] = token
+
+        return cell
 
     def singleton_token(self, package: str, allowed: RangeProtocol[int]) -> int | None:
         """Recognize a registered exact domain without consulting the catalogue."""
@@ -768,10 +774,7 @@ class _KnownFacts(
         culprit_counts: Mapping[str, int] | None = None,
     ) -> int:
         del conflict_counts, culprit_counts
-        if (
-            self.exact_dependencies is not None
-            and self.singleton_token(package, version_range) is not None
-        ):
+        if self.singleton_token(package, version_range) is not None:
             return 1
 
         return len(self.catalogue.choices(package))
@@ -779,11 +782,10 @@ class _KnownFacts(
     def choose_version(
         self, package: str, version_range: RangeProtocol[int]
     ) -> int | None:
-        if self.exact_dependencies is not None:
-            token = self.singleton_token(package, version_range)
-            if token is not None:
-                # Registration already applied this frozen proof's restrictions.
-                return token
+        token = self.singleton_token(package, version_range)
+        if token is not None:
+            # Registration already applied this frozen proof's restrictions.
+            return token
 
         return next(
             (
@@ -821,10 +823,7 @@ class _KnownFacts(
         base = self.catalogue.base_name(package)
         if base != package:
             underlying = self.catalogue.base_candidate(candidate)
-            if self.exact_dependencies is None:
-                result[base] = CandidateTokenRange.singleton(self.identify(underlying))
-            else:
-                result[base] = result.get(
-                    base, Range[int].full()
-                ) & self.encode_candidate(underlying, self.catalogue.full_range())
+            result[base] = result.get(base, Range[int].full()) & self.encode_candidate(
+                underlying, self.catalogue.full_range()
+            )
         return result

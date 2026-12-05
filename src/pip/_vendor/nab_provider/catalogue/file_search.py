@@ -449,17 +449,18 @@ class FileSearchProvider(
         revision = len(self.catalogue.facts)
         if choices == self._grounded_choices and revision == self._grounded_revision:
             return
+
         if any(self.items[token].yanked for token in choices.values()):
             self.supports = self.ground()
+            for token, support in self.supports.items():
+                if self.items[token].yanked:
+                    proofs = self.proofs.setdefault(YankAdmissionKey(token), {})
+                    proofs.setdefault(support, len(proofs) + 1)
         else:
             self.supports = self._ground_live()
+
         self._grounded_choices = choices
         self._grounded_revision = revision
-        for token, support in self.supports.items():
-            if self.items[token].yanked:
-                proofs = self.proofs.setdefault(YankAdmissionKey(token), {})
-                if support not in proofs:
-                    proofs[support] = len(proofs) + 1
 
     def ground(self) -> dict[int, Support]:
         """Derive permission from input pins and already-permitted parents."""
@@ -501,27 +502,28 @@ class FileSearchProvider(
                 return admitted
 
     def _ground_live(self) -> dict[int, Support]:
-        """Find rooted support when every selected candidate is live."""
-        demand: dict[str, Support] = {name: frozenset() for name in self.roots}
+        """Mark reachable live files ready without building yank proofs."""
+        demanded = set(self.roots)
         pending = deque(self.roots)
         admitted: dict[int, Support] = {}
+        support: Support = frozenset()
         while pending:
             package = pending.popleft()
             token = self.decisions.get(package)
-            if token is None or token in admitted:
+            if token is None:
                 continue
-            admitted[token] = demand[package]
+
+            admitted[token] = support
             candidate = self.items[token]
             data = self.catalogue.facts.get(candidate)
             if data is None:
                 continue
 
-            support = admitted[token] | {token}
-            base = candidate.base
-            for child in dependency_names(package, base, data.dependencies):
-                if child not in demand:
-                    demand[child] = support
+            for child in dependency_names(package, candidate.base, data.dependencies):
+                if child not in demanded:
+                    demanded.add(child)
                     pending.append(child)
+
         return admitted
 
     def admission_support(

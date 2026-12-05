@@ -67,7 +67,7 @@ diff --git a/src/pip/_vendor/nab_provider/catalogue/admission.py b/src/pip/_vend
 new file mode 100644
 --- /dev/null
 +++ b/src/pip/_vendor/nab_provider/catalogue/admission.py
-@@ -0,0 +1,830 @@
+@@ -0,0 +1,829 @@
 +"""Check whether selected requirements permit using a yanked package file."""
 +
 +from __future__ import annotations
@@ -814,7 +814,13 @@ new file mode 100644
 +        ):
 +            return Range[int].empty()
 +
-+        return CandidateTokenRange.singleton(self.identify(candidate))
++        token = self.identify(candidate)
++        cell = CandidateTokenRange.singleton(token)
++        if self.exact_dependencies is None:
++            # An extra can name its base file without an exact-edge callback.
++            self._exact_cells[cell] = token
++
++        return cell
 +
 +    def singleton_token(self, package: str, allowed: RangeProtocol[int]) -> int | None:
 +        """Recognize a registered exact domain without consulting the catalogue."""
@@ -838,10 +844,7 @@ new file mode 100644
 +        culprit_counts: Mapping[str, int] | None = None,
 +    ) -> int:
 +        del conflict_counts, culprit_counts
-+        if (
-+            self.exact_dependencies is not None
-+            and self.singleton_token(package, version_range) is not None
-+        ):
++        if self.singleton_token(package, version_range) is not None:
 +            return 1
 +
 +        return len(self.catalogue.choices(package))
@@ -849,11 +852,10 @@ new file mode 100644
 +    def choose_version(
 +        self, package: str, version_range: RangeProtocol[int]
 +    ) -> int | None:
-+        if self.exact_dependencies is not None:
-+            token = self.singleton_token(package, version_range)
-+            if token is not None:
-+                # Registration already applied this frozen proof's restrictions.
-+                return token
++        token = self.singleton_token(package, version_range)
++        if token is not None:
++            # Registration already applied this frozen proof's restrictions.
++            return token
 +
 +        return next(
 +            (
@@ -891,12 +893,9 @@ new file mode 100644
 +        base = self.catalogue.base_name(package)
 +        if base != package:
 +            underlying = self.catalogue.base_candidate(candidate)
-+            if self.exact_dependencies is None:
-+                result[base] = CandidateTokenRange.singleton(self.identify(underlying))
-+            else:
-+                result[base] = result.get(
-+                    base, Range[int].full()
-+                ) & self.encode_candidate(underlying, self.catalogue.full_range())
++            result[base] = result.get(base, Range[int].full()) & self.encode_candidate(
++                underlying, self.catalogue.full_range()
++            )
 +        return result
 diff --git a/src/pip/_vendor/nab_provider/catalogue/candidate_tokens.py b/src/pip/_vendor/nab_provider/catalogue/candidate_tokens.py
 new file mode 100644
@@ -953,7 +952,7 @@ diff --git a/src/pip/_vendor/nab_provider/catalogue/file_search.py b/src/pip/_ve
 new file mode 100644
 --- /dev/null
 +++ b/src/pip/_vendor/nab_provider/catalogue/file_search.py
-@@ -0,0 +1,990 @@
+@@ -0,0 +1,992 @@
 +"""Enforce grounded candidate admission using shared PubGrub proxy packages."""
 +
 +from __future__ import annotations
@@ -1405,17 +1404,18 @@ new file mode 100644
 +        revision = len(self.catalogue.facts)
 +        if choices == self._grounded_choices and revision == self._grounded_revision:
 +            return
++
 +        if any(self.items[token].yanked for token in choices.values()):
 +            self.supports = self.ground()
++            for token, support in self.supports.items():
++                if self.items[token].yanked:
++                    proofs = self.proofs.setdefault(YankAdmissionKey(token), {})
++                    proofs.setdefault(support, len(proofs) + 1)
 +        else:
 +            self.supports = self._ground_live()
++
 +        self._grounded_choices = choices
 +        self._grounded_revision = revision
-+        for token, support in self.supports.items():
-+            if self.items[token].yanked:
-+                proofs = self.proofs.setdefault(YankAdmissionKey(token), {})
-+                if support not in proofs:
-+                    proofs[support] = len(proofs) + 1
 +
 +    def ground(self) -> dict[int, Support]:
 +        """Derive permission from input pins and already-permitted parents."""
@@ -1457,27 +1457,28 @@ new file mode 100644
 +                return admitted
 +
 +    def _ground_live(self) -> dict[int, Support]:
-+        """Find rooted support when every selected candidate is live."""
-+        demand: dict[str, Support] = {name: frozenset() for name in self.roots}
++        """Mark reachable live files ready without building yank proofs."""
++        demanded = set(self.roots)
 +        pending = deque(self.roots)
 +        admitted: dict[int, Support] = {}
++        support: Support = frozenset()
 +        while pending:
 +            package = pending.popleft()
 +            token = self.decisions.get(package)
-+            if token is None or token in admitted:
++            if token is None:
 +                continue
-+            admitted[token] = demand[package]
++
++            admitted[token] = support
 +            candidate = self.items[token]
 +            data = self.catalogue.facts.get(candidate)
 +            if data is None:
 +                continue
 +
-+            support = admitted[token] | {token}
-+            base = candidate.base
-+            for child in dependency_names(package, base, data.dependencies):
-+                if child not in demand:
-+                    demand[child] = support
++            for child in dependency_names(package, candidate.base, data.dependencies):
++                if child not in demanded:
++                    demanded.add(child)
 +                    pending.append(child)
++
 +        return admitted
 +
 +    def admission_support(
