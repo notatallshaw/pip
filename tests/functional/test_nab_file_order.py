@@ -184,3 +184,21 @@ def test_shared_dependency_conflict_avoids_an_older_source_build(
     )
 
     script.assert_installed(runtime="1", library="2", plugin="5")
+
+
+@pytest.mark.parametrize("only_final, expected", [(False, "3rc1"), (True, "2")])
+def test_direct_file_search_preserves_dependency_prerelease_order(
+    script: PipTestEnvironment, only_final: bool, expected: str
+) -> None:
+    create_basic_wheel_for_package(script, "runtime", "3rc1")
+    create_basic_wheel_for_package(script, "runtime", "2")
+    create_basic_wheel_for_package(script, "app", "1", depends=["runtime>=2rc1"])
+    create_unfixed_url_dependency(script)
+    options = ["--only-final", ":all:"] if only_final else []
+
+    result = script.pip_install_local(
+        "-v", *options, "app", "bridge", find_links=script.scratch_path
+    )
+
+    assert source_restart_positions(result.stdout)
+    script.assert_installed(app="1", bridge="1", leaf="1", runtime=expected)

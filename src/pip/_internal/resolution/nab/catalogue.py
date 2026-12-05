@@ -124,11 +124,6 @@ class CatalogueCandidate(VersionCandidate):
             self.source_key,
         )
 
-    @property
-    @override
-    def base(self) -> str:
-        return self.package.partition("[")[0]
-
 
 class CandidateMetadata:
     """Keep a pip candidate with its dependency declarations."""
