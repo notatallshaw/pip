@@ -46,6 +46,9 @@ _Choice = TypeVar("_Choice", bound=VersionCandidate)
 _Package = str | tuple[str, Version]
 _METADATA_VERSION = Version("0")
 _METADATA_RANGE = VersionRange.singleton(_METADATA_VERSION)
+# Reserve a file decision, metadata decision and conflict round per artifact
+# for both the live and admission searches before abandoning the release scan.
+_FILE_HANDOFF_ROUNDS_PER_CHOICE = 6
 
 
 class _NamedRanges(Mapping[_Package, VersionRange]):
@@ -136,13 +139,14 @@ class _ReleaseProvider(BaseProvider[_Package, Version], Generic[_Choice]):
         self.roots = session.provider.roots
         self.constraints = session.provider.constraints
         self.root_order = {name: index for index, name in enumerate(self.roots)}
+        self.file_trial_budget = session.remaining_rounds
         self.preferred = session.preferred_candidate
         self.considered = session.provider.on_candidate_considered
         self.exact_dependencies = session.provider.admission.exact_dependencies
 
         self.files: dict[tuple[str, Version], _Choice] = {}
         self.prepared_sources: dict[str, Mapping[str, VersionRange]] = {}
-        self.source_root_conflicts: dict[str, str] = {}
+        self.source_input_conflicts: set[str] = set()
         self.files_by_version: dict[str, dict[Version, list[_Choice]]] = {}
         self.skipped_yanked: set[_Choice] = set()
         self.pins: dict[str, set[Requirement]] = {}
@@ -479,17 +483,32 @@ class _ReleaseProvider(BaseProvider[_Package, Version], Generic[_Choice]):
     ) -> None:
         """Hand off repeated source conflicts to the stable file order."""
         self.prepared_sources[package] = dependencies
-        conflict = self._dependency_conflict(dependencies, check_decisions=False)
-        if not isinstance(conflict, RangeConflict) or not conflict.root:
-            self.source_root_conflicts.pop(package, None)
+        if not self._conflicts_with_input(dependencies):
+            self.source_input_conflicts.discard(package)
             return
 
-        if self.source_root_conflicts.get(package) == conflict.package:
-            # An unchanged root rejects successive source releases. File
-            # search can keep scanning without reordering a narrowed listing.
+        if package in self.source_input_conflicts and self.file_trial_budget >= (
+            _FILE_HANDOFF_ROUNDS_PER_CHOICE * len(self.catalogue.choices(package))
+        ):
+            # Input bounds reject successive source releases. File search can
+            # keep scanning without reordering the listing after each conflict.
             raise _NeedsFileSearchError
 
-        self.source_root_conflicts[package] = conflict.package
+        self.source_input_conflicts.add(package)
+
+    def _conflicts_with_input(self, dependencies: Mapping[str, VersionRange]) -> bool:
+        """Recognize conflicts that changing another selected file cannot resolve."""
+        for child, required in dependencies.items():
+            root = self.roots.get(child)
+            constraint = self.constraints.get(child)
+            allowed = constraint if root is None else root
+            if root is not None and constraint is not None:
+                allowed = root & constraint
+
+            if allowed is not None and required.is_disjoint(allowed):
+                return True
+
+        return False
 
     def _dependency_conflict(
         self, dependencies: Mapping[str, VersionRange], *, check_decisions: bool
