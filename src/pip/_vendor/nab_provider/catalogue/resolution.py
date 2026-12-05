@@ -22,7 +22,12 @@ from .admission import (
     RangeType,
     dependency_names,
 )
-from .file_search import FileMetadataKey, FileSearchKey, FileSearchProvider
+from .file_search import (
+    CatalogueExpandedError,
+    FileMetadataKey,
+    FileSearchKey,
+    FileSearchProvider,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
@@ -83,6 +88,7 @@ class CandidateResolution(Generic[CandidateType, RangeType, PinnedRequirementTyp
         constraints: Mapping[str, RangeType],
         *,
         refresh_incomplete: bool = False,
+        extend_exact_listings: bool = True,
         selection_policy: Callable[[Mapping[str, CandidateType]], bool] | None = None,
         preferred_candidate: Callable[[str], CandidateType | None] | None = None,
         on_candidate_considered: Callable[[CandidateType], None] | None = None,
@@ -95,6 +101,8 @@ class CandidateResolution(Generic[CandidateType, RangeType, PinnedRequirementTyp
 
         ``try_live`` first excludes yanked choices, returning to admission
         proofs when a matching exact pin could permit one.
+        Set ``extend_exact_listings=False`` if the host restarts the resolution
+        with a fresh listing whenever an exact dependency discovers a new file.
         """
         admission = (
             None
@@ -107,6 +115,7 @@ class CandidateResolution(Generic[CandidateType, RangeType, PinnedRequirementTyp
             input_pins,
             constraints,
             refresh_incomplete=refresh_incomplete,
+            extend_exact_listings=extend_exact_listings,
             metadata_is_admitted=admission,
             on_candidate_considered=on_candidate_considered,
             exact_dependencies=exact_dependencies,
@@ -187,12 +196,8 @@ class CandidateResolution(Generic[CandidateType, RangeType, PinnedRequirementTyp
         trial.package_tokens = self.provider.package_tokens
         resolver = self.provider.admission.new_resolver(trial, self.remaining_rounds)
         try:
-            roots: dict[FileSearchKey, Range[int]] = {
-                name: trial.encode_range(name, allowed)
-                for name, allowed in trial.roots.items()
-            }
-            pins = resolver.resolve(roots)
-        except _NeedsYankAdmissionError:
+            pins = resolver.resolve(trial.encode_roots())
+        except (_NeedsYankAdmissionError, CatalogueExpandedError):
             return None
         except ResolutionTerminatedError:
             raise
@@ -387,6 +392,8 @@ class _PreferredProvider(
             metadata_is_admitted=metadata_is_admitted,
             on_candidate_considered=on_candidate_considered,
         )
+        # Only the ordinary search can consider files beyond the incumbent plan.
+        self.extend_exact_listings = False
         self.read_preferred = preferred
         self.preferred_choices: dict[str, CandidateType | None] = {}
 

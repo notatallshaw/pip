@@ -37,6 +37,7 @@ else:
 
 
 __all__ = [
+    "UNLISTED_FILE_TOKEN",
     "AdmissionCatalogue",
     "AdmissionScope",
     "AdmissionStatus",
@@ -46,6 +47,9 @@ __all__ = [
     "YankAdmissionSearch",
 ]
 
+# Real file tokens start at one. An ordinary range can reserve zero for files
+# that an exact edge has yet to disclose.
+UNLISTED_FILE_TOKEN: Final = 0
 
 CandidateType = TypeVar("CandidateType", bound=CandidateIdentity)
 RangeType = TypeVar("RangeType")
@@ -259,6 +263,7 @@ class YankAdmissionSearch(
         refresh_incomplete: bool = False,
         exact_dependencies: Callable[[CandidateType], Sequence[CandidateType]]
         | None = None,
+        extend_exact_listings: bool = False,
     ) -> None:
         """Retain shared facts and the original target declarations."""
         self.roots = roots
@@ -267,6 +272,9 @@ class YankAdmissionSearch(
         self.remaining = max_steps
         self.refresh_incomplete = refresh_incomplete
         self.exact_dependencies = exact_dependencies
+        self.extend_exact_listings = extend_exact_listings
+        self.exact_files: dict[str, dict[CandidateType, None]] = {}
+        self.open_file_domains: set[str] = set()
         self.stats: ResolverStats[Hashable] = ResolverStats()
 
         self.outcomes: dict[AdmissionScope[CandidateType], AdmissionStatus] = {}
@@ -611,6 +619,7 @@ class YankAdmissionSearch(
             self.constraints,
             context,
             exact_dependencies=self.exact_dependencies,
+            extend_exact_listings=self.extend_exact_listings,
         )
         solver: Resolver[str, int] = Resolver(
             provider, range_type=CandidateTokenRange, max_iterations=self.remaining
@@ -623,7 +632,7 @@ class YankAdmissionSearch(
             }
             solver.resolve(roots)
         except UnavailableMetadataError:
-            # Missing listings cannot refute this selected context.
+            # An unfinished file domain cannot refute this selected context.
             pass
         except ResolutionTerminatedError:
             raise
@@ -682,10 +691,12 @@ class _KnownFacts(
         *,
         exact_dependencies: Callable[[CandidateType], Sequence[CandidateType]]
         | None = None,
+        extend_exact_listings: bool = False,
     ) -> None:
         self.catalogue = catalogue
         self.constraints = constraints
         self.exact_dependencies = exact_dependencies
+        self.extend_exact_listings = extend_exact_listings
 
         scope, selected = context
         self.fixed = {value.package: value for value in scope.fixed}
@@ -698,6 +709,8 @@ class _KnownFacts(
         self.items: dict[int, CandidateType] = {}
         self.identities: dict[CandidateType, int] = {}
         self._exact_cells: dict[RangeProtocol[int], int] = {}
+        self._ordinary_packages: set[str] = set()
+        self._exact_files: dict[str, dict[CandidateType, None]] = {}
 
     def identify(self, candidate: CandidateType) -> int:
         token = self.identities.get(candidate)
@@ -744,6 +757,16 @@ class _KnownFacts(
         ):
             return Range[int].empty()
 
+        if self.extend_exact_listings and package not in self.fixed:
+            exact = self._exact_files.setdefault(package, {})
+            if candidate not in exact:
+                if package in self._ordinary_packages:
+                    # Earlier bounds could not encode this file. The complete
+                    # query can expand its catalogue and search again.
+                    raise UnavailableMetadataError(package)
+
+                exact[candidate] = None
+
         token = self.identify(candidate)
         cell = CandidateTokenRange.singleton(token)
         if self.exact_dependencies is None:
@@ -762,6 +785,18 @@ class _KnownFacts(
         )
 
     def encode(self, package: str, allowed: RangeType) -> Range[int]:
+        if self.extend_exact_listings:
+            fixed = self.fixed.get(package)
+            if fixed is not None:
+                return self.encode_candidate(fixed, allowed)
+
+            # Leave unread sources unconstrained, just like unread dependencies.
+            self._ordinary_packages.add(package)
+            domain = CandidateTokenRange.singleton(UNLISTED_FILE_TOKEN)
+            for candidate in self._exact_files.get(package, ()):
+                domain |= self.encode_candidate(candidate, allowed)
+            return domain
+
         return CandidateTokenRange.from_versions(
             self.identify(candidate) for candidate in self.choices(package, allowed)
         )
@@ -774,7 +809,9 @@ class _KnownFacts(
         culprit_counts: Mapping[str, int] | None = None,
     ) -> int:
         del conflict_counts, culprit_counts
-        if self.singleton_token(package, version_range) is not None:
+        if (
+            self.extend_exact_listings and UNLISTED_FILE_TOKEN in version_range
+        ) or self.singleton_token(package, version_range) is not None:
             return 1
 
         return len(self.catalogue.choices(package))
@@ -782,6 +819,9 @@ class _KnownFacts(
     def choose_version(
         self, package: str, version_range: RangeProtocol[int]
     ) -> int | None:
+        if self.extend_exact_listings and UNLISTED_FILE_TOKEN in version_range:
+            return UNLISTED_FILE_TOKEN
+
         token = self.singleton_token(package, version_range)
         if token is not None:
             # Registration already applied this frozen proof's restrictions.
@@ -805,6 +845,9 @@ class _KnownFacts(
         del package, version
 
     def get_dependencies(self, package: str, version: int) -> dict[str, Range[int]]:
+        if version == UNLISTED_FILE_TOKEN:
+            return {}
+
         candidate = self.items[version]
         data = self.facts.get(candidate)
         result = (

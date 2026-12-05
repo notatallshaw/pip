@@ -106,6 +106,7 @@ CandidateType = TypeVar("CandidateType", bound=VersionCandidate)
 CandidateDataType = TypeVar(
     "CandidateDataType", bound="DependencyMetadata[VersionRange, Requirement]"
 )
+_FULL_VERSION_RANGE = VersionRange.full()
 
 
 class VersionCandidateCatalogue(ABC, Generic[CandidateType, CandidateDataType]):
@@ -115,11 +116,12 @@ class VersionCandidateCatalogue(ABC, Generic[CandidateType, CandidateDataType]):
         """Start one empty snapshot and its unavailable-read explanation."""
         self.candidates: dict[str, tuple[CandidateType, ...]] = {}
         self._orders: dict[
-            str,
+            tuple[str, bool],
             tuple[
                 tuple[CandidateType, ...],
                 VersionRange,
                 bool | None,
+                object,
                 tuple[CandidateType, ...],
             ],
         ] = {}
@@ -142,6 +144,11 @@ class VersionCandidateCatalogue(ABC, Generic[CandidateType, CandidateDataType]):
     def range_contains(candidate: CandidateType, allowed: VersionRange) -> bool:
         """Return whether the range includes the candidate's version."""
         return candidate.version in allowed
+
+    @staticmethod
+    def range_is_empty(allowed: VersionRange, /) -> bool:
+        """Return whether a version could satisfy the supplied bounds."""
+        return allowed.is_empty
 
     @classmethod
     def pin_allows(cls, pin: Requirement, candidate: CandidateType) -> bool:
@@ -186,6 +193,11 @@ class VersionCandidateCatalogue(ABC, Generic[CandidateType, CandidateDataType]):
         """Order a release batch, retaining equal-version file order."""
         del package
         return sorted(candidates, key=lambda candidate: candidate.version, reverse=True)
+
+    def candidate_order_revision(self, package: str) -> object:
+        """Return a different value when host ordering preferences change."""
+        del package
+        return None
 
     def order_candidates(
         self,
@@ -245,30 +257,22 @@ class VersionCandidateCatalogue(ABC, Generic[CandidateType, CandidateDataType]):
     ) -> Sequence[CandidateType]:
         """Order the cached listing using the catalogue's release preferences."""
         choices = self.choices(package)
-        catalogue_type = type(self)
-        # An installer can change the inputs to its own ordering policy.
-        if (
-            catalogue_type.order_candidates
-            is not VersionCandidateCatalogue.order_candidates
-            or catalogue_type.order_candidate_batch
-            is not VersionCandidateCatalogue.order_candidate_batch
-        ):
-            return self.order_candidates(package, allowed, choices)
-
         prereleases = self.candidate_prereleases(package)
-        cached = self._orders.get(package)
+        revision = self.candidate_order_revision(package)
+        # Backtracking replaces a narrowed range without evicting the usual order.
+        key = package, allowed == _FULL_VERSION_RANGE
+        cached = self._orders.get(key)
         if (
             cached is not None
             and cached[0] is choices
             and cached[1] == allowed
             and cached[2] is prereleases
+            and cached[3] == revision
         ):
-            return cached[3]
+            return cached[4]
 
-        result = tuple(
-            self._order_candidates(package, allowed, choices, prereleases=prereleases)
-        )
-        self._orders[package] = choices, allowed, prereleases, result
+        result = tuple(self.order_candidates(package, allowed, choices))
+        self._orders[key] = choices, allowed, prereleases, revision, result
         return result
 
     @abstractmethod

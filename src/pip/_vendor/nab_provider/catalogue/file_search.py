@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Hashable
+from functools import partial
 from typing import TYPE_CHECKING, Final, Generic, Protocol, TypeVar
 
 from pip._vendor.nab_resolver.errors import (
@@ -19,6 +20,7 @@ from pip._vendor.nab_resolver.types import Incompatibility, IncompatibilityCause
 
 from ._compat import override
 from .admission import (
+    UNLISTED_FILE_TOKEN,
     AdmissionCatalogue,
     AdmissionScope,
     AdmissionStatus,
@@ -43,6 +45,7 @@ if TYPE_CHECKING:
 __all__ = [
     "CandidateCatalogue",
     "CatalogueAdmission",
+    "CatalogueExpandedError",
     "FileMetadataKey",
     "FileSearchKey",
     "FileSearchProvider",
@@ -51,6 +54,10 @@ __all__ = [
 
 ProjectedVersionType = TypeVar("ProjectedVersionType", bound=Hashable)
 ClausePackageType = TypeVar("ClausePackageType", bound=Hashable)
+
+
+class CatalogueExpandedError(Exception):
+    """An ordinary version bound needs a fresh domain for exact files."""
 
 
 class CandidateCatalogue(
@@ -79,6 +86,10 @@ class CandidateCatalogue(
         """Whether release lookahead may prepare metadata before a decision."""
         ...
 
+    def range_is_empty(self, allowed: RangeType, /) -> bool:
+        """Whether these bounds could match any version, listed or unlisted."""
+        ...
+
 
 class CatalogueAdmission(
     YankAdmissionSearch[CandidateType, RangeType, PinnedRequirementType]
@@ -94,6 +105,7 @@ class CatalogueAdmission(
         *,
         max_steps: int = 100_000,
         refresh_incomplete: bool = False,
+        extend_exact_listings: bool = False,
         exact_dependencies: Callable[[CandidateType], Sequence[CandidateType]]
         | None = None,
     ) -> None:
@@ -105,6 +117,7 @@ class CatalogueAdmission(
             max_steps=max_steps,
             refresh_incomplete=refresh_incomplete,
             exact_dependencies=exact_dependencies,
+            extend_exact_listings=extend_exact_listings,
         )
         self._catalogue = catalogue
 
@@ -220,6 +233,7 @@ class FileSearchProvider(
     ) -> None:
         """Configure the metadata checks and candidate preferences for this query."""
         self._admission = admission
+        self.extend_exact_listings = admission.extend_exact_listings
         self._bound_catalogue = admission.catalogue
         self._token_ranges: type[Range[int]] = Range
         self.roots = admission.roots
@@ -237,6 +251,11 @@ class FileSearchProvider(
         self.identities: dict[CandidateType, int] = {}
         self.package_tokens: dict[str, list[int]] = {}
         self._metadata_dependencies: dict[int, dict[FileSearchKey, Range[int]]] = {}
+        self._ordinary_listings: dict[str, Sequence[CandidateType]] = {}
+        self._ordinary_domains: dict[
+            str, dict[FileMetadataKey | None, tuple[RangeType, Range[int]]]
+        ] = {}
+        self._exact_owners: dict[int, set[tuple[FileSearchKey, int]]] = {}
         self._order_prefixes: dict[
             tuple[str, bool], tuple[tuple[CandidateType, ...], int, int, int]
         ] = {}
@@ -279,6 +298,7 @@ class FileSearchProvider(
         constraints: Mapping[str, RangeType],
         *,
         refresh_incomplete: bool = False,
+        extend_exact_listings: bool = False,
         metadata_is_admitted: Callable[
             [CandidateType, Mapping[str, CandidateType]], bool
         ]
@@ -300,6 +320,7 @@ class FileSearchProvider(
             input_pins,
             constraints,
             refresh_incomplete=refresh_incomplete,
+            extend_exact_listings=extend_exact_listings,
             exact_dependencies=exact_dependencies,
         )
 
@@ -408,17 +429,114 @@ class FileSearchProvider(
 
     def encode_range(self, package: str, allowed: RangeType) -> Range[int]:
         """Translate a version constraint into distinct candidate choices."""
-        self.catalogue.choices(package)
+        listed = self.catalogue.choices(package)
         if package in self.catalogue.missing_listings:
             self.incomplete = True
         allowed = self.catalogue.intersect_ranges(
             allowed, self.constraints.get(package, self.catalogue.full_range())
         )
-        return Range[int].from_versions(
+        versions = Range[int].from_versions(
             self.identify(candidate)
             for candidate in self.catalogue.ordered(package, allowed)
             if self.eligible(candidate)
         )
+        if not self.extend_exact_listings:
+            return versions
+
+        self._ordinary_listings[package] = listed
+        exact = Range[int].from_versions(
+            self.identify(candidate)
+            for candidate in self.admission.exact_files.get(package, ())
+            if candidate not in listed
+            and self.catalogue.range_contains(candidate, allowed)
+            and self.eligible(candidate)
+        )
+        if (versions.is_empty or package in self.admission.open_file_domains) and (
+            not self.catalogue.range_is_empty(allowed)
+        ):
+            # Let other selected packages reveal an exact file for this bound.
+            return versions | exact | Range[int].singleton(UNLISTED_FILE_TOKEN)
+
+        return versions | exact
+
+    def encode_roots(self) -> dict[FileSearchKey, Range[int]]:
+        """Keep the original root domains apart from later solver decisions."""
+        roots: dict[FileSearchKey, Range[int]] = {}
+        for package, allowed in self.roots.items():
+            domain = self.encode_range(package, allowed)
+            roots[package] = domain
+            if self.extend_exact_listings:
+                self._ordinary_domains[package] = {None: (allowed, domain)}
+        return roots
+
+    def _encode_ordinary_dependency(
+        self, owner: FileMetadataKey, package: str, allowed: RangeType
+    ) -> Range[int]:
+        domain = self.encode_range(package, allowed)
+        active = self._ordinary_domains.setdefault(package, {})
+        if package not in self.admission.open_file_domains and active:
+            self._check_domain_overlap(package, allowed, domain, active)
+
+        active[owner] = allowed, domain
+        return domain
+
+    def _check_domain_overlap(
+        self,
+        package: str,
+        allowed: RangeType,
+        domain: Range[int],
+        encoded: Mapping[FileMetadataKey | None, tuple[RangeType, Range[int]]],
+    ) -> None:
+        overlap = domain
+        active = []
+        for owner, (bounds, tokens) in encoded.items():
+            if owner is None or owner in self.decisions:
+                overlap &= tokens
+                active.append(bounds)
+        if not overlap.is_empty:
+            return
+
+        intersect = self.catalogue.intersect_ranges
+        allowed = intersect(
+            allowed, self.constraints.get(package, self.catalogue.full_range())
+        )
+        for bounds in active:
+            allowed = intersect(allowed, bounds)
+        if self.catalogue.range_is_empty(allowed):
+            return
+
+        # The version bounds intersect even though no listed identity fits.
+        self.admission.open_file_domains.add(package)
+        raise CatalogueExpandedError
+
+    def _register_exact(
+        self, owner: tuple[FileSearchKey, int], candidate: CandidateType, token: int
+    ) -> None:
+        """Retain the active edge and rebuild an ordinary domain when it grows."""
+        if not self.extend_exact_listings:
+            return
+
+        self._exact_owners.setdefault(token, set()).add(owner)
+        package = candidate.package
+        known = self.admission.exact_files.setdefault(package, {})
+        if candidate in known:
+            return
+
+        known[candidate] = None
+        listed = self._ordinary_listings.get(package)
+        if listed is not None and candidate not in listed:
+            raise CatalogueExpandedError
+
+    def _encode_exact_dependency(
+        self,
+        owner: tuple[FileSearchKey, int],
+        candidate: CandidateType,
+        allowed: RangeType,
+    ) -> Range[int]:
+        domain = self.encode_candidate(candidate, allowed)
+        if not domain.is_empty:
+            self._register_exact(owner, candidate, self.identities[candidate])
+        return domain
 
     def encode_candidate(
         self, candidate: CandidateType, allowed: RangeType
@@ -687,6 +805,18 @@ class FileSearchProvider(
         token = self._exact_token(package, version_range)
         if token is not None:
             candidate = self.items[token]
+            listed = self._ordinary_listings.get(package)
+            if (
+                listed is not None
+                and candidate in self.admission.exact_files.get(package, ())
+                and candidate not in listed
+                and not any(
+                    self.decisions.get(key) == version
+                    for key, version in self._exact_owners.get(token, ())
+                )
+            ):
+                return None
+
             if (
                 candidate in self.catalogue.facts
                 and self.catalogue.facts[candidate] is None
@@ -876,7 +1006,9 @@ class FileSearchProvider(
             if base != package:
                 # The extra must bind to the same version text and yanked files.
                 underlying = catalogue.base_candidate(candidate)
-                result[base] = self._token_ranges.singleton(self.identify(underlying))
+                token = self.identify(underlying)
+                self._register_exact((package, version), underlying, token)
+                result[base] = self._token_ranges.singleton(token)
             return result
         if isinstance(package, YankAdmissionKey):
             support = next(s for s, v in self.proofs[package].items() if v == version)
@@ -894,8 +1026,12 @@ class FileSearchProvider(
             self.items[token],
             data.dependencies,
             self.admission.exact_dependencies,
-            self.encode_range,
-            self.encode_candidate,
+            partial(self._encode_ordinary_dependency, package)
+            if self.extend_exact_listings
+            else self.encode_range,
+            partial(self._encode_exact_dependency, (package, version))
+            if self.extend_exact_listings
+            else self.encode_candidate,
         )
         # Metadata and registered identities keep their meaning within this query.
         encoded: dict[FileSearchKey, Range[int]] = dict(dependencies.items())
@@ -937,25 +1073,29 @@ class FileSearchProvider(
         self, scope: AdmissionScope[CandidateType]
     ) -> dict[str, CandidateType]:
         """Resolve under one set of restrictions with the shared work budget."""
-        return self.new_query(scope).solve_query()
+        while True:
+            try:
+                return self.new_query(scope).solve_query()
+            except CatalogueExpandedError:  # noqa: PERF203 - Rebuild the solver trail.
+                continue
 
     def solve_query(self) -> dict[str, CandidateType]:
         """Resolve this scope and charge the rounds before returning its choices."""
         self.admission.require_remaining_rounds()
+        factory = self.resolver_factory
+        if factory is None and self.extend_exact_listings:
+            factory = self.admission.new_resolver
         solver = (
             Resolver(
                 self,
                 range_type=self._token_ranges,
                 max_iterations=self.admission.remaining,
             )
-            if self.resolver_factory is None
-            else self.resolver_factory(self, self.admission.remaining)
+            if factory is None
+            else factory(self, self.admission.remaining)
         )
         try:
-            roots: dict[FileSearchKey, Range[int]] = {
-                name: self.encode_range(name, allowed)
-                for name, allowed in self.roots.items()
-            }
+            roots = self.encode_roots()
         except ResolutionTerminatedError:
             raise
         except ResolutionError as exc:

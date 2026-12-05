@@ -62,9 +62,9 @@ def test_explicit_subset_does_not_replace_complete_order(factory: Factory) -> No
     owner.candidates["probe"] = newest, older
     allowed = VersionRange.full()
 
-    assert owner.ordered("probe", allowed) == (newest, older)
-    assert owner.ordered("probe", allowed, choices=(older,)) == (older,)
-    assert owner.ordered("probe", allowed) == (newest, older)
+    complete = owner.ordered("probe", allowed)
+    assert owner.order_candidates("probe", allowed, (older,)) == [older]
+    assert owner.ordered("probe", allowed) is complete
 
 
 def test_replaced_snapshot_is_ordered_afresh(factory: Factory) -> None:

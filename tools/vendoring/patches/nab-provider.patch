@@ -67,7 +67,7 @@ diff --git a/src/pip/_vendor/nab_provider/catalogue/admission.py b/src/pip/_vend
 new file mode 100644
 --- /dev/null
 +++ b/src/pip/_vendor/nab_provider/catalogue/admission.py
-@@ -0,0 +1,829 @@
+@@ -0,0 +1,872 @@
 +"""Check whether selected requirements permit using a yanked package file."""
 +
 +from __future__ import annotations
@@ -107,6 +107,7 @@ new file mode 100644
 +
 +
 +__all__ = [
++    "UNLISTED_FILE_TOKEN",
 +    "AdmissionCatalogue",
 +    "AdmissionScope",
 +    "AdmissionStatus",
@@ -116,6 +117,9 @@ new file mode 100644
 +    "YankAdmissionSearch",
 +]
 +
++# Real file tokens start at one. An ordinary range can reserve zero for files
++# that an exact edge has yet to disclose.
++UNLISTED_FILE_TOKEN: Final = 0
 +
 +CandidateType = TypeVar("CandidateType", bound=CandidateIdentity)
 +RangeType = TypeVar("RangeType")
@@ -329,6 +333,7 @@ new file mode 100644
 +        refresh_incomplete: bool = False,
 +        exact_dependencies: Callable[[CandidateType], Sequence[CandidateType]]
 +        | None = None,
++        extend_exact_listings: bool = False,
 +    ) -> None:
 +        """Retain shared facts and the original target declarations."""
 +        self.roots = roots
@@ -337,6 +342,9 @@ new file mode 100644
 +        self.remaining = max_steps
 +        self.refresh_incomplete = refresh_incomplete
 +        self.exact_dependencies = exact_dependencies
++        self.extend_exact_listings = extend_exact_listings
++        self.exact_files: dict[str, dict[CandidateType, None]] = {}
++        self.open_file_domains: set[str] = set()
 +        self.stats: ResolverStats[Hashable] = ResolverStats()
 +
 +        self.outcomes: dict[AdmissionScope[CandidateType], AdmissionStatus] = {}
@@ -681,6 +689,7 @@ new file mode 100644
 +            self.constraints,
 +            context,
 +            exact_dependencies=self.exact_dependencies,
++            extend_exact_listings=self.extend_exact_listings,
 +        )
 +        solver: Resolver[str, int] = Resolver(
 +            provider, range_type=CandidateTokenRange, max_iterations=self.remaining
@@ -693,7 +702,7 @@ new file mode 100644
 +            }
 +            solver.resolve(roots)
 +        except UnavailableMetadataError:
-+            # Missing listings cannot refute this selected context.
++            # An unfinished file domain cannot refute this selected context.
 +            pass
 +        except ResolutionTerminatedError:
 +            raise
@@ -752,10 +761,12 @@ new file mode 100644
 +        *,
 +        exact_dependencies: Callable[[CandidateType], Sequence[CandidateType]]
 +        | None = None,
++        extend_exact_listings: bool = False,
 +    ) -> None:
 +        self.catalogue = catalogue
 +        self.constraints = constraints
 +        self.exact_dependencies = exact_dependencies
++        self.extend_exact_listings = extend_exact_listings
 +
 +        scope, selected = context
 +        self.fixed = {value.package: value for value in scope.fixed}
@@ -768,6 +779,8 @@ new file mode 100644
 +        self.items: dict[int, CandidateType] = {}
 +        self.identities: dict[CandidateType, int] = {}
 +        self._exact_cells: dict[RangeProtocol[int], int] = {}
++        self._ordinary_packages: set[str] = set()
++        self._exact_files: dict[str, dict[CandidateType, None]] = {}
 +
 +    def identify(self, candidate: CandidateType) -> int:
 +        token = self.identities.get(candidate)
@@ -814,6 +827,16 @@ new file mode 100644
 +        ):
 +            return Range[int].empty()
 +
++        if self.extend_exact_listings and package not in self.fixed:
++            exact = self._exact_files.setdefault(package, {})
++            if candidate not in exact:
++                if package in self._ordinary_packages:
++                    # Earlier bounds could not encode this file. The complete
++                    # query can expand its catalogue and search again.
++                    raise UnavailableMetadataError(package)
++
++                exact[candidate] = None
++
 +        token = self.identify(candidate)
 +        cell = CandidateTokenRange.singleton(token)
 +        if self.exact_dependencies is None:
@@ -832,6 +855,18 @@ new file mode 100644
 +        )
 +
 +    def encode(self, package: str, allowed: RangeType) -> Range[int]:
++        if self.extend_exact_listings:
++            fixed = self.fixed.get(package)
++            if fixed is not None:
++                return self.encode_candidate(fixed, allowed)
++
++            # Leave unread sources unconstrained, just like unread dependencies.
++            self._ordinary_packages.add(package)
++            domain = CandidateTokenRange.singleton(UNLISTED_FILE_TOKEN)
++            for candidate in self._exact_files.get(package, ()):
++                domain |= self.encode_candidate(candidate, allowed)
++            return domain
++
 +        return CandidateTokenRange.from_versions(
 +            self.identify(candidate) for candidate in self.choices(package, allowed)
 +        )
@@ -844,7 +879,9 @@ new file mode 100644
 +        culprit_counts: Mapping[str, int] | None = None,
 +    ) -> int:
 +        del conflict_counts, culprit_counts
-+        if self.singleton_token(package, version_range) is not None:
++        if (
++            self.extend_exact_listings and UNLISTED_FILE_TOKEN in version_range
++        ) or self.singleton_token(package, version_range) is not None:
 +            return 1
 +
 +        return len(self.catalogue.choices(package))
@@ -852,6 +889,9 @@ new file mode 100644
 +    def choose_version(
 +        self, package: str, version_range: RangeProtocol[int]
 +    ) -> int | None:
++        if self.extend_exact_listings and UNLISTED_FILE_TOKEN in version_range:
++            return UNLISTED_FILE_TOKEN
++
 +        token = self.singleton_token(package, version_range)
 +        if token is not None:
 +            # Registration already applied this frozen proof's restrictions.
@@ -875,6 +915,9 @@ new file mode 100644
 +        del package, version
 +
 +    def get_dependencies(self, package: str, version: int) -> dict[str, Range[int]]:
++        if version == UNLISTED_FILE_TOKEN:
++            return {}
++
 +        candidate = self.items[version]
 +        data = self.facts.get(candidate)
 +        result = (
@@ -952,13 +995,14 @@ diff --git a/src/pip/_vendor/nab_provider/catalogue/file_search.py b/src/pip/_ve
 new file mode 100644
 --- /dev/null
 +++ b/src/pip/_vendor/nab_provider/catalogue/file_search.py
-@@ -0,0 +1,992 @@
+@@ -0,0 +1,1132 @@
 +"""Enforce grounded candidate admission using shared PubGrub proxy packages."""
 +
 +from __future__ import annotations
 +
 +from collections import deque
 +from collections.abc import Hashable
++from functools import partial
 +from typing import TYPE_CHECKING, Final, Generic, Protocol, TypeVar
 +
 +from nab_resolver.errors import (
@@ -974,6 +1018,7 @@ new file mode 100644
 +
 +from ._compat import override
 +from .admission import (
++    UNLISTED_FILE_TOKEN,
 +    AdmissionCatalogue,
 +    AdmissionScope,
 +    AdmissionStatus,
@@ -998,6 +1043,7 @@ new file mode 100644
 +__all__ = [
 +    "CandidateCatalogue",
 +    "CatalogueAdmission",
++    "CatalogueExpandedError",
 +    "FileMetadataKey",
 +    "FileSearchKey",
 +    "FileSearchProvider",
@@ -1006,6 +1052,10 @@ new file mode 100644
 +
 +ProjectedVersionType = TypeVar("ProjectedVersionType", bound=Hashable)
 +ClausePackageType = TypeVar("ClausePackageType", bound=Hashable)
++
++
++class CatalogueExpandedError(Exception):
++    """An ordinary version bound needs a fresh domain for exact files."""
 +
 +
 +class CandidateCatalogue(
@@ -1034,6 +1084,10 @@ new file mode 100644
 +        """Whether release lookahead may prepare metadata before a decision."""
 +        ...
 +
++    def range_is_empty(self, allowed: RangeType, /) -> bool:
++        """Whether these bounds could match any version, listed or unlisted."""
++        ...
++
 +
 +class CatalogueAdmission(
 +    YankAdmissionSearch[CandidateType, RangeType, PinnedRequirementType]
@@ -1049,6 +1103,7 @@ new file mode 100644
 +        *,
 +        max_steps: int = 100_000,
 +        refresh_incomplete: bool = False,
++        extend_exact_listings: bool = False,
 +        exact_dependencies: Callable[[CandidateType], Sequence[CandidateType]]
 +        | None = None,
 +    ) -> None:
@@ -1060,6 +1115,7 @@ new file mode 100644
 +            max_steps=max_steps,
 +            refresh_incomplete=refresh_incomplete,
 +            exact_dependencies=exact_dependencies,
++            extend_exact_listings=extend_exact_listings,
 +        )
 +        self._catalogue = catalogue
 +
@@ -1175,6 +1231,7 @@ new file mode 100644
 +    ) -> None:
 +        """Configure the metadata checks and candidate preferences for this query."""
 +        self._admission = admission
++        self.extend_exact_listings = admission.extend_exact_listings
 +        self._bound_catalogue = admission.catalogue
 +        self._token_ranges: type[Range[int]] = Range
 +        self.roots = admission.roots
@@ -1192,6 +1249,11 @@ new file mode 100644
 +        self.identities: dict[CandidateType, int] = {}
 +        self.package_tokens: dict[str, list[int]] = {}
 +        self._metadata_dependencies: dict[int, dict[FileSearchKey, Range[int]]] = {}
++        self._ordinary_listings: dict[str, Sequence[CandidateType]] = {}
++        self._ordinary_domains: dict[
++            str, dict[FileMetadataKey | None, tuple[RangeType, Range[int]]]
++        ] = {}
++        self._exact_owners: dict[int, set[tuple[FileSearchKey, int]]] = {}
 +        self._order_prefixes: dict[
 +            tuple[str, bool], tuple[tuple[CandidateType, ...], int, int, int]
 +        ] = {}
@@ -1234,6 +1296,7 @@ new file mode 100644
 +        constraints: Mapping[str, RangeType],
 +        *,
 +        refresh_incomplete: bool = False,
++        extend_exact_listings: bool = False,
 +        metadata_is_admitted: Callable[
 +            [CandidateType, Mapping[str, CandidateType]], bool
 +        ]
@@ -1255,6 +1318,7 @@ new file mode 100644
 +            input_pins,
 +            constraints,
 +            refresh_incomplete=refresh_incomplete,
++            extend_exact_listings=extend_exact_listings,
 +            exact_dependencies=exact_dependencies,
 +        )
 +
@@ -1363,17 +1427,114 @@ new file mode 100644
 +
 +    def encode_range(self, package: str, allowed: RangeType) -> Range[int]:
 +        """Translate a version constraint into distinct candidate choices."""
-+        self.catalogue.choices(package)
++        listed = self.catalogue.choices(package)
 +        if package in self.catalogue.missing_listings:
 +            self.incomplete = True
 +        allowed = self.catalogue.intersect_ranges(
 +            allowed, self.constraints.get(package, self.catalogue.full_range())
 +        )
-+        return Range[int].from_versions(
++        versions = Range[int].from_versions(
 +            self.identify(candidate)
 +            for candidate in self.catalogue.ordered(package, allowed)
 +            if self.eligible(candidate)
 +        )
++        if not self.extend_exact_listings:
++            return versions
++
++        self._ordinary_listings[package] = listed
++        exact = Range[int].from_versions(
++            self.identify(candidate)
++            for candidate in self.admission.exact_files.get(package, ())
++            if candidate not in listed
++            and self.catalogue.range_contains(candidate, allowed)
++            and self.eligible(candidate)
++        )
++        if (versions.is_empty or package in self.admission.open_file_domains) and (
++            not self.catalogue.range_is_empty(allowed)
++        ):
++            # Let other selected packages reveal an exact file for this bound.
++            return versions | exact | Range[int].singleton(UNLISTED_FILE_TOKEN)
++
++        return versions | exact
++
++    def encode_roots(self) -> dict[FileSearchKey, Range[int]]:
++        """Keep the original root domains apart from later solver decisions."""
++        roots: dict[FileSearchKey, Range[int]] = {}
++        for package, allowed in self.roots.items():
++            domain = self.encode_range(package, allowed)
++            roots[package] = domain
++            if self.extend_exact_listings:
++                self._ordinary_domains[package] = {None: (allowed, domain)}
++        return roots
++
++    def _encode_ordinary_dependency(
++        self, owner: FileMetadataKey, package: str, allowed: RangeType
++    ) -> Range[int]:
++        domain = self.encode_range(package, allowed)
++        active = self._ordinary_domains.setdefault(package, {})
++        if package not in self.admission.open_file_domains and active:
++            self._check_domain_overlap(package, allowed, domain, active)
++
++        active[owner] = allowed, domain
++        return domain
++
++    def _check_domain_overlap(
++        self,
++        package: str,
++        allowed: RangeType,
++        domain: Range[int],
++        encoded: Mapping[FileMetadataKey | None, tuple[RangeType, Range[int]]],
++    ) -> None:
++        overlap = domain
++        active = []
++        for owner, (bounds, tokens) in encoded.items():
++            if owner is None or owner in self.decisions:
++                overlap &= tokens
++                active.append(bounds)
++        if not overlap.is_empty:
++            return
++
++        intersect = self.catalogue.intersect_ranges
++        allowed = intersect(
++            allowed, self.constraints.get(package, self.catalogue.full_range())
++        )
++        for bounds in active:
++            allowed = intersect(allowed, bounds)
++        if self.catalogue.range_is_empty(allowed):
++            return
++
++        # The version bounds intersect even though no listed identity fits.
++        self.admission.open_file_domains.add(package)
++        raise CatalogueExpandedError
++
++    def _register_exact(
++        self, owner: tuple[FileSearchKey, int], candidate: CandidateType, token: int
++    ) -> None:
++        """Retain the active edge and rebuild an ordinary domain when it grows."""
++        if not self.extend_exact_listings:
++            return
++
++        self._exact_owners.setdefault(token, set()).add(owner)
++        package = candidate.package
++        known = self.admission.exact_files.setdefault(package, {})
++        if candidate in known:
++            return
++
++        known[candidate] = None
++        listed = self._ordinary_listings.get(package)
++        if listed is not None and candidate not in listed:
++            raise CatalogueExpandedError
++
++    def _encode_exact_dependency(
++        self,
++        owner: tuple[FileSearchKey, int],
++        candidate: CandidateType,
++        allowed: RangeType,
++    ) -> Range[int]:
++        domain = self.encode_candidate(candidate, allowed)
++        if not domain.is_empty:
++            self._register_exact(owner, candidate, self.identities[candidate])
++        return domain
 +
 +    def encode_candidate(
 +        self, candidate: CandidateType, allowed: RangeType
@@ -1642,6 +1803,18 @@ new file mode 100644
 +        token = self._exact_token(package, version_range)
 +        if token is not None:
 +            candidate = self.items[token]
++            listed = self._ordinary_listings.get(package)
++            if (
++                listed is not None
++                and candidate in self.admission.exact_files.get(package, ())
++                and candidate not in listed
++                and not any(
++                    self.decisions.get(key) == version
++                    for key, version in self._exact_owners.get(token, ())
++                )
++            ):
++                return None
++
 +            if (
 +                candidate in self.catalogue.facts
 +                and self.catalogue.facts[candidate] is None
@@ -1831,7 +2004,9 @@ new file mode 100644
 +            if base != package:
 +                # The extra must bind to the same version text and yanked files.
 +                underlying = catalogue.base_candidate(candidate)
-+                result[base] = self._token_ranges.singleton(self.identify(underlying))
++                token = self.identify(underlying)
++                self._register_exact((package, version), underlying, token)
++                result[base] = self._token_ranges.singleton(token)
 +            return result
 +        if isinstance(package, YankAdmissionKey):
 +            support = next(s for s, v in self.proofs[package].items() if v == version)
@@ -1849,8 +2024,12 @@ new file mode 100644
 +            self.items[token],
 +            data.dependencies,
 +            self.admission.exact_dependencies,
-+            self.encode_range,
-+            self.encode_candidate,
++            partial(self._encode_ordinary_dependency, package)
++            if self.extend_exact_listings
++            else self.encode_range,
++            partial(self._encode_exact_dependency, (package, version))
++            if self.extend_exact_listings
++            else self.encode_candidate,
 +        )
 +        # Metadata and registered identities keep their meaning within this query.
 +        encoded: dict[FileSearchKey, Range[int]] = dict(dependencies.items())
@@ -1892,25 +2071,29 @@ new file mode 100644
 +        self, scope: AdmissionScope[CandidateType]
 +    ) -> dict[str, CandidateType]:
 +        """Resolve under one set of restrictions with the shared work budget."""
-+        return self.new_query(scope).solve_query()
++        while True:
++            try:
++                return self.new_query(scope).solve_query()
++            except CatalogueExpandedError:  # noqa: PERF203 - Rebuild the solver trail.
++                continue
 +
 +    def solve_query(self) -> dict[str, CandidateType]:
 +        """Resolve this scope and charge the rounds before returning its choices."""
 +        self.admission.require_remaining_rounds()
++        factory = self.resolver_factory
++        if factory is None and self.extend_exact_listings:
++            factory = self.admission.new_resolver
 +        solver = (
 +            Resolver(
 +                self,
 +                range_type=self._token_ranges,
 +                max_iterations=self.admission.remaining,
 +            )
-+            if self.resolver_factory is None
-+            else self.resolver_factory(self, self.admission.remaining)
++            if factory is None
++            else factory(self, self.admission.remaining)
 +        )
 +        try:
-+            roots: dict[FileSearchKey, Range[int]] = {
-+                name: self.encode_range(name, allowed)
-+                for name, allowed in self.roots.items()
-+            }
++            roots = self.encode_roots()
 +        except ResolutionTerminatedError:
 +            raise
 +        except ResolutionError as exc:
@@ -2889,7 +3072,7 @@ diff --git a/src/pip/_vendor/nab_provider/catalogue/resolution.py b/src/pip/_ven
 new file mode 100644
 --- /dev/null
 +++ b/src/pip/_vendor/nab_provider/catalogue/resolution.py
-@@ -0,0 +1,481 @@
+@@ -0,0 +1,488 @@
 +"""Resolve prepared catalogues and return their selected dependency graph."""
 +
 +from __future__ import annotations
@@ -2914,7 +3097,12 @@ new file mode 100644
 +    RangeType,
 +    dependency_names,
 +)
-+from .file_search import FileMetadataKey, FileSearchKey, FileSearchProvider
++from .file_search import (
++    CatalogueExpandedError,
++    FileMetadataKey,
++    FileSearchKey,
++    FileSearchProvider,
++)
 +
 +if TYPE_CHECKING:
 +    from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
@@ -2975,6 +3163,7 @@ new file mode 100644
 +        constraints: Mapping[str, RangeType],
 +        *,
 +        refresh_incomplete: bool = False,
++        extend_exact_listings: bool = True,
 +        selection_policy: Callable[[Mapping[str, CandidateType]], bool] | None = None,
 +        preferred_candidate: Callable[[str], CandidateType | None] | None = None,
 +        on_candidate_considered: Callable[[CandidateType], None] | None = None,
@@ -2987,6 +3176,8 @@ new file mode 100644
 +
 +        ``try_live`` first excludes yanked choices, returning to admission
 +        proofs when a matching exact pin could permit one.
++        Set ``extend_exact_listings=False`` if the host restarts the resolution
++        with a fresh listing whenever an exact dependency discovers a new file.
 +        """
 +        admission = (
 +            None
@@ -2999,6 +3190,7 @@ new file mode 100644
 +            input_pins,
 +            constraints,
 +            refresh_incomplete=refresh_incomplete,
++            extend_exact_listings=extend_exact_listings,
 +            metadata_is_admitted=admission,
 +            on_candidate_considered=on_candidate_considered,
 +            exact_dependencies=exact_dependencies,
@@ -3079,12 +3271,8 @@ new file mode 100644
 +        trial.package_tokens = self.provider.package_tokens
 +        resolver = self.provider.admission.new_resolver(trial, self.remaining_rounds)
 +        try:
-+            roots: dict[FileSearchKey, Range[int]] = {
-+                name: trial.encode_range(name, allowed)
-+                for name, allowed in trial.roots.items()
-+            }
-+            pins = resolver.resolve(roots)
-+        except _NeedsYankAdmissionError:
++            pins = resolver.resolve(trial.encode_roots())
++        except (_NeedsYankAdmissionError, CatalogueExpandedError):
 +            return None
 +        except ResolutionTerminatedError:
 +            raise
@@ -3279,6 +3467,8 @@ new file mode 100644
 +            metadata_is_admitted=metadata_is_admitted,
 +            on_candidate_considered=on_candidate_considered,
 +        )
++        # Only the ordinary search can consider files beyond the incumbent plan.
++        self.extend_exact_listings = False
 +        self.read_preferred = preferred
 +        self.preferred_choices: dict[str, CandidateType | None] = {}
 +
@@ -3375,7 +3565,7 @@ diff --git a/src/pip/_vendor/nab_provider/catalogue/versions.py b/src/pip/_vendo
 new file mode 100644
 --- /dev/null
 +++ b/src/pip/_vendor/nab_provider/catalogue/versions.py
-@@ -0,0 +1,306 @@
+@@ -0,0 +1,310 @@
 +"""PEP 440 candidate identities and exact-pin rules for prepared catalogues."""
 +
 +from __future__ import annotations
@@ -3484,6 +3674,7 @@ new file mode 100644
 +CandidateDataType = TypeVar(
 +    "CandidateDataType", bound="DependencyMetadata[VersionRange, Requirement]"
 +)
++_FULL_VERSION_RANGE = VersionRange.full()
 +
 +
 +class VersionCandidateCatalogue(ABC, Generic[CandidateType, CandidateDataType]):
@@ -3493,11 +3684,12 @@ new file mode 100644
 +        """Start one empty snapshot and its unavailable-read explanation."""
 +        self.candidates: dict[str, tuple[CandidateType, ...]] = {}
 +        self._orders: dict[
-+            str,
++            tuple[str, bool],
 +            tuple[
 +                tuple[CandidateType, ...],
 +                VersionRange,
 +                bool | None,
++                object,
 +                tuple[CandidateType, ...],
 +            ],
 +        ] = {}
@@ -3520,6 +3712,11 @@ new file mode 100644
 +    def range_contains(candidate: CandidateType, allowed: VersionRange) -> bool:
 +        """Return whether the range includes the candidate's version."""
 +        return candidate.version in allowed
++
++    @staticmethod
++    def range_is_empty(allowed: VersionRange, /) -> bool:
++        """Return whether a version could satisfy the supplied bounds."""
++        return allowed.is_empty
 +
 +    @classmethod
 +    def pin_allows(cls, pin: Requirement, candidate: CandidateType) -> bool:
@@ -3564,6 +3761,11 @@ new file mode 100644
 +        """Order a release batch, retaining equal-version file order."""
 +        del package
 +        return sorted(candidates, key=lambda candidate: candidate.version, reverse=True)
++
++    def candidate_order_revision(self, package: str) -> object:
++        """Return a different value when host ordering preferences change."""
++        del package
++        return None
 +
 +    def order_candidates(
 +        self,
@@ -3623,30 +3825,22 @@ new file mode 100644
 +    ) -> Sequence[CandidateType]:
 +        """Order the cached listing using the catalogue's release preferences."""
 +        choices = self.choices(package)
-+        catalogue_type = type(self)
-+        # An installer can change the inputs to its own ordering policy.
-+        if (
-+            catalogue_type.order_candidates
-+            is not VersionCandidateCatalogue.order_candidates
-+            or catalogue_type.order_candidate_batch
-+            is not VersionCandidateCatalogue.order_candidate_batch
-+        ):
-+            return self.order_candidates(package, allowed, choices)
-+
 +        prereleases = self.candidate_prereleases(package)
-+        cached = self._orders.get(package)
++        revision = self.candidate_order_revision(package)
++        # Backtracking replaces a narrowed range without evicting the usual order.
++        key = package, allowed == _FULL_VERSION_RANGE
++        cached = self._orders.get(key)
 +        if (
 +            cached is not None
 +            and cached[0] is choices
 +            and cached[1] == allowed
 +            and cached[2] is prereleases
++            and cached[3] == revision
 +        ):
-+            return cached[3]
++            return cached[4]
 +
-+        result = tuple(
-+            self._order_candidates(package, allowed, choices, prereleases=prereleases)
-+        )
-+        self._orders[package] = choices, allowed, prereleases, result
++        result = tuple(self.order_candidates(package, allowed, choices))
++        self._orders[key] = choices, allowed, prereleases, revision, result
 +        return result
 +
 +    @abstractmethod

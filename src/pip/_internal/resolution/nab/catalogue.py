@@ -78,7 +78,6 @@ else:
     override = getattr(typing, "override", lambda method: method)
 
 logger = logging.getLogger(__name__)
-_UNRESTRICTED = VersionRange.full()
 
 
 class CatalogueCandidate(VersionCandidate):
@@ -196,14 +195,6 @@ class PipCandidateCatalogue(
         self.rejections: list[str] = []
         self.invalid_versions: set[tuple[str, Version, bool]] = set()
         self.templates: dict[str, InstallRequirement] = {}
-        self._ordered: dict[
-            tuple[str, bool],
-            tuple[
-                VersionRange,
-                tuple[CatalogueCandidate, ...],
-                tuple[CatalogueCandidate, ...],
-            ],
-        ] = {}
         self.file_groups: dict[
             tuple[str, str, bool], tuple[CatalogueCandidate, ...]
         ] = {}
@@ -434,36 +425,15 @@ class PipCandidateCatalogue(
         )
 
     @override
-    def ordered(
+    def order_candidates(
         self,
         package: str,
-        version_range: VersionRange,
-        *,
-        choices: Sequence[CatalogueCandidate] | None = None,
-    ) -> tuple[CatalogueCandidate, ...]:
-        """Return the candidate order for this listing and range."""
-        if choices is not None:
-            return tuple(self._order_native_choices(package, version_range, choices))
-
-        available = self.choices(package)
-        # Keep the unrestricted order when backtracking replaces a narrower one.
-        key = package, version_range == _UNRESTRICTED
-        cached = self._ordered.get(key)
-        if cached is not None and cached[0] == version_range and cached[1] is available:
-            return cached[2]
-
-        ordered = tuple(self._order_native_choices(package, version_range, available))
-        self._ordered[key] = version_range, available, ordered
-        return ordered
-
-    def _order_native_choices(
-        self,
-        package: str,
-        version_range: VersionRange,
-        available: Sequence[CatalogueCandidate],
+        allowed: VersionRange,
+        choices: Sequence[CatalogueCandidate],
     ) -> list[CatalogueCandidate]:
+        """Apply pip's installed and direct-source preferences to finder order."""
         installed = None if package.startswith("<") else self.installed_version(package)
-        result = self.order_candidates(package, version_range, available)
+        result = super().order_candidates(package, allowed, choices)
 
         # --only-final filters finder results. A named wheel can also satisfy
         # an ordinary dependency once a selected requirement authorizes its URL.
@@ -473,10 +443,10 @@ class PipCandidateCatalogue(
         ):
             result.extend(
                 item
-                for item in available
+                for item in choices
                 if item.origin is not None
                 and item.version.is_prerelease
-                and item.version in version_range
+                and item.version in allowed
             )
 
         if installed is None:
@@ -485,11 +455,11 @@ class PipCandidateCatalogue(
         same_version_choice = next(
             (
                 item
-                for item in available
+                for item in choices
                 if not item.yanked
                 and item.version == installed
                 and item.label == str(installed)
-                and item.version in version_range
+                and item.version in allowed
             ),
             None,
         )
@@ -965,6 +935,8 @@ class PipCandidateCatalogue(
             tuple(req for req in declarations if is_pin(req)),
             self.constraints,
             refresh_incomplete=True,
+            # Pip rebuilds the finder snapshot when it learns a direct source.
+            extend_exact_listings=False,
             selection_policy=self.selection_is_admitted,
             preferred_candidate=self.preferred_candidate,
             max_rounds=max_rounds,
