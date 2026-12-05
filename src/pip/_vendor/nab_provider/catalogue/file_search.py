@@ -119,8 +119,8 @@ class CatalogueAdmission(
             refresh_incomplete=refresh_incomplete,
             exact_dependencies=exact_dependencies,
             extend_exact_listings=extend_exact_listings is not False,
+            discover_unseen=extend_exact_listings is True,
         )
-        self.discover_unseen = extend_exact_listings is True
         self._catalogue = catalogue
 
     @property

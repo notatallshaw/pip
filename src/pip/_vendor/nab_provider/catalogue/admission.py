@@ -264,6 +264,7 @@ class YankAdmissionSearch(
         exact_dependencies: Callable[[CandidateType], Sequence[CandidateType]]
         | None = None,
         extend_exact_listings: bool = False,
+        discover_unseen: bool = False,
     ) -> None:
         """Retain shared facts and the original target declarations."""
         self.roots = roots
@@ -273,6 +274,7 @@ class YankAdmissionSearch(
         self.refresh_incomplete = refresh_incomplete
         self.exact_dependencies = exact_dependencies
         self.extend_exact_listings = extend_exact_listings
+        self.discover_unseen = discover_unseen
         self.exact_files: dict[str, dict[CandidateType, None]] = {}
         self.open_file_domains: set[str] = set()
         self.stats: ResolverStats[Hashable] = ResolverStats()
@@ -430,6 +432,14 @@ class YankAdmissionSearch(
                     return True
         return False
 
+    def _has_live_alternative(self, base: str, allowed: RangeType) -> bool:
+        """Include discovered exact sources when deciding whether to search."""
+        catalogue = self.catalogue
+        return any(
+            not choice.yanked and catalogue.range_contains(choice, allowed)
+            for choice in self.exact_files.get(base, ())
+        ) or any(not choice.yanked for choice in catalogue.ordered(base, allowed))
+
     def check(
         self,
         candidate: CandidateType,
@@ -447,10 +457,9 @@ class YankAdmissionSearch(
 
         base = candidate.base
         exact_parent = self._has_exact_parent(candidate, parents)
-        # A fixed exact edge needs the scoped proof, without an unrelated listing.
-        if not exact_parent and not any(
-            not choice.yanked for choice in self.catalogue.ordered(base, allowed)
-        ):
+        if not (
+            exact_parent or self.discover_unseen
+        ) and not self._has_live_alternative(base, allowed):
             # A cached file can survive a failed listing of its alternatives.
             return (
                 AdmissionStatus.INCOMPLETE
