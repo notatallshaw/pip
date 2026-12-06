@@ -326,14 +326,24 @@ def get_topological_weights(
         for children in graph.values():
             children.difference_update(leaves)
 
+    remaining = requirement_keys - weights.keys()
+    if not remaining:
+        return {name: depths[0] for name, depths in weights.items()}
+
+    # Paths through installed packages matter only if they reach an unweighted
+    # installation key. Dense cycles elsewhere have no effect on ordering.
+    relevant = _paths_to_requirements(graph, remaining)
+
     # Keep one iterator per active path node so long cycles need no recursion.
     path: set[str | None] = {None}
     stack: list[tuple[str | None, Iterator[str | None]]] = [(None, iter(graph[None]))]
     while stack:
         node, remaining_children = stack[-1]
         for child in remaining_children:
-            if child in path or (
-                child is not None and len(weights.get(child, ())) >= 5
+            if (
+                child not in relevant
+                or child in path
+                or (child is not None and len(weights.get(child, ())) >= 5)
             ):
                 continue
 
@@ -347,6 +357,24 @@ def get_topological_weights(
                 weights.setdefault(node, []).append(len(path))
 
     return {node: max(wgts) for (node, wgts) in weights.items()}
+
+
+def _paths_to_requirements(
+    graph: DependencyGraph, requirements: set[str]
+) -> set[str | None]:
+    """Find nodes on a path to any remaining installation key."""
+    parents: dict[str | None, set[str | None]] = defaultdict(set)
+    for parent, children in graph.items():
+        for child in children:
+            parents[child].add(parent)
+
+    relevant: set[str | None] = set(requirements)
+    pending: list[str | None] = list(requirements)
+    while pending:
+        new_parents = parents[pending.pop()] - relevant
+        relevant.update(new_parents)
+        pending.extend(new_parents)
+    return relevant
 
 
 def _req_set_item_sorter(

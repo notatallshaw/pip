@@ -310,3 +310,30 @@ def test_topological_weights_handles_a_cycle_beyond_the_recursion_limit() -> Non
     weights = get_topological_weights(graph, set(names))
 
     assert weights == {name: depth for depth, name in enumerate(names, 1)}
+
+
+def test_topological_weights_skips_cycles_unrelated_to_installation() -> None:
+    class ObservedGraph(dict[str | None, set[str | None]]):
+        expanded: set[str | None]
+
+        def __getitem__(self, node: str | None) -> set[str | None]:
+            self.expanded.add(node)
+            return super().__getitem__(node)
+
+    graph = ObservedGraph(
+        _make_graph(
+            [
+                (None, "unrelated"),
+                ("unrelated", "unrelated"),
+                (None, "installed"),
+                ("installed", "new"),
+                ("new", "installed"),
+            ]
+        )
+    )
+    graph.expanded = set()
+
+    weights = get_topological_weights(graph, {"new"})
+
+    assert weights == {"new": 2}
+    assert graph.expanded == {None, "installed", "new"}
