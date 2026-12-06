@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 import sys
 from collections.abc import Iterable
-from typing import TYPE_CHECKING, Any, Union, cast
+from typing import TYPE_CHECKING, Union, cast
 
 from pip._vendor.packaging.requirements import InvalidRequirement
 from pip._vendor.packaging.utils import NormalizedName, canonicalize_name
@@ -36,11 +36,8 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-BaseCandidate = Union[
-    "AlreadyInstalledCandidate",
-    "EditableCandidate",
-    "LinkCandidate",
-]
+SourceCandidate = Union["EditableCandidate", "LinkCandidate"]
+BaseCandidate = Union["AlreadyInstalledCandidate", SourceCandidate]
 
 # Avoid conflicting with the PyPI package "Python".
 REQUIRES_PYTHON_IDENTIFIER = cast(NormalizedName, "<Python from Requires-Python>")
@@ -167,6 +164,11 @@ class _InstallRequirementBackedCandidate(Candidate):
         name: NormalizedName | None = None,
         version: Version | None = None,
     ) -> None:
+        source_link = ireq.source_link
+        if source_link is None:
+            raise InstallationError(f"No source recorded for {link}")
+
+        self._source_link = source_link
         self._link = link
         self._factory = factory
         self._ireq = ireq
@@ -188,14 +190,14 @@ class _InstallRequirementBackedCandidate(Candidate):
         self._hash = hash((self.__class__, self._link))
         return self._hash
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         if isinstance(other, self.__class__):
             return links_equivalent(self._link, other._link)
         return False
 
     @property
-    def source_link(self) -> Link | None:
-        return self._ireq.source_link
+    def source_link(self) -> Link:
+        return self._source_link
 
     @property
     def project_name(self) -> NormalizedName:
@@ -501,7 +503,7 @@ class ExtrasCandidate(Candidate):
     def __hash__(self) -> int:
         return hash((self.base, self.extras))
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         if isinstance(other, self.__class__):
             return self.base == other.base and self.extras == other.extras
         return False

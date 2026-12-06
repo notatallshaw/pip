@@ -1,14 +1,14 @@
 from __future__ import annotations
 
-from typing import Any
-
 from pip._vendor.packaging.specifiers import SpecifierSet
 from pip._vendor.packaging.utils import NormalizedName, canonicalize_name
 
+from pip._internal.exceptions import InstallationError
 from pip._internal.req.constructors import install_req_drop_extras
 from pip._internal.req.req_install import InstallRequirement
 
 from .base import Candidate, CandidateLookup, Requirement, format_name
+from .candidates import RequiresPythonCandidate
 
 
 class ExplicitRequirement(Requirement):
@@ -24,7 +24,7 @@ class ExplicitRequirement(Requirement):
     def __hash__(self) -> int:
         return hash(self.candidate)
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         if not isinstance(other, ExplicitRequirement):
             return False
         return self.candidate == other.candidate
@@ -51,7 +51,11 @@ class ExplicitRequirement(Requirement):
 
 class SpecifierRequirement(Requirement):
     def __init__(self, ireq: InstallRequirement) -> None:
-        assert ireq.link is None, "This is a link, not a specifier"
+        requirement = ireq.req
+        if ireq.link is not None or requirement is None:
+            raise InstallationError(f"Expected a named version requirement, got {ireq}")
+
+        self._requirement = requirement
         self._ireq = ireq
         self._equal_cache: str | None = None
         self._hash: int | None = None
@@ -66,10 +70,10 @@ class SpecifierRequirement(Requirement):
         return self._equal_cache
 
     def __str__(self) -> str:
-        return str(self._ireq.req)
+        return str(self._requirement)
 
     def __repr__(self) -> str:
-        return f"{self.__class__.__name__}({str(self._ireq.req)!r})"
+        return f"{self.__class__.__name__}({str(self._requirement)!r})"
 
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, SpecifierRequirement):
@@ -85,22 +89,16 @@ class SpecifierRequirement(Requirement):
 
     @property
     def project_name(self) -> NormalizedName:
-        assert self._ireq.req, "Specifier-backed ireq is always PEP 508"
-        return canonicalize_name(self._ireq.req.name)
+        return canonicalize_name(self._requirement.name)
 
     @property
     def name(self) -> str:
         return format_name(self.project_name, self._extras)
 
     def format_for_error(self) -> str:
-        # Convert comma-separated specifiers into "A, B, ..., F and G"
-        # This makes the specifier a bit more "human readable", without
-        # risking a change in meaning. (Hopefully! Not all edge cases have
-        # been checked)
+        # In conflict messages, separate bounds with commas and "and".
         parts = [s.strip() for s in str(self).split(",")]
-        if len(parts) == 0:
-            return ""
-        elif len(parts) == 1:
+        if len(parts) == 1:
             return parts[0]
 
         return ", ".join(parts[:-1]) + " and " + parts[-1]
@@ -109,16 +107,9 @@ class SpecifierRequirement(Requirement):
         return None, self._ireq
 
     def is_satisfied_by(self, candidate: Candidate) -> bool:
-        assert candidate.name == self.name, (
-            f"Internal issue: Candidate is not for this requirement "
-            f"{candidate.name} vs {self.name}"
+        return candidate.name == self.name and self._requirement.specifier.contains(
+            candidate.version, prereleases=True
         )
-        # We can safely always allow prereleases here since PackageFinder
-        # already implements the prerelease logic, and would have filtered out
-        # prerelease candidates if the user does not expect them.
-        assert self._ireq.req, "Specifier-backed ireq is always PEP 508"
-        spec = self._ireq.req.specifier
-        return spec.contains(candidate.version, prereleases=True)
 
 
 class SpecifierWithoutExtrasRequirement(SpecifierRequirement):
@@ -141,7 +132,7 @@ class SpecifierWithoutExtrasRequirement(SpecifierRequirement):
 class RequiresPythonRequirement(Requirement):
     """A requirement representing Requires-Python metadata."""
 
-    def __init__(self, specifier: SpecifierSet, match: Candidate) -> None:
+    def __init__(self, specifier: SpecifierSet, match: RequiresPythonCandidate) -> None:
         self.specifier = specifier
         self._specifier_string = str(specifier)  # for faster __eq__
         self._hash: int | None = None
@@ -166,7 +157,7 @@ class RequiresPythonRequirement(Requirement):
         self._hash = hash((self._specifier_string, self._candidate))
         return self._hash
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         if not isinstance(other, RequiresPythonRequirement):
             return False
         return (
@@ -189,11 +180,9 @@ class RequiresPythonRequirement(Requirement):
         return self._candidate_lookup
 
     def is_satisfied_by(self, candidate: Candidate) -> bool:
-        assert candidate.name == self._candidate.name, "Not Python candidate"
-        # We can safely always allow prereleases here since PackageFinder
-        # already implements the prerelease logic, and would have filtered out
-        # prerelease candidates if the user does not expect them.
-        return self.specifier.contains(candidate.version, prereleases=True)
+        return isinstance(
+            candidate, RequiresPythonCandidate
+        ) and self.specifier.contains(candidate.version, prereleases=True)
 
 
 class UnsatisfiableRequirement(Requirement):
@@ -211,6 +200,7 @@ class UnsatisfiableRequirement(Requirement):
     def __str__(self) -> str:
         if self.source_requirement is not None:
             return str(self.source_requirement.req)
+
         return f"{self._name} (unavailable)"
 
     def __repr__(self) -> str:

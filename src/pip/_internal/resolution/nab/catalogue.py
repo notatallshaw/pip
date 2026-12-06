@@ -208,11 +208,6 @@ class PipCandidateCatalogue(
 
     @staticmethod
     @override
-    def base_name(package: str) -> str:
-        return package.partition("[")[0]
-
-    @staticmethod
-    @override
     def base_candidate(candidate: CatalogueCandidate) -> CatalogueCandidate:
         base = candidate.base
         if base == candidate.package:
@@ -290,6 +285,7 @@ class PipCandidateCatalogue(
             raise self.factory.get_input_conflict_error(
                 causes, self.collected.constraints
             )
+
         raise DistributionNotFound(f"Conflicting fixed sources for {package}")
 
     def ranges(
@@ -342,6 +338,7 @@ class PipCandidateCatalogue(
             }
         if template is not None and bracket:
             return install_req_extend_extras(template, get_requirement(package).extras)
+
         return template
 
     def _installed_candidate_info(
@@ -361,7 +358,7 @@ class PipCandidateCatalogue(
 
     def input_bounds(self, package: str) -> VersionRange:
         """Intersect immutable base, extras and constraint version declarations."""
-        base = package.partition("[")[0]
+        base = self.base_name(package)
         allowed = self.roots.get(base, VersionRange.full())
         if package != base:
             allowed &= self.roots.get(package, VersionRange.full())
@@ -583,6 +580,7 @@ class PipCandidateCatalogue(
                 and not requirement.is_satisfied_by(subject)
             ):
                 return None
+
             requirements.append(requirement)
         return tuple(requirements)
 

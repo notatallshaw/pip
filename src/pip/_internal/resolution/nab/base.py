@@ -59,9 +59,10 @@ def input_hash_options(ireq: InstallRequirement) -> dict[str, list[str]]:
         algorithm: list(values) for algorithm, values in ireq.hash_options.items()
     }
     link = ireq.original_link
-    if isinstance(link, Link) and link.hash is not None:
-        assert link.hash_name is not None
-        options.setdefault(link.hash_name, []).append(link.hash)
+    if isinstance(link, Link):
+        hash_name, digest = link.hash_name, link.hash
+        if hash_name is not None and digest is not None:
+            options.setdefault(hash_name, []).append(digest)
     return options
 
 
@@ -113,16 +114,13 @@ class Constraint:
         if not isinstance(other, InstallRequirement):
             return NotImplemented
         specifier = self.specifier & other.specifier
-        other_hash_options = input_hash_options(other)
-        other_hashes = Hashes(other_hash_options)
-        hashes = self.hashes & other_hashes
-        if self.hashes and other_hashes and not hashes:
-            hashes = Hashes({FAVORITE_HASH: []})
-        hash_options = intersect_hash_options(self.hash_options, other_hash_options)
+        hash_options = intersect_hash_options(
+            self.hash_options, input_hash_options(other)
+        )
         links = self.links
         if other.link:
             links = links.union([other.link])
-        return Constraint(specifier, hashes, hash_options, links)
+        return Constraint(specifier, Hashes(hash_options), hash_options, links)
 
     def is_satisfied_by(self, candidate: Candidate) -> bool:
         # Reject if there are any mismatched URL constraints on this package.
@@ -173,6 +171,7 @@ class Requirement:
 def _match_link(link: Link, candidate: Candidate) -> bool:
     if candidate.source_link:
         return source_links_equivalent(link, candidate.source_link)
+
     return False
 
 

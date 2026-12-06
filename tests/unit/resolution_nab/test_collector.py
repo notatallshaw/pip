@@ -61,6 +61,7 @@ def test_real_resolution_restores_collection_after_its_factory_context(
         with factory_context():
             if failure:
                 raise RuntimeError("factory failure")
+
             yield
 
     original = gc.isenabled()

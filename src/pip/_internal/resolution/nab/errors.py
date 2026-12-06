@@ -15,6 +15,7 @@ from pip._internal.resolution.nab.requirements import UnsatisfiableRequirement
 
 if TYPE_CHECKING:
     from pip._vendor.nab_provider.catalogue.file_search import FileSearchProvider
+    from pip._vendor.nab_resolver.root import RootPackage
     from pip._vendor.nab_resolver.types import RangeProtocol
     from pip._vendor.packaging.ranges import VersionRange
     from pip._vendor.packaging.requirements import Requirement as PinDeclaration
@@ -29,8 +30,8 @@ def native_requirement_causes(
     catalogue: PipCandidateCatalogue,
     proxy: FileSearchProvider[CatalogueCandidate, VersionRange, PinDeclaration],
     *,
-    parent: object | None,
-    child: object,
+    parent: str | RootPackage | None,
+    child: str,
     parent_range: RangeProtocol[int] | None,
 ) -> Iterator[RequirementCause]:
     """Recover the original requirements represented by one proof cause."""
@@ -87,6 +88,7 @@ def catalogue_installation_error(
     records = [
         record
         for cause in selected
+        if isinstance(cause.package, str)
         for record in native_requirement_causes(
             catalogue,
             proxy,

@@ -1,6 +1,3 @@
-import os
-from pathlib import Path
-
 import pytest
 
 from pip._internal.req.constructors import install_req_from_line
@@ -30,66 +27,46 @@ def candidates_for(factory: Factory, spec: str) -> tuple[Requirement, list[Candi
     return requirement, candidates
 
 
-@pytest.fixture
-def test_cases(data: TestData) -> list[tuple[str, str, int]]:
-    def _data_file(name: str) -> Path:
-        return data.packages.joinpath(name)
-
-    def data_file(name: str) -> str:
-        return os.fspath(_data_file(name))
-
-    def data_url(name: str) -> str:
-        return _data_file(name).as_uri()
-
-    test_cases = [
-        # requirement, name, matches
-        # Version specifiers
-        ("simple", "simple", 3),
-        ("simple>1.0", "simple", 2),
-        # ("simple[extra]==1.0", "simple[extra]", 1),
-        # Wheels
-        (data_file("simplewheel-1.0-py2.py3-none-any.whl"), "simplewheel", 1),
-        (data_url("simplewheel-1.0-py2.py3-none-any.whl"), "simplewheel", 1),
-        # Direct URLs
-        # TODO: The following test fails
-        # ("foo @ " + data_url("simple-1.0.tar.gz"), "foo", 1),
-        # SDists
-        # TODO: sdists should have a name
-        (data_file("simple-1.0.tar.gz"), "simple", 1),
-        (data_url("simple-1.0.tar.gz"), "simple", 1),
-        # TODO: directory, editables
-    ]
-
-    return test_cases
-
-
-def test_new_resolver_requirement_has_name(
-    test_cases: list[tuple[str, str, int]], factory: Factory
+@pytest.mark.parametrize(
+    "spec, as_url, name, match_count",
+    [
+        pytest.param("simple", False, "simple", 3, id="unrestricted"),
+        pytest.param("simple>1.0", False, "simple", 2, id="bounds"),
+        pytest.param(
+            "simplewheel-1.0-py2.py3-none-any.whl",
+            False,
+            "simplewheel",
+            1,
+            id="wheel-path",
+        ),
+        pytest.param(
+            "simplewheel-1.0-py2.py3-none-any.whl",
+            True,
+            "simplewheel",
+            1,
+            id="wheel-url",
+        ),
+        pytest.param("simple-1.0.tar.gz", False, "simple", 1, id="sdist-path"),
+        pytest.param("simple-1.0.tar.gz", True, "simple", 1, id="sdist-url"),
+    ],
+)
+def test_finder_returns_candidates_for_the_requirement(
+    factory: Factory,
+    data: TestData,
+    spec: str,
+    as_url: bool,
+    name: str,
+    match_count: int,
 ) -> None:
-    """All requirements should have a name"""
-    for spec, name, _ in test_cases:
-        reqs = list(factory.make_requirements_from_spec(spec, comes_from=None))
-        assert len(reqs) == 1
-        assert reqs[0].name == name
+    if spec.endswith((".whl", ".tar.gz")):
+        artifact = data.packages / spec
+        spec = artifact.as_uri() if as_url else str(artifact)
 
+    requirement, candidates = candidates_for(factory, spec)
 
-def test_new_resolver_correct_number_of_matches(
-    test_cases: list[tuple[str, str, int]], factory: Factory
-) -> None:
-    """Requirements should return the correct number of candidates"""
-    for spec, _, match_count in test_cases:
-        _, candidates = candidates_for(factory, spec)
-        assert len(candidates) == match_count
-
-
-def test_new_resolver_candidates_match_requirement(
-    test_cases: list[tuple[str, str, int]], factory: Factory
-) -> None:
-    for spec, _, _ in test_cases:
-        requirement, candidates = candidates_for(factory, spec)
-        for candidate in candidates:
-            assert isinstance(candidate, Candidate)
-            assert requirement.is_satisfied_by(candidate)
+    assert requirement.name == name
+    assert len(candidates) == match_count
+    assert all(requirement.is_satisfied_by(candidate) for candidate in candidates)
 
 
 def test_new_resolver_full_resolve(factory: Factory) -> None:

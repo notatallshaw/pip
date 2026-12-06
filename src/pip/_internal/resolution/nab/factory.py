@@ -4,13 +4,7 @@ import contextlib
 import copy
 import logging
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
-from typing import (
-    TYPE_CHECKING,
-    NamedTuple,
-    Protocol,
-    TypeVar,
-    cast,
-)
+from typing import NamedTuple
 
 from pip._vendor.packaging.requirements import InvalidRequirement
 from pip._vendor.packaging.specifiers import SpecifierSet
@@ -66,6 +60,7 @@ from .candidates import (
     ExtrasCandidate,
     LinkCandidate,
     RequiresPythonCandidate,
+    SourceCandidate,
     as_base_candidate,
 )
 from .requirements import (
@@ -76,17 +71,7 @@ from .requirements import (
     UnsatisfiableRequirement,
 )
 
-if TYPE_CHECKING:
-
-    class ConflictCause(Protocol):
-        requirement: RequiresPythonRequirement
-        parent: Candidate
-
-
 logger = logging.getLogger(__name__)
-
-CacheValueType = TypeVar("CacheValueType")
-Cache = dict[Link, CacheValueType]
 
 
 class CollectedRootRequirements(NamedTuple):
@@ -119,15 +104,14 @@ class Factory:
         self.catalogue_only = False
         self._catalogue_hash_checks: set[tuple[Link, str]] = set()
         self._input_options: dict[str, Constraint] = {}
-        self.observed_sources: dict[NormalizedName, list[BaseCandidate]] = {}
+        self.observed_sources: dict[NormalizedName, list[SourceCandidate]] = {}
         self.observed_source_keys: set[tuple[Link, bool, bool]] = set()
         self.input_source_keys: set[tuple[Link, bool, bool]] = set()
         self.observed_self_sources: set[tuple[Link, bool, bool]] = set()
         self.source_epoch = 0
 
-        self._build_failures: Cache[InstallationError] = {}
-        self._link_candidate_cache: dict[tuple[Link, bool], LinkCandidate] = {}
-        self._editable_candidate_cache: Cache[EditableCandidate] = {}
+        self._build_failures: dict[Link, InstallationError] = {}
+        self._source_candidates: dict[tuple[Link, bool, bool], SourceCandidate] = {}
         self._installed_candidate_cache: dict[str, AlreadyInstalledCandidate] = {}
         self._extras_candidate_cache: dict[
             tuple[int, frozenset[NormalizedName]], ExtrasCandidate
@@ -150,7 +134,9 @@ class Factory:
     @contextlib.contextmanager
     def catalogue_context(self) -> Generator[None]:
         """Scope source discovery and transient failures to one resolution."""
-        assert not self.catalogue_only
+        if self.catalogue_only:
+            raise RuntimeError("Cannot start a candidate query during another query")
+
         failures = self._build_failures
         self._build_failures = {}
         self.catalogue_only = True
@@ -164,9 +150,11 @@ class Factory:
     def _fail_if_link_is_unsupported_wheel(self, link: Link) -> None:
         if not link.is_wheel:
             return
+
         wheel = Wheel(link.filename)
         if wheel.supported(self._finder.target_python.get_unsorted_tags()):
             return
+
         msg = f"{link.filename} is not a supported wheel on this platform."
         raise UnsupportedWheel(msg)
 
@@ -198,6 +186,7 @@ class Factory:
             self._installed_candidate_cache[dist.canonical_name] = base
         if not extras:
             return base
+
         return self.make_extras_candidate(base, extras, comes_from=template)
 
     def _make_candidate_from_link(
@@ -208,11 +197,10 @@ class Factory:
         name: NormalizedName | None,
         version: Version | None,
     ) -> Candidate | None:
-        base: BaseCandidate | None = self._make_base_candidate_from_link(
-            link, template, name, version
-        )
+        base = self._make_base_candidate_from_link(link, template, name, version)
         if not extras or base is None:
             return base
+
         return self.make_extras_candidate(base, extras, comes_from=template)
 
     def _make_base_candidate_from_link(
@@ -221,62 +209,39 @@ class Factory:
         template: InstallRequirement,
         name: NormalizedName | None,
         version: Version | None,
-    ) -> BaseCandidate | None:
-        # TODO: Check already installed candidate, and use it if the link and
-        # editable flag match.
-
+    ) -> SourceCandidate | None:
         name, template = self._input_hash_template(link, template, name)
         if link in self._build_failures:
             # We already tried this candidate before, and it does not build.
             # Don't bother trying again.
             return None
 
-        if template.editable:
-            if link not in self._editable_candidate_cache:
-                try:
-                    self._editable_candidate_cache[link] = EditableCandidate(
-                        link,
-                        template,
-                        factory=self,
-                        name=name,
-                        version=version,
-                    )
-                except (MetadataInconsistent, MetadataInvalid) as e:
-                    logger.info(
-                        "Discarding [blue underline]%s[/]: [yellow]%s[reset]",
-                        escape(str(link)),
-                        escape(str(e)),
-                        extra={"markup": True},
-                    )
-                    self._build_failures[link] = e
-                    return None
+        # Editable preparation already fixes the acquisition mode.
+        key = link, template.editable, template.is_direct and not template.editable
+        candidate = self._source_candidates.get(key)
+        if candidate is None:
+            build = EditableCandidate if template.editable else LinkCandidate
+            try:
+                candidate = build(
+                    link, template, factory=self, name=name, version=version
+                )
+            except (MetadataInconsistent, MetadataInvalid) as error:
+                if isinstance(error, MetadataInvalid) and not template.editable:
+                    raise
 
-            editable = self._editable_candidate_cache[link]
-            self._check_input_hashes(editable, template)
-            return editable
-        else:
-            cache_key = link, template.is_direct
-            if cache_key not in self._link_candidate_cache:
-                try:
-                    self._link_candidate_cache[cache_key] = LinkCandidate(
-                        link,
-                        template,
-                        factory=self,
-                        name=name,
-                        version=version,
-                    )
-                except MetadataInconsistent as e:
-                    logger.info(
-                        "Discarding [blue underline]%s[/]: [yellow]%s[reset]",
-                        escape(str(link)),
-                        escape(str(e)),
-                        extra={"markup": True},
-                    )
-                    self._build_failures[link] = e
-                    return None
-            candidate = self._link_candidate_cache[cache_key]
-            self._check_input_hashes(candidate, template)
-            return candidate
+                logger.info(
+                    "Discarding [blue underline]%s[/]: [yellow]%s[reset]",
+                    escape(str(link)),
+                    escape(str(error)),
+                    extra={"markup": True},
+                )
+                self._build_failures[link] = error
+                return None
+
+            self._source_candidates[key] = candidate
+
+        self._check_input_hashes(candidate, template)
+        return candidate
 
     def _input_hash_template(
         self,
@@ -310,23 +275,24 @@ class Factory:
             options.hash_options, template.hash_options
         )
         original = template.original_link
-        narrow_original = (
-            template.user_supplied
-            and isinstance(original, Link)
-            and original.hash is not None
-            and original.hash_name is not None
-            and not Hashes(hash_options).is_hash_allowed(
-                original.hash_name, original.hash.lower()
-            )
-        )
-        if hash_options != template.hash_options or narrow_original:
+        strip_hash_from = None
+        if template.user_supplied and isinstance(original, Link):
+            hash_name, digest = original.hash_name, original.hash
+            if (
+                hash_name is not None
+                and digest is not None
+                and not Hashes(hash_options).is_hash_allowed(hash_name, digest.lower())
+            ):
+                strip_hash_from = original
+
+        if hash_options != template.hash_options or strip_hash_from is not None:
             template = copy.copy(template)
             template.hash_options = hash_options
-            if narrow_original:
-                assert isinstance(original, Link)
-                template.original_link = source_link_without_hashes(original)
-                if template.link is original:
+            if strip_hash_from is not None:
+                template.original_link = source_link_without_hashes(strip_hash_from)
+                if template.link is strip_hash_from:
                     template.link = template.original_link
+
         return name, template
 
     def _check_input_hashes(
@@ -336,7 +302,6 @@ class Factory:
     ) -> None:
         """Check additional input hashes discovered with an archive's package name."""
         source_link = candidate.source_link
-        assert source_link is not None, "Prepared candidates retain their source"
 
         _, wanted = self._input_hash_template(
             source_link, template, candidate.project_name
@@ -363,10 +328,14 @@ class Factory:
 
         if prepared.local_file_path is None:
             self.preparer.prepare_linked_requirements_more([prepared])
-        assert prepared.local_file_path is not None
+        archive_path = prepared.local_file_path
+        if archive_path is None:
+            raise InstallationError(
+                f"No archive available to verify hashes for {source_link}"
+            )
 
         try:
-            hashes.check_against_path(prepared.local_file_path)
+            hashes.check_against_path(archive_path)
         except HashError as error:
             error.req = wanted
             raise
@@ -463,16 +432,16 @@ class Factory:
         if not isinstance(base, (LinkCandidate, EditableCandidate)):
             return None
 
-        link = base.source_link
-        if link is None:
-            return None
-
-        return link, base.is_editable, base.get_install_requirement().is_direct
+        return (
+            base.source_link,
+            base.is_editable,
+            base.get_install_requirement().is_direct,
+        )
 
     def seed_source(self, candidate: Candidate) -> None:
         """Retain an input source without making the registry an admission rule."""
         base = as_base_candidate(candidate)
-        if base is None:
+        if not isinstance(base, (LinkCandidate, EditableCandidate)):
             return
 
         key = self.candidate_source_key(base)
@@ -571,19 +540,19 @@ class Factory:
         links = self._input_options.get(name, Constraint.empty()).links
         if any(not source_links_equivalent(link, required) for required in links):
             return name
+
         return None
 
     def _catalogue_link_hash_known(
-        self, ireq: InstallRequirement, candidate: Candidate
+        self, ireq: InstallRequirement, link: Link, candidate: Candidate
     ) -> bool:
         """Check a dependency checksum against the prepared candidate's archive."""
-        assert ireq.link is not None
         if candidate.source_link is not None and links_equivalent(
-            candidate.source_link, ireq.link
+            candidate.source_link, link
         ):
             return True
 
-        hashes = ireq.link.as_hashes()
+        hashes = link.as_hashes()
         if not hashes:
             return True
 
@@ -591,7 +560,7 @@ class Factory:
         if (
             prepared is None
             or prepared.link is None
-            or not source_links_equivalent(prepared.link, ireq.link)
+            or not source_links_equivalent(prepared.link, link)
         ):
             return False
 
@@ -613,7 +582,7 @@ class Factory:
         if archive_path is None:
             return False
 
-        key = ireq.link, archive_path
+        key = link, archive_path
         if key in self._catalogue_hash_checks:
             return True
 
@@ -627,38 +596,39 @@ class Factory:
         return True
 
     def _self_source_for_requirement(
-        self, ireq: InstallRequirement, parent: Candidate | None
+        self,
+        ireq: InstallRequirement,
+        name: NormalizedName,
+        link: Link,
+        parent: Candidate | None,
     ) -> LinkCandidate | None:
         """Bind an indexed candidate's own URL to that same prepared artifact."""
-        assert ireq.name is not None and ireq.link is not None
         if isinstance(parent, ExtrasCandidate):
             parent = parent.base
         if not isinstance(parent, LinkCandidate):
             return None
-        if (
-            parent.get_install_requirement().is_direct
-            or canonicalize_name(ireq.name) != parent.project_name
-        ):
+        if parent.get_install_requirement().is_direct or name != parent.project_name:
             return None
 
-        source = parent.source_link
-        if source is None or not source_links_equivalent(source, ireq.link):
+        if not source_links_equivalent(parent.source_link, link):
             return None
-        if not self._catalogue_link_hash_known(ireq, parent):
+        if not self._catalogue_link_hash_known(ireq, link, parent):
             return None
 
         return parent
 
     def _known_source_for_requirement(
-        self, ireq: InstallRequirement, parent: Candidate | None
-    ) -> LinkCandidate | EditableCandidate | None:
+        self,
+        ireq: InstallRequirement,
+        name: NormalizedName,
+        link: Link,
+        parent: Candidate | None,
+    ) -> SourceCandidate | None:
         """Reuse a prepared source after checking location, mode and hashes."""
-        assert ireq.name is not None and ireq.link is not None
-        alias = self._self_source_for_requirement(ireq, parent)
+        alias = self._self_source_for_requirement(ireq, name, link, parent)
         if alias is not None:
             return alias
 
-        name = canonicalize_name(ireq.name)
         inputs = self._input_options.get(name, Constraint.empty())
 
         # An input URL is known even before its first metadata preparation.
@@ -677,19 +647,17 @@ class Factory:
                     key in self.input_source_keys
                     or (key[1] == ireq.editable and key[2] == ireq.is_direct)
                 )
-                and source_links_equivalent(key[0], ireq.link)
-                and self._catalogue_link_hash_known(ireq, known)
+                and source_links_equivalent(key[0], link)
+                and self._catalogue_link_hash_known(ireq, link, known)
             ):
-                assert isinstance(known, (LinkCandidate, EditableCandidate))
                 return known
 
         return None
 
     def _record_observed_source(
-        self, candidate: BaseCandidate, ireq: InstallRequirement
+        self, candidate: SourceCandidate, ireq: InstallRequirement
     ) -> None:
         """Record an optional source and invalidate the current query."""
-        assert candidate.source_link is not None
         key = candidate.source_link, candidate.is_editable, ireq.is_direct
         if key in self.observed_source_keys:
             return
@@ -732,14 +700,16 @@ class Factory:
             yield SpecifierRequirement(ireq)
             return
 
-        candidate: BaseCandidate | None = None
-        if self.catalogue_only:
+        candidate: SourceCandidate | None = None
+        if self.catalogue_only and ireq.name is not None:
             conflict = self._catalogue_constraint_conflict(ireq)
             if conflict is not None:
                 yield UnsatisfiableRequirement(conflict, source_requirement=ireq)
                 return
 
-            candidate = self._known_source_for_requirement(ireq, parent)
+            candidate = self._known_source_for_requirement(
+                ireq, canonicalize_name(ireq.name), link, parent
+            )
 
         self._fail_if_link_is_unsupported_wheel(link)
         if candidate is None:
@@ -779,8 +749,14 @@ class Factory:
                     raise InstallationError(problem)
                 if not ireq.match_markers():
                     continue
-                assert ireq.name, "Constraint must be named"
-                name = canonicalize_name(ireq.name)
+
+                name = ireq.name
+                if name is None:
+                    raise InstallationError(
+                        "Unnamed requirements are not allowed as constraints"
+                    )
+
+                name = canonicalize_name(name)
                 if name in constraints:
                     constraints[name] &= ireq
                 else:
@@ -801,10 +777,11 @@ class Factory:
                     self._input_options.get(name, Constraint.empty()) & ireq
                 )
         if self.preparer.require_hashes:
-            self._link_candidate_cache = {
+            self._source_candidates = {
                 key: candidate
-                for key, candidate in self._link_candidate_cache.items()
-                if candidate.get_install_requirement().local_file_path is not None
+                for key, candidate in self._source_candidates.items()
+                if candidate.is_editable
+                or candidate.get_install_requirement().local_file_path is not None
             }
 
     def collect_root_requirements(
@@ -846,15 +823,7 @@ class Factory:
         *,
         parent: Candidate | None = None,
     ) -> Iterator[Requirement]:
-        """
-        Returns requirement objects associated with the given specifier. In most cases
-        this will be a single object but the following special cases exist:
-            - the specifier has markers that do not apply -> result is empty
-            - the specifier has both a constraint and extras -> result is split
-                in two requirement objects: one with the constraint and one with the
-                extra. This allows centralized constraint handling for the base,
-                resulting in fewer candidate rejections.
-        """
+        """Parse a dependency, skip inactive markers and separate its base bounds."""
         ireq = self._make_install_req_from_spec(specifier, comes_from)
         return self._make_requirements_from_install_req(
             ireq, requested_extras, parent=parent
@@ -869,6 +838,7 @@ class Factory:
         # Don't bother creating a dependency for an empty Requires-Python.
         if not str(specifier):
             return None
+
         return RequiresPythonRequirement(specifier, self.python_candidate)
 
     def get_wheel_cache_entry(self, link: Link, name: str | None) -> CacheEntry | None:
@@ -883,7 +853,6 @@ class Factory:
         )
 
     def get_dist_to_uninstall(self, candidate: Candidate) -> BaseDistribution | None:
-        # TODO: Are there more cases this needs to return True? Editable?
         dist = self._installed_dists.get(candidate.project_name)
         if dist is None:  # Not installed, no uninstallation required.
             return None
@@ -908,27 +877,28 @@ class Factory:
                 f"sys.path precedence to {dist.raw_name} in {dist.location}"
             )
             raise InstallationError(message)
+
         return None
 
     def _report_requires_python_error(
-        self, causes: Sequence[ConflictCause]
+        self, causes: Sequence[tuple[RequiresPythonRequirement, Candidate]]
     ) -> UnsupportedPythonVersion:
-        assert causes, "Requires-Python error reported with no cause"
 
         version = self.python_candidate.version
 
         if len(causes) == 1:
-            specifier = str(causes[0].requirement.specifier)
+            requirement, parent = causes[0]
+            specifier = str(requirement.specifier)
             message = (
-                f"Package {causes[0].parent.name!r} requires a different "
+                f"Package {parent.name!r} requires a different "
                 f"Python: {version} not in {specifier!r}"
             )
             return UnsupportedPythonVersion(message)
 
         message = f"Packages require a different Python. {version} not in:"
-        for cause in causes:
-            package = cause.parent.format_for_error()
-            specifier = str(cause.requirement.specifier)
+        for requirement, parent in causes:
+            package = parent.format_for_error()
+            specifier = str(requirement.specifier)
             message += f"\n{specifier!r} (required by {package})"
         return UnsupportedPythonVersion(message)
 
@@ -1040,28 +1010,19 @@ class Factory:
         constraints: dict[str, Constraint],
     ) -> InstallationError:
         """Render conflicting native requirements with their original parents."""
-        assert requirement_causes, "Installation error reported with no cause"
+        if not requirement_causes:
+            return InstallationError("Could not resolve the requested packages")
 
-        # If one of the things we can't solve is "we need Python X.Y",
-        # that is what we report.
         requires_python_causes = [
-            cause
-            for cause in requirement_causes
-            if isinstance(cause.requirement, RequiresPythonRequirement)
-            and not cause.requirement.is_satisfied_by(self.python_candidate)
+            (requirement, parent)
+            for requirement, parent in requirement_causes
+            if parent is not None
+            and isinstance(requirement, RequiresPythonRequirement)
+            and not requirement.is_satisfied_by(self.python_candidate)
         ]
         if requires_python_causes:
-            # The comprehension above makes sure all Requirement instances are
-            # RequiresPythonRequirement, so let's cast for convenience.
-            return self._report_requires_python_error(
-                cast("Sequence[ConflictCause]", requires_python_causes),
-            )
+            return self._report_requires_python_error(requires_python_causes)
 
-        # Otherwise, we have a set of causes which can't all be satisfied
-        # at once.
-
-        # The simplest case is when we have *one* cause that can't be
-        # satisfied. We just report that case.
         if len(requirement_causes) == 1:
             req, parent = next(iter(requirement_causes))
             if req.name not in constraints:
@@ -1083,6 +1044,7 @@ class Factory:
                 return f"{parent.name}=={parent.version}"
             if isinstance(ireq.comes_from, InstallRequirement):
                 return str(ireq.comes_from.name)
+
             return str(ireq.comes_from)
 
         triggers = set()

@@ -15,7 +15,7 @@ from functools import partial
 from itertools import chain
 from optparse import Values
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any, Literal, TypeVar
 
 from pip._internal.build_env import (
     BuildEnvironmentInstaller,
@@ -195,6 +195,9 @@ def parse_constraint_files(
     return requirements
 
 
+ResolverVariant = Literal["legacy", "nab"]
+
+
 class RequirementCommand(IndexGroupCommand):
     def __init__(self, *args: Any, **kw: Any) -> None:
         super().__init__(*args, **kw)
@@ -217,7 +220,7 @@ class RequirementCommand(IndexGroupCommand):
             get_file_content(constraint_file, session)
 
     @staticmethod
-    def determine_resolver_variant(options: Values) -> str:
+    def determine_resolver_variant(options: Values) -> ResolverVariant:
         """Determines which resolver should be used, based on the given options."""
         if "legacy-resolver" in options.deprecated_features_enabled:
             return "legacy"

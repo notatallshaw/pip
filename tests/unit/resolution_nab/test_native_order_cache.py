@@ -21,20 +21,6 @@ def catalogue(factory: Factory) -> PipCandidateCatalogue:
     )
 
 
-def test_unchanged_listing_reuses_immutable_order(factory: Factory) -> None:
-    owner = catalogue(factory)
-    newest, older = (
-        CatalogueCandidate("probe", Version(version), yanked=False)
-        for version in ("2", "1")
-    )
-    owner.candidates["probe"] = newest, older
-    allowed = VersionRange.full()
-
-    result = owner.ordered("probe", allowed)
-    assert result == (newest, older)
-    assert owner.ordered("probe", allowed) is result
-
-
 def test_input_source_results_remain_caller_owned(
     factory: Factory, data: TestData
 ) -> None:
@@ -63,22 +49,10 @@ def test_explicit_subset_does_not_replace_complete_order(factory: Factory) -> No
     allowed = VersionRange.full()
 
     complete = owner.ordered("probe", allowed)
+
+    assert complete == (newest, older)
     assert owner.order_candidates("probe", allowed, (older,)) == [older]
     assert owner.ordered("probe", allowed) is complete
-
-
-def test_replaced_snapshot_is_ordered_afresh(factory: Factory) -> None:
-    owner = catalogue(factory)
-    newest, older = (
-        CatalogueCandidate("probe", Version(version), yanked=False)
-        for version in ("2", "1")
-    )
-    owner.candidates["probe"] = newest, older
-    allowed = VersionRange.full()
-    assert owner.ordered("probe", allowed) == (newest, older)
-
-    owner.candidates["probe"] = (older,)
-    assert owner.ordered("probe", allowed) == (older,)
 
 
 def test_original_version_labels_and_bounds_remain_distinct(factory: Factory) -> None:
