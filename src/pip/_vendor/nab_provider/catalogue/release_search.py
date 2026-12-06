@@ -332,6 +332,7 @@ class _ReleaseProvider(BaseProvider[_Package, Version], Generic[_Choice]):
             if known is not choice and known != choice:
                 if self._file_rejected(choice):
                     continue
+
                 raise _NeedsFileSearchError
 
             if self.considered is not None:
@@ -353,6 +354,7 @@ class _ReleaseProvider(BaseProvider[_Package, Version], Generic[_Choice]):
         if choice.base != choice.package:
             base = self.catalogue.base_candidate(choice)
             return base in facts and facts[base] is None
+
         return False
 
     def accepts_files(self, selected: Mapping[str, _Choice]) -> bool:
@@ -373,6 +375,7 @@ class _ReleaseProvider(BaseProvider[_Package, Version], Generic[_Choice]):
                     for child, required in data.dependencies.items()
                 ):
                     return False
+
                 continue
 
             # An extra can lose on its required base version before its file's

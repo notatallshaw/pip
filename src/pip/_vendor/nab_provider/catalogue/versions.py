@@ -14,7 +14,7 @@ from ._compat import override
 from .records import CandidateIdentity, HashableRecord, Record
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Hashable, Sequence
 
     from pip._vendor.packaging.requirements import Requirement
     from pip._vendor.packaging.version import Version
@@ -51,7 +51,7 @@ class VersionCandidate(HashableRecord, CandidateIdentity):
 
     def __init__(self, package: str, version: Version, *, yanked: bool) -> None:
         """Retain the text distinguishing numerically equal artifact versions."""
-        # The Final slots implement the protocol's read-only properties.
+        # Pyright flags Final assignments implementing inherited read-only properties.
         self.package = package  # pyright: ignore[reportIncompatibleMethodOverride]
         self.version = version
         self.yanked = yanked  # pyright: ignore[reportIncompatibleMethodOverride]
@@ -121,7 +121,7 @@ class VersionCandidateCatalogue(ABC, Generic[CandidateType, CandidateDataType]):
                 tuple[CandidateType, ...],
                 VersionRange,
                 bool | None,
-                object,
+                Hashable,
                 tuple[CandidateType, ...],
             ],
         ] = {}
@@ -163,10 +163,9 @@ class VersionCandidateCatalogue(ABC, Generic[CandidateType, CandidateDataType]):
         return canonicalize_name(pin.name)
 
     @staticmethod
-    @abstractmethod
     def base_name(package: str) -> str:
-        """Return the base project name for a package requested with extras."""
-        ...
+        """Return the project key before any bracketed extras."""
+        return package.partition("[")[0]
 
     @staticmethod
     def base_candidate(candidate: CandidateType) -> CandidateType:
@@ -194,7 +193,7 @@ class VersionCandidateCatalogue(ABC, Generic[CandidateType, CandidateDataType]):
         del package
         return sorted(candidates, key=lambda candidate: candidate.version, reverse=True)
 
-    def candidate_order_revision(self, package: str) -> object:
+    def candidate_order_revision(self, package: str) -> Hashable:
         """Return a different value when host ordering preferences change."""
         del package
         return None
@@ -206,18 +205,7 @@ class VersionCandidateCatalogue(ABC, Generic[CandidateType, CandidateDataType]):
         choices: Sequence[CandidateType],
     ) -> list[CandidateType]:
         """Apply prerelease rules to each group, trying non-yanked files first."""
-        return self._order_candidates(
-            package, allowed, choices, prereleases=self.candidate_prereleases(package)
-        )
-
-    def _order_candidates(
-        self,
-        package: str,
-        allowed: VersionRange,
-        choices: Sequence[CandidateType],
-        *,
-        prereleases: bool | None,
-    ) -> list[CandidateType]:
+        prereleases = self.candidate_prereleases(package)
         result: list[CandidateType] = []
         for yanked in (False, True):
             remaining = [
@@ -236,6 +224,9 @@ class VersionCandidateCatalogue(ABC, Generic[CandidateType, CandidateDataType]):
 
                 # Automatic prerelease fallback is reconsidered after each batch.
                 result.extend(self.order_candidate_batch(package, accepted))
+                if len(accepted) == len(remaining):
+                    break
+
                 exhausted = set(accepted)
                 remaining = [
                     candidate for candidate in remaining if candidate not in exhausted

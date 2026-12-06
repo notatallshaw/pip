@@ -6,7 +6,7 @@ from collections import defaultdict, deque
 from collections.abc import Hashable
 from functools import partial
 from itertools import chain
-from typing import TYPE_CHECKING, Final, Generic, Protocol, TypeVar
+from typing import TYPE_CHECKING, Final, Generic, Protocol, TypeVar, cast
 
 from pip._vendor.nab_resolver.errors import (
     ResolutionError,
@@ -14,6 +14,7 @@ from pip._vendor.nab_resolver.errors import (
     ResolutionTerminatedError,
 )
 from pip._vendor.nab_resolver.priority import compute_tier
+from pip._vendor.nab_resolver.proofs import external_clauses
 from pip._vendor.nab_resolver.ranges import Range
 from pip._vendor.nab_resolver.resolver import BaseProvider, Resolver
 from pip._vendor.nab_resolver.root import ROOT
@@ -42,10 +43,12 @@ if TYPE_CHECKING:
     from collections.abc import Set as AbstractSet
 
     from pip._vendor.nab_resolver.resolver import ResolverProvider
+    from pip._vendor.nab_resolver.root import RootPackage
     from pip._vendor.nab_resolver.types import RangeProtocol
 
 __all__ = [
     "CandidateCatalogue",
+    "CandidateTokens",
     "CatalogueAdmission",
     "CatalogueExpandedError",
     "FileMetadataKey",
@@ -55,6 +58,7 @@ __all__ = [
 ]
 
 ClausePackageType = TypeVar("ClausePackageType", bound=Hashable)
+_FORCED_CHOICE_COUNT_LIMIT = 2
 
 
 class CatalogueExpandedError(Exception):
@@ -200,6 +204,27 @@ def _incomplete_query(detail: str) -> IncompleteAdmissionError:
     return IncompleteAdmissionError(message)
 
 
+class CandidateTokens(Generic[CandidateType]):
+    """Index the file identities shared by queries over one catalogue."""
+
+    def __init__(self) -> None:
+        """Start the indexes before any file has an assigned token."""
+        self.files: dict[int, CandidateType] = {}
+        self.ids: dict[CandidateType, int] = {}
+        self.by_package: dict[str, list[int]] = {}
+
+    def identify(self, candidate: CandidateType) -> int:
+        """Return the existing token or add one to all three indexes."""
+        token = self.ids.get(candidate)
+        if token is None:
+            token = len(self.files) + 1
+            self.ids[candidate] = token
+            self.files[token] = candidate
+            self.by_package.setdefault(candidate.package, []).append(token)
+
+        return token
+
+
 class FileSearchProvider(
     BaseProvider[FileSearchKey, int],
     Generic[CandidateType, RangeType, PinnedRequirementType],
@@ -243,9 +268,7 @@ class FileSearchProvider(
             candidate.package: candidate for candidate in self.scope.fixed
         }
 
-        self.items: dict[int, CandidateType] = {}
-        self.identities: dict[CandidateType, int] = {}
-        self.package_tokens: dict[str, list[int]] = {}
+        self.tokens = CandidateTokens[CandidateType]()
         self._metadata_dependencies: dict[int, dict[FileSearchKey, Range[int]]] = {}
         self._ordinary_listings: dict[str, Sequence[CandidateType]] = {}
         self._ordinary_domains: dict[
@@ -268,7 +291,7 @@ class FileSearchProvider(
         self._filtered_domains = False
         self.stats = admission.stats
 
-        self._metadata_is_admitted = metadata_is_admitted
+        self.metadata_is_admitted = metadata_is_admitted
         self._query_is_complete = query_is_complete
         self.resolver_factory = resolver_factory
         self.preferred_candidate = preferred_candidate
@@ -288,57 +311,16 @@ class FileSearchProvider(
         """The candidate and metadata snapshot shared by this query."""
         return self._bound_catalogue
 
-    @staticmethod
-    def from_catalogue(  # noqa: PLR0913 - preserve independent catalogue callbacks
-        catalogue: CandidateCatalogue[CandidateType, RangeType, PinnedRequirementType],
-        roots: Mapping[str, RangeType],
-        input_pins: Sequence[PinnedRequirementType],
-        constraints: Mapping[str, RangeType],
-        *,
-        refresh_incomplete: bool = False,
-        extend_exact_listings: bool | None = False,
-        metadata_is_admitted: Callable[
-            [CandidateType, Mapping[str, CandidateType]], bool
-        ]
-        | None = None,
-        query_is_complete: Callable[[AdmissionScope[CandidateType]], bool]
-        | None = None,
-        resolver_factory: Callable[
-            [ResolverProvider[FileSearchKey, int], int], Resolver[FileSearchKey, int]
-        ]
-        | None = None,
-        on_candidate_considered: Callable[[CandidateType], None] | None = None,
-        exact_dependencies: Callable[[CandidateType], Sequence[CandidateType]]
-        | None = None,
-    ) -> FileSearchProvider[CandidateType, RangeType, PinnedRequirementType]:
-        """Own the default admission search and its cumulative query lifetime."""
-        admission = CatalogueAdmission(
-            catalogue,
-            roots,
-            input_pins,
-            constraints,
-            refresh_incomplete=refresh_incomplete,
-            extend_exact_listings=extend_exact_listings,
-            exact_dependencies=exact_dependencies,
-        )
-
-        return FileSearchProvider(
-            admission,
-            metadata_is_admitted=metadata_is_admitted,
-            query_is_complete=query_is_complete,
-            resolver_factory=resolver_factory,
-            on_candidate_considered=on_candidate_considered,
-        )
-
     def prepared_data(
         self, token: int
     ) -> DependencyMetadata[RangeType, PinnedRequirementType]:
         """Return the prepared facts required by a selected metadata proxy."""
-        candidate = self.items[token]
+        candidate = self.tokens.files[token]
         data = self.catalogue.facts.get(candidate)
         if data is None:
             msg = f"Selected candidate {candidate!r} has no prepared metadata"
             raise ResolutionInvariantError(msg)
+
         return data
 
     def empty_requirements(
@@ -378,12 +360,9 @@ class FileSearchProvider(
         derivation: Incompatibility[ClausePackageType, int] | None,
         *,
         left_first: bool = True,
-    ) -> list[Incompatibility[object, int]]:
+    ) -> list[Incompatibility[str | RootPackage, int]]:
         """Recover package requirements from a conflict, retaining file identities."""
-        # Only error reporting walks clauses outside the solver.
-        from pip._vendor.nab_resolver.proofs import external_clauses  # noqa: PLC0415
-
-        projected: list[Incompatibility[object, int]] = []
+        projected: list[Incompatibility[str | RootPackage, int]] = []
         for clause in external_clauses(derivation, left_first=left_first):
             if clause.cause not in {
                 IncompatibilityCause.ROOT,
@@ -391,15 +370,20 @@ class FileSearchProvider(
             }:
                 continue
 
-            terms: list[Term[object, int]] = []
+            terms: list[Term[str | RootPackage, int]] = []
             for term in clause.terms:
-                package: object = term.package
+                package = term.package
                 allowed: RangeProtocol[int]
                 if isinstance(package, FileMetadataKey):
-                    named: object = self.items[package.candidate].package
+                    named: str | RootPackage = self.tokens.files[
+                        package.candidate
+                    ].package
                     allowed = self._token_ranges.singleton(package.candidate)
-                elif isinstance(package, str) or package is ROOT:
+                elif isinstance(package, str):
                     named = package
+                    allowed = term.constraint
+                elif package is ROOT:
+                    named = cast("RootPackage", ROOT)
                     allowed = term.constraint
                 else:
                     break
@@ -415,23 +399,16 @@ class FileSearchProvider(
         """Recover registered files represented by a projected package range."""
         token = self._exact_token(package, allowed)
         if token is not None:
-            yield self.items[token]
+            yield self.tokens.files[token]
             return
 
-        for token in self.package_tokens.get(package, ()):
+        for token in self.tokens.by_package.get(package, ()):
             if token in allowed:
-                yield self.items[token]
+                yield self.tokens.files[token]
 
     def identify(self, candidate: CandidateType) -> int:
-        """Assign a stable identity without relying on the size of the catalogue."""
-        token = self.identities.get(candidate)
-        if token is None:
-            token = len(self.items) + 1
-            self.identities[candidate] = token
-            self.items[token] = candidate
-            package = candidate.package
-            self.package_tokens.setdefault(package, []).append(token)
-        return token
+        """Assign a stable token for a file in this catalogue."""
+        return self.tokens.identify(candidate)
 
     def encode_range(self, package: str, allowed: RangeType) -> Range[int]:
         """Translate a version constraint into distinct candidate choices."""
@@ -450,7 +427,7 @@ class FileSearchProvider(
             if listed and not self._filtered_domains:
                 # An ordered subset can change as more metadata becomes known.
                 self._filtered_domains = versions.count_sorted_members(
-                    self.package_tokens.get(package, ()), limit=len(listed)
+                    self.tokens.by_package.get(package, ()), limit=len(listed)
                 ) != len(listed)
             return versions
 
@@ -546,7 +523,7 @@ class FileSearchProvider(
     ) -> Range[int]:
         domain = self.encode_candidate(candidate, allowed)
         if not domain.is_empty:
-            self._register_exact(owner, candidate, self.identities[candidate])
+            self._register_exact(owner, candidate, self.tokens.ids[candidate])
         return domain
 
     def encode_candidate(
@@ -585,10 +562,10 @@ class FileSearchProvider(
         if choices == self._grounded_choices and revision == self._grounded_revision:
             return
 
-        if any(self.items[token].yanked for token in choices.values()):
+        if any(self.tokens.files[token].yanked for token in choices.values()):
             self.supports = self.ground()
             for token, support in self.supports.items():
-                if self.items[token].yanked:
+                if self.tokens.files[token].yanked:
                     proofs = self.proofs.setdefault(YankAdmissionKey(token), {})
                     proofs.setdefault(support, len(proofs) + 1)
         else:
@@ -611,17 +588,20 @@ class FileSearchProvider(
                 token = self.decisions.get(package)
                 if token is None:
                     continue
-                candidate = self.items[token]
+
+                candidate = self.tokens.files[token]
                 if token not in admitted:
                     support = self.admission_support(candidate, demand_support, pins)
                     if support is None:
                         continue
+
                     admitted[token] = support
                     changed = True
 
                 data = self.catalogue.facts.get(candidate)
                 if token in expanded or data is None:
                     continue
+
                 expanded.add(token)
                 support = admitted[token] | {token}
 
@@ -649,7 +629,7 @@ class FileSearchProvider(
                 continue
 
             admitted[token] = support
-            candidate = self.items[token]
+            candidate = self.tokens.files[token]
             data = self.catalogue.facts.get(candidate)
             if data is None:
                 continue
@@ -689,6 +669,7 @@ class FileSearchProvider(
         if isinstance(package, YankAdmissionKey):
             allowed = self.positive.get(package, self._full_integer_range)
             return any(v in allowed for v in self.proofs.get(package, {}).values())
+
         return True
 
     def prioritize(
@@ -717,19 +698,22 @@ class FileSearchProvider(
             )
         if isinstance(package, FileMetadataKey):
             return (-1, 0, 0, 0)
+
         return (2, 0, 0, 0)
 
     def _matching_count(self, package: str, allowed: RangeProtocol[int]) -> int:
         """Count up to two identities; priority only distinguishes forced domains."""
-        tokens = self.package_tokens.get(package, ())
+        tokens = self.tokens.by_package.get(package, ())
         if isinstance(allowed, Range) and type(allowed) is Range:
-            return allowed.count_sorted_members(tokens, limit=2)
+            return allowed.count_sorted_members(
+                tokens, limit=_FORCED_CHOICE_COUNT_LIMIT
+            )
 
         count = 0
         for token in tokens:
             if token in allowed:
                 count += 1
-                if count == 2:  # noqa: PLR2004 - priority caps the count here
+                if count == _FORCED_CHOICE_COUNT_LIMIT:
                     break
 
         return count
@@ -741,7 +725,7 @@ class FileSearchProvider(
             if self.preferred_candidate is None
             else self.preferred_candidate(package)
         )
-        return None if preferred is None else self.identities.get(preferred)
+        return None if preferred is None else self.tokens.ids.get(preferred)
 
     def block_context(self, package: FileSearchKey) -> None:
         """Reject selected choices without excluding a candidate globally."""
@@ -783,7 +767,7 @@ class FileSearchProvider(
             token = self.candidate_token(package, version_range)
             # Choice probes can repeat before metadata is prepared.
             if token is not None and self.on_candidate_considered is not None:
-                self.on_candidate_considered(self.items[token])
+                self.on_candidate_considered(self.tokens.files[token])
             return token
         if isinstance(package, YankAdmissionKey):
             return next(
@@ -794,11 +778,12 @@ class FileSearchProvider(
                 ),
                 None,
             )
+
         return self.prepare_candidate(package, version_range)
 
     def _exact_token(self, package: str, allowed: RangeProtocol[int]) -> int | None:
         """Find a registered token when the query permits only that identity."""
-        tokens = self.package_tokens.get(package, ())
+        tokens = self.tokens.by_package.get(package, ())
         if isinstance(allowed, Range) and type(allowed) is Range:
             token = (
                 allowed.single_version()
@@ -806,7 +791,7 @@ class FileSearchProvider(
                 else self._exact_cells.get(allowed)
             )
             if token is None or type(token) is int:
-                candidate = self.items.get(token) if token is not None else None
+                candidate = self.tokens.files.get(token) if token is not None else None
                 return (
                     token
                     if candidate is not None and candidate.package == package
@@ -825,7 +810,7 @@ class FileSearchProvider(
         allowed = self.constraints.get(package, self.catalogue.full_range())
         token = self._exact_token(package, version_range)
         if token is not None:
-            candidate = self.items[token]
+            candidate = self.tokens.files[token]
             listed = self._ordinary_listings.get(package)
             if (
                 listed is not None
@@ -854,12 +839,14 @@ class FileSearchProvider(
         for candidate in self._ordered_candidates(package, allowed, version_range):
             if not self.eligible(candidate):
                 continue
+
             token = self.identify(candidate)
             if token not in version_range:
                 continue
             if self._file_rejected(candidate):
                 rejected.append(token)
                 continue
+
             chosen = token
             break
         if rejected:
@@ -914,7 +901,7 @@ class FileSearchProvider(
         ordered = self.catalogue.ordered(package, allowed)
         if (
             type(ordered) is not tuple
-            or len(ordered) < 2  # noqa: PLR2004 - singleton orders need no prefix
+            or len(ordered) <= 1
             or not isinstance(version_range, Range)
             or type(version_range) is not Range
         ):
@@ -935,7 +922,7 @@ class FileSearchProvider(
         start = offset
         while offset < len(ordered):
             candidate = ordered[offset]
-            token = self.identities.get(candidate)
+            token = self.tokens.ids.get(candidate)
             # Even an excluded yanked file can trigger an admission check.
             if (
                 candidate.yanked
@@ -971,10 +958,10 @@ class FileSearchProvider(
     ) -> int | None:
         """Read permitted metadata, then validate the current selection."""
         token = package.candidate
-        candidate = self.items[token]
+        candidate = self.tokens.files[token]
         if candidate.yanked:
             selected = {
-                name: self.items[value]
+                name: self.tokens.files[value]
                 for name, value in self.decisions.items()
                 if isinstance(name, str)
             }
@@ -1009,13 +996,13 @@ class FileSearchProvider(
                 )
             return None
 
-        if self._metadata_is_admitted is not None:
+        if self.metadata_is_admitted is not None:
             selected = {
-                name: self.items[value]
+                name: self.tokens.files[value]
                 for name, value in self.decisions.items()
                 if isinstance(name, str)
             }
-            if not self._metadata_is_admitted(candidate, selected):
+            if not self.metadata_is_admitted(candidate, selected):
                 self.block_context(package)
                 return None
 
@@ -1032,7 +1019,7 @@ class FileSearchProvider(
     ) -> dict[FileSearchKey, Range[int]]:
         """Return dependencies for a candidate or selected permission reason."""
         if isinstance(package, str):
-            candidate = self.items[version]
+            candidate = self.tokens.files[version]
             catalogue = self.catalogue
             result: dict[FileSearchKey, Range[int]] = {
                 FileMetadataKey(version): self._metadata_version,
@@ -1050,7 +1037,8 @@ class FileSearchProvider(
         if isinstance(package, YankAdmissionKey):
             support = next(s for s, v in self.proofs[package].items() if v == version)
             return {
-                self.items[i].package: self._token_ranges.singleton(i) for i in support
+                self.tokens.files[i].package: self._token_ranges.singleton(i)
+                for i in support
             }
 
         token = package.candidate
@@ -1060,7 +1048,7 @@ class FileSearchProvider(
 
         data = self.prepared_data(token)
         dependencies = encode_dependencies(
-            self.items[token],
+            self.tokens.files[token],
             data.dependencies,
             self.admission.exact_dependencies,
             partial(self._encode_ordinary_dependency, package)
@@ -1092,7 +1080,7 @@ class FileSearchProvider(
         query = FileSearchProvider(
             self.admission,
             scope=scope,
-            metadata_is_admitted=self._metadata_is_admitted,
+            metadata_is_admitted=self.metadata_is_admitted,
             query_is_complete=self._query_is_complete,
             resolver_factory=self.resolver_factory,
             preferred_candidate=self.preferred_candidate,
@@ -1100,9 +1088,7 @@ class FileSearchProvider(
         )
 
         # Scopes use one candidate snapshot and retain each choice's token identity.
-        query.items = self.items
-        query.identities = self.identities
-        query.package_tokens = self.package_tokens
+        query.tokens = self.tokens
 
         return query
 
@@ -1135,7 +1121,7 @@ class FileSearchProvider(
         facts = self.catalogue.facts
         return all(
             token in live_query._metadata_dependencies or facts.get(file, file) is None
-            for token, file in live_query.items.items()
+            for token, file in live_query.tokens.files.items()
         )
 
     def new_resolver(self, limit: int) -> Resolver[FileSearchKey, int]:
@@ -1154,7 +1140,7 @@ class FileSearchProvider(
             availability_generation=lambda: len(self.catalogue.facts),
             availability_support=(
                 self._availability_support
-                if self.extend_exact_listings and self._metadata_is_admitted is None
+                if self.extend_exact_listings and self.metadata_is_admitted is None
                 else None
             ),
         )
@@ -1440,7 +1426,7 @@ class FileSearchProvider(
             self.admission.spend(solver.stats.rounds)
 
         return {
-            name: self.items[token]
+            name: self.tokens.files[token]
             for name, token in selected.items()
             if isinstance(name, str)
         }

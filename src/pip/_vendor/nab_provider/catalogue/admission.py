@@ -137,11 +137,12 @@ class AdmissionCatalogue(Protocol[CandidateType, RangeType, PinnedRequirementTyp
 
 
 def dependency_names(
-    package: str, base: str, dependencies: Mapping[str, object]
+    package: str, base: str, dependencies: Collection[str]
 ) -> Collection[str]:
     """Include the base artifact required by an extra even if its metadata omits it."""
     if base != package and base not in dependencies:
         return (*dependencies, base)
+
     return dependencies
 
 

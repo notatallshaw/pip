@@ -24,6 +24,7 @@ from .admission import (
     dependency_names,
 )
 from .file_search import (
+    CatalogueAdmission,
     CatalogueExpandedError,
     FileMetadataKey,
     FileSearchKey,
@@ -36,7 +37,7 @@ if TYPE_CHECKING:
     from pip._vendor.nab_resolver.resolver import ResolverStats
     from pip._vendor.nab_resolver.types import RangeProtocol
 
-    from .file_search import CandidateCatalogue, CatalogueAdmission
+    from .file_search import CandidateCatalogue
 
 __all__ = ["CandidateResolution", "CandidateSelection"]
 
@@ -67,14 +68,11 @@ class CandidateResolution(Generic[CandidateType, RangeType, PinnedRequirementTyp
         self,
         provider: FileSearchProvider[CandidateType, RangeType, PinnedRequirementType],
         *,
-        metadata_admission: Callable[[CandidateType, Mapping[str, CandidateType]], bool]
-        | None = None,
         preferred_candidate: Callable[[str], CandidateType | None] | None = None,
         try_live: bool = False,
     ) -> None:
         """Configure candidate selection using the provider's cached metadata."""
         self.provider = provider
-        self.metadata_admission = metadata_admission
         self.preferred_candidate = preferred_candidate
         self.try_live = try_live
         if preferred_candidate is not None:
@@ -113,23 +111,26 @@ class CandidateResolution(Generic[CandidateType, RangeType, PinnedRequirementTyp
             if selection_policy is None
             else _SelectedAdmission(catalogue, roots, selection_policy)
         )
-        provider = FileSearchProvider.from_catalogue(
+        search = CatalogueAdmission(
             catalogue,
             roots,
             input_pins,
             constraints,
             refresh_incomplete=refresh_incomplete,
             extend_exact_listings=extend_exact_listings,
-            metadata_is_admitted=admission,
-            on_candidate_considered=on_candidate_considered,
             exact_dependencies=exact_dependencies,
         )
         if max_rounds is not None:
-            provider.admission.remaining = max_rounds
+            search.remaining = max_rounds
+
+        provider = FileSearchProvider(
+            search,
+            metadata_is_admitted=admission,
+            on_candidate_considered=on_candidate_considered,
+        )
 
         return cls(
             provider,
-            metadata_admission=admission,
             preferred_candidate=preferred_candidate,
             try_live=try_live,
         )
@@ -153,7 +154,7 @@ class CandidateResolution(Generic[CandidateType, RangeType, PinnedRequirementTyp
         trial = _PreferredProvider(
             self.provider.admission,
             preferred,
-            metadata_is_admitted=self.metadata_admission,
+            metadata_is_admitted=self.provider.metadata_is_admitted,
             on_candidate_considered=self.provider.on_candidate_considered,
         )
         roots: dict[FileSearchKey, RangeProtocol[int]] = {}
@@ -161,6 +162,7 @@ class CandidateResolution(Generic[CandidateType, RangeType, PinnedRequirementTyp
             encoded = trial.encode_range(package, allowed)
             if encoded.is_empty:
                 return None
+
             roots[package] = encoded
 
         resolver = Resolver(trial, max_iterations=self.provider.admission.remaining)
@@ -178,7 +180,7 @@ class CandidateResolution(Generic[CandidateType, RangeType, PinnedRequirementTyp
             return None
 
         return {
-            package: trial.items[token]
+            package: trial.tokens.files[token]
             for package, token in selected.items()
             if isinstance(package, str)
         }
@@ -191,9 +193,7 @@ class CandidateResolution(Generic[CandidateType, RangeType, PinnedRequirementTyp
             preferred_candidate=self.preferred_candidate,
             on_candidate_considered=self.provider.on_candidate_considered,
         )
-        trial.items = self.provider.items
-        trial.identities = self.provider.identities
-        trial.package_tokens = self.provider.package_tokens
+        trial.tokens = self.provider.tokens
         resolver = trial.new_resolver(self.remaining_rounds)
         try:
             roots = trial.encode_roots()
@@ -216,13 +216,14 @@ class CandidateResolution(Generic[CandidateType, RangeType, PinnedRequirementTyp
                 and self.provider.can_reuse_live_failure(trial)
             ):
                 raise
+
             return None
         finally:
             self.provider.admission.record_solver_stats(resolver.stats)
             self.provider.admission.spend(resolver.stats.rounds)
 
         selected = {
-            name: trial.items[token]
+            name: trial.tokens.files[token]
             for name, token in pins.items()
             if isinstance(name, str)
         }
@@ -233,7 +234,7 @@ class CandidateResolution(Generic[CandidateType, RangeType, PinnedRequirementTyp
 
     def admits_selection(self, selected: Mapping[str, CandidateType]) -> bool:
         """Apply the host's metadata policy to a complete model."""
-        admission = self.metadata_admission
+        admission = self.provider.metadata_is_admitted
         if admission is None:
             return True
 
@@ -328,7 +329,9 @@ class _LiveProvider(
             self.skipped_yanked = True
             if any(self.catalogue.pin_allows(pin, candidate) for pin in self.pins):
                 raise _NeedsYankAdmissionError
+
             return False
+
         return super().eligible(candidate)
 
     @override
@@ -474,6 +477,7 @@ class _PreferredProvider(
         candidate = self.preferred(package)
         if candidate is None:
             return None
+
         token = self.identify(candidate)
         if token not in version_range:
             return None
@@ -500,7 +504,7 @@ class _PreferredTokens(
     def __getitem__(self, package: FileSearchKey) -> int:
         if (
             isinstance(package, FileMetadataKey)
-            and package.candidate in self.provider.items
+            and package.candidate in self.provider.tokens.files
         ):
             return 0
         if isinstance(package, str):

@@ -14,7 +14,6 @@ __all__ = ["CandidateIdentity", "HashableRecord", "Record", "record_fields"]
 class CandidateIdentity(Hashable, Protocol):
     """A hashable file choice with a stable project key and release label."""
 
-    # A concrete slotted candidate can inherit the interface without a dict.
     __slots__ = ()
 
     @property

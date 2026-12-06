@@ -5,7 +5,7 @@ Supported imports:
     nab_candidates.resolution      CandidateResolution, CandidateSelection
     nab_candidates.release_search  PythonFileResolution
     nab_candidates.file_search     CandidateCatalogue, FileSearchProvider,
-                                   CatalogueAdmission, FileMetadataKey,
+                                   CatalogueAdmission, CandidateTokens, FileMetadataKey,
                                    YankAdmissionKey, FileSearchKey
     nab_candidates.versions        VersionCandidateCatalogue, VersionCandidate,
                                    VersionCandidateMetadata, is_pin

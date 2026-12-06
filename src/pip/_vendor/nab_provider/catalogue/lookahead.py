@@ -111,6 +111,7 @@ def find_dependency_conflict(
         if version is not None:
             if version not in required:
                 return DecisionConflict(package, required, version)
+
             continue
 
         allowed = ranges.get(package)
