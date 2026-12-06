@@ -209,7 +209,13 @@ class CandidateResolution(Generic[CandidateType, RangeType, PinnedRequirementTyp
             return None
         except ResolutionTerminatedError:
             raise
-        except ResolutionError:
+        except ResolutionError as error:
+            if (
+                error.incompatibility is not None
+                and not trial.skipped_yanked
+                and self.provider.can_reuse_live_failure(trial)
+            ):
+                raise
             return None
         finally:
             self.provider.admission.record_solver_stats(resolver.stats)
@@ -299,6 +305,7 @@ class _LiveProvider(
             on_candidate_considered=on_candidate_considered,
         )
         self.pins: Sequence[PinnedRequirementType] = self.input_pins
+        self.skipped_yanked = False
 
     @override
     def receive_decision_scan_hint(
@@ -318,6 +325,7 @@ class _LiveProvider(
     @override
     def eligible(self, candidate: CandidateType) -> bool:
         if candidate.yanked:
+            self.skipped_yanked = True
             if any(self.catalogue.pin_allows(pin, candidate) for pin in self.pins):
                 raise _NeedsYankAdmissionError
             return False

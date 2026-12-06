@@ -1009,7 +1009,7 @@ diff --git a/src/pip/_vendor/nab_provider/catalogue/file_search.py b/src/pip/_ve
 new file mode 100644
 --- /dev/null
 +++ b/src/pip/_vendor/nab_provider/catalogue/file_search.py
-@@ -0,0 +1,1418 @@
+@@ -0,0 +1,1439 @@
 +"""Enforce grounded candidate admission using shared PubGrub proxy packages."""
 +
 +from __future__ import annotations
@@ -2121,6 +2121,27 @@ new file mode 100644
 +                return self.new_query(scope).solve_query()
 +            except CatalogueExpandedError:  # noqa: PERF203 - Rebuild the solver trail.
 +                continue
++
++    def can_reuse_live_failure(
++        self,
++        live_query: FileSearchProvider[CandidateType, RangeType, PinnedRequirementType],
++    ) -> bool:
++        """Check whether the live proof covers the ordinary query's file domains."""
++        if (
++            self.extend_exact_listings
++            or self._query_is_complete is not None
++            or self.resolver_factory is not None
++            or live_query.incomplete
++        ):
++            return False
++
++        # Every encoded edge registers its choices. A remaining unread edge could
++        # introduce a file, even when its parent's metadata is already cached.
++        facts = self.catalogue.facts
++        return all(
++            token in live_query._metadata_dependencies or facts.get(file, file) is None
++            for token, file in live_query.items.items()
++        )
 +
 +    def new_resolver(self, limit: int) -> Resolver[FileSearchKey, int]:
 +        """Refresh deferred queries when this snapshot gains a real fact."""
@@ -3428,7 +3449,7 @@ diff --git a/src/pip/_vendor/nab_provider/catalogue/resolution.py b/src/pip/_ven
 new file mode 100644
 --- /dev/null
 +++ b/src/pip/_vendor/nab_provider/catalogue/resolution.py
-@@ -0,0 +1,516 @@
+@@ -0,0 +1,524 @@
 +"""Resolve prepared catalogues and return their selected dependency graph."""
 +
 +from __future__ import annotations
@@ -3640,7 +3661,13 @@ new file mode 100644
 +            return None
 +        except ResolutionTerminatedError:
 +            raise
-+        except ResolutionError:
++        except ResolutionError as error:
++            if (
++                error.incompatibility is not None
++                and not trial.skipped_yanked
++                and self.provider.can_reuse_live_failure(trial)
++            ):
++                raise
 +            return None
 +        finally:
 +            self.provider.admission.record_solver_stats(resolver.stats)
@@ -3730,6 +3757,7 @@ new file mode 100644
 +            on_candidate_considered=on_candidate_considered,
 +        )
 +        self.pins: Sequence[PinnedRequirementType] = self.input_pins
++        self.skipped_yanked = False
 +
 +    @override
 +    def receive_decision_scan_hint(
@@ -3749,6 +3777,7 @@ new file mode 100644
 +    @override
 +    def eligible(self, candidate: CandidateType) -> bool:
 +        if candidate.yanked:
++            self.skipped_yanked = True
 +            if any(self.catalogue.pin_allows(pin, candidate) for pin in self.pins):
 +                raise _NeedsYankAdmissionError
 +            return False

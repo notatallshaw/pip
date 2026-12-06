@@ -1110,6 +1110,27 @@ class FileSearchProvider(
             except CatalogueExpandedError:  # noqa: PERF203 - Rebuild the solver trail.
                 continue
 
+    def can_reuse_live_failure(
+        self,
+        live_query: FileSearchProvider[CandidateType, RangeType, PinnedRequirementType],
+    ) -> bool:
+        """Check whether the live proof covers the ordinary query's file domains."""
+        if (
+            self.extend_exact_listings
+            or self._query_is_complete is not None
+            or self.resolver_factory is not None
+            or live_query.incomplete
+        ):
+            return False
+
+        # Every encoded edge registers its choices. A remaining unread edge could
+        # introduce a file, even when its parent's metadata is already cached.
+        facts = self.catalogue.facts
+        return all(
+            token in live_query._metadata_dependencies or facts.get(file, file) is None
+            for token, file in live_query.items.items()
+        )
+
     def new_resolver(self, limit: int) -> Resolver[FileSearchKey, int]:
         """Refresh deferred queries when this snapshot gains a real fact."""
         if not self.extend_exact_listings:
