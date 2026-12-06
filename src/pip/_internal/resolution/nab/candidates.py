@@ -46,7 +46,10 @@ REQUIRES_PYTHON_IDENTIFIER = cast(NormalizedName, "<Python from Requires-Python>
 
 
 def as_base_candidate(candidate: Candidate) -> BaseCandidate | None:
-    """The runtime version of BaseCandidate."""
+    """Return the distribution behind a candidate or one of its extra views."""
+    if isinstance(candidate, ExtrasCandidate):
+        return candidate.base
+
     base_candidate_classes = (
         AlreadyInstalledCandidate,
         EditableCandidate,
@@ -456,17 +459,11 @@ class ExtrasCandidate(Candidate):
 
     1. It has a unique name, of the form foo[extra]. This causes the resolver
        to treat it as a separate node in the dependency graph.
-    2. When we're getting the candidate's dependencies,
-       a) We specify that we want the extra dependencies as well.
-       b) We add a dependency on the base candidate.
-          See below for why this is needed.
-    3. We return None for the underlying InstallRequirement, as the base
-       candidate will provide it, and we don't want to end up with duplicates.
+    2. It reads dependencies with the requested extras active.
+    3. It has no InstallRequirement of its own because the base provides it.
 
-    The dependency on the base candidate is needed so that the resolver can't
-    decide that it should recommend foo[extra1] version 1.0 and foo[extra2]
-    version 2.0. Having those candidates depend on foo=1.0 and foo=2.0
-    respectively forces the resolver to recognise that this is a conflict.
+    The shared resolver binds this view to the base file so that every
+    requested extra uses the same distribution.
     """
 
     def __init__(
@@ -534,11 +531,6 @@ class ExtrasCandidate(Candidate):
         return self.base.source_link
 
     def iter_dependencies(self, with_requires: bool) -> Iterable[Requirement | None]:
-        factory = self.base._factory
-
-        # Add a dependency on the exact base
-        # (See note 2b in the class docstring)
-        yield factory.make_requirement_from_candidate(self.base)
         if not with_requires:
             return
 
@@ -555,7 +547,7 @@ class ExtrasCandidate(Candidate):
             )
 
         for r in self.base.dist.iter_dependencies(valid_extras):
-            yield from factory.make_requirements_from_spec(
+            yield from self.base._factory.make_requirements_from_spec(
                 str(r),
                 self._comes_from,
                 valid_extras,

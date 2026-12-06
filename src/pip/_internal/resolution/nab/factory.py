@@ -459,29 +459,19 @@ class Factory:
     @staticmethod
     def candidate_source_key(candidate: Candidate) -> tuple[Link, bool, bool] | None:
         """Identify acquisition mode separately from a cached wheel fetch link."""
-        base = (
-            candidate.base
-            if isinstance(candidate, ExtrasCandidate)
-            else as_base_candidate(candidate)
-        )
-        if base is None:
+        base = as_base_candidate(candidate)
+        if not isinstance(base, (LinkCandidate, EditableCandidate)):
             return None
 
         link = base.source_link
         if link is None:
             return None
 
-        requirement = base.get_install_requirement()
-        assert requirement is not None
-        return link, base.is_editable, requirement.is_direct
+        return link, base.is_editable, base.get_install_requirement().is_direct
 
     def seed_source(self, candidate: Candidate) -> None:
         """Retain an input source without making the registry an admission rule."""
-        base = (
-            candidate.base
-            if isinstance(candidate, ExtrasCandidate)
-            else as_base_candidate(candidate)
-        )
+        base = as_base_candidate(candidate)
         if base is None:
             return
 

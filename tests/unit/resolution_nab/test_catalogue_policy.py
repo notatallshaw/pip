@@ -7,13 +7,17 @@ import pytest
 from pip._vendor.packaging.utils import canonicalize_name
 from pip._vendor.packaging.version import Version
 
+from pip._internal.exceptions import InstallationError
 from pip._internal.metadata import BaseDistribution, MemoryWheel
 from pip._internal.metadata.importlib import Distribution
 from pip._internal.models.link import Link
 from pip._internal.req.constructors import install_req_from_line
 from pip._internal.req.req_install import InstallRequirement
 from pip._internal.resolution.nab.candidates import LinkCandidate
-from pip._internal.resolution.nab.catalogue import PipCandidateCatalogue
+from pip._internal.resolution.nab.catalogue import (
+    CatalogueCandidate,
+    PipCandidateCatalogue,
+)
 from pip._internal.resolution.nab.factory import Factory
 
 from tests.lib.wheel import make_wheel
@@ -82,7 +86,22 @@ def test_no_deps_preserves_requires_python(
         upgrade_strategy="to-satisfy-only",
     )
 
-    names = {requirement.name for requirement in catalogue.get_dependencies(candidate)}
+    requirements = catalogue.native_requirements(candidate)
+    assert requirements is not None
+    names = {requirement.name for requirement in requirements}
 
     assert "<Python from Requires-Python>" in names
     assert ("child" in names) is not ignore_dependencies
+
+
+def test_missing_installed_artifact_reports_the_candidate(factory: Factory) -> None:
+    catalogue = PipCandidateCatalogue(
+        factory,
+        factory.collect_root_requirements([]),
+        ignore_dependencies=False,
+        upgrade_strategy="to-satisfy-only",
+    )
+    candidate = CatalogueCandidate("missing-probe", Version("1"), yanked=False)
+
+    with pytest.raises(InstallationError, match="missing-probe 1"):
+        catalogue.prepare(candidate)

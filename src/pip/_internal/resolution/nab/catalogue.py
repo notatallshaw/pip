@@ -21,7 +21,10 @@ from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Final, NoReturn
 
-from pip._vendor.nab_provider.catalogue.admission import IncompleteAdmissionError
+from pip._vendor.nab_provider.catalogue.admission import (
+    IncompleteAdmissionError,
+    dependency_names,
+)
 from pip._vendor.nab_provider.catalogue.release_search import PythonFileResolution
 from pip._vendor.nab_provider.catalogue.versions import (
     VersionCandidate,
@@ -35,6 +38,7 @@ from pip._vendor.packaging.version import Version
 
 from pip._internal.exceptions import (
     DistributionNotFound,
+    InstallationError,
     MetadataInvalid,
     UnsupportedWheel,
 )
@@ -74,6 +78,8 @@ if TYPE_CHECKING:
     from pip._vendor.nab_provider.catalogue.resolution import CandidateSelection
     from pip._vendor.packaging.requirements import Requirement as PinDeclaration
 
+    from pip._internal.resolution.nab.candidates import BaseCandidate
+
 else:
     override = getattr(typing, "override", lambda method: method)
 
@@ -95,7 +101,7 @@ class CatalogueCandidate(VersionCandidate):
     )
 
     artifact: Final[InstallationCandidate | None]
-    origin: PipCandidate | None
+    origin: BaseCandidate | None
     source_key: Final[tuple[Link, bool, bool] | None]
 
     def __init__(
@@ -105,7 +111,7 @@ class CatalogueCandidate(VersionCandidate):
         *,
         yanked: bool,
         artifact: InstallationCandidate | None = None,
-        origin: PipCandidate | None = None,
+        origin: BaseCandidate | None = None,
         source_key: tuple[Link, bool, bool] | None = None,
     ) -> None:
         super().__init__(package, version, yanked=yanked)
@@ -146,19 +152,6 @@ class CandidateMetadata:
         self.requirements = requirements
         self.dependencies = dependencies
         self.pins = pins
-
-    @property
-    def original_requirements(self) -> tuple[Requirement, ...]:
-        if isinstance(self.pip_candidate, ExtrasCandidate):
-            # Extras emit one synthetic base equality before their metadata.
-            assert self.requirements
-            assert (
-                self.requirements[0].get_candidate_lookup()[0]
-                is self.pip_candidate.base
-            )
-            return self.requirements[1:]
-
-        return self.requirements
 
 
 class PipCandidateCatalogue(
@@ -239,13 +232,6 @@ class PipCandidateCatalogue(
     def eligible_for_upgrade(self, package: str) -> bool:
         return self.upgrade_all or self.base_name(package) in self.upgrade_projects
 
-    def get_dependencies(self, candidate: PipCandidate) -> Iterable[Requirement]:
-        return (
-            requirement
-            for requirement in candidate.iter_dependencies(not self.ignore_dependencies)
-            if requirement is not None
-        )
-
     def input_sources(self, package: str) -> list[PipCandidate] | None:
         """Read sources declared in requirements and constraints."""
         base = self.base_name(package)
@@ -280,11 +266,13 @@ class PipCandidateCatalogue(
         self, package: str, pip_candidate: PipCandidate
     ) -> CatalogueCandidate:
         """Keep a known source optional until its original declaration is active."""
-        base = (
-            pip_candidate.base
-            if isinstance(pip_candidate, ExtrasCandidate)
-            else pip_candidate
-        )
+        base = as_base_candidate(pip_candidate)
+        if base is None:
+            raise InstallationError(
+                f"Could not use {pip_candidate.format_for_error()} "
+                "as an installation source"
+            )
+
         return CatalogueCandidate(
             package,
             base.version,
@@ -316,7 +304,12 @@ class PipCandidateCatalogue(
             if candidate is not None:
                 allowed = VersionRange.singleton(candidate.version)
             elif ireq is not None:
-                assert ireq.link is None, "A specifier requirement cannot carry a link"
+                if ireq.link is not None:
+                    raise InstallationError(
+                        "Could not prepare the source for "
+                        f"{requirement.format_for_error()}"
+                    )
+
                 if not roots or not isinstance(
                     requirement, SpecifierWithoutExtrasRequirement
                 ):
@@ -353,13 +346,19 @@ class PipCandidateCatalogue(
             return install_req_extend_extras(template, get_requirement(package).extras)
         return template
 
-    def installed_version(self, package: str) -> Version | None:
+    def _installed_candidate_info(
+        self, package: str
+    ) -> tuple[Version, Callable[[], PipCandidate]] | None:
         """Cache installed availability independently of finder versions."""
         if package not in self.installations:
             self.installations[package] = self.factory.installed_candidate_info(
                 package, self.preparation_template(package)
             )
-        info = self.installations[package]
+
+        return self.installations[package]
+
+    def installed_version(self, package: str) -> Version | None:
+        info = self._installed_candidate_info(package)
         return None if info is None else info[0]
 
     def input_bounds(self, package: str) -> VersionRange:
@@ -552,13 +551,13 @@ class PipCandidateCatalogue(
                 python_requirement is not None
                 and python_requirement.get_candidate_lookup()[0] is None
             ):
-                return (
-                    self.factory.make_requirement_from_candidate(candidate.base),
-                    python_requirement,
-                )
+                return (python_requirement,)
 
         requirements: list[Requirement] = []
-        for requirement in self.get_dependencies(candidate):
+        for requirement in candidate.iter_dependencies(not self.ignore_dependencies):
+            if requirement is None:
+                continue
+
             if (
                 isinstance(requirement, RequiresPythonRequirement)
                 and requirement.get_candidate_lookup()[0] is None
@@ -586,11 +585,15 @@ class PipCandidateCatalogue(
         """Prepare the chosen file or installed distribution."""
         package, version = candidate.package, candidate.version
         if package == self.python_choice.package:
-            assert candidate == self.python_choice
+            if candidate != self.python_choice:
+                raise InstallationError(
+                    f"The selected Python {candidate.label} differs from "
+                    f"the target interpreter at {self.python_choice.label}"
+                )
+
             return self.factory.python_candidate
-        if candidate.origin is not None:
-            base = as_base_candidate(candidate.origin)
-            assert base is not None
+
+        if (base := candidate.origin) is not None:
             extras = get_requirement(package).extras
             return (
                 self.factory.make_extras_candidate(
@@ -601,17 +604,20 @@ class PipCandidateCatalogue(
                 if extras
                 else base
             )
-        if (
-            candidate.artifact is None
-            and not candidate.yanked
-            and candidate.label == str(self.installed_version(package))
-        ):
-            info = self.installations[package]
-            assert info is not None
-            return info[1]()
 
         artifact = candidate.artifact
-        assert artifact is not None
+        if artifact is None:
+            installed = (
+                None if candidate.yanked else self._installed_candidate_info(package)
+            )
+            if installed is None or candidate.label != str(installed[0]):
+                raise InstallationError(
+                    f"Could not prepare {package} {candidate.label} because its "
+                    "installed distribution is unavailable"
+                )
+
+            return installed[1]()
+
         try:
             return self.factory.prepare_index_candidate(
                 package, artifact, self.preparation_template(package)
@@ -710,11 +716,11 @@ class PipCandidateCatalogue(
 
                 admitted_packages.add(package)
 
-                # Synthetic extras equality adds demand, never source authority.
+                # Use the base binding for demand and declarations for source authority.
                 demanded_packages.update(
-                    requirement.name for requirement in data.requirements
+                    dependency_names(package, choice.base, data.dependencies)
                 )
-                for requirement in data.original_requirements:
+                for requirement in data.requirements:
                     rooted_requirements.setdefault(requirement.name, []).append(
                         requirement
                     )
@@ -770,7 +776,9 @@ class PipCandidateCatalogue(
             return False
 
         installed_base = as_base_candidate(info[1]())
-        assert installed_base is not None
+        if installed_base is None:
+            return False
+
         installed = (
             self.factory.make_extras_candidate(installed_base, pip_candidate.extras)
             if isinstance(pip_candidate, ExtrasCandidate)
@@ -795,16 +803,7 @@ class PipCandidateCatalogue(
         requirements: tuple[Requirement, ...],
     ) -> CandidateMetadata:
         """Retain one prepared identity and its original dependency declarations."""
-        ranges = self.ranges(
-            requirement
-            for requirement in requirements
-            if not isinstance(pip_candidate, ExtrasCandidate)
-            or requirement.get_candidate_lookup()[0] is not pip_candidate.base
-        )
-        if isinstance(pip_candidate, ExtrasCandidate):
-            ranges[pip_candidate.base.name] = VersionRange.singleton(
-                pip_candidate.version
-            )
+        ranges = self.ranges(requirements)
         pins = []
         for requirement in requirements:
             _, ireq = requirement.get_candidate_lookup()
@@ -839,8 +838,13 @@ class PipCandidateCatalogue(
                 self.facts.setdefault(alternative, None)
 
     def selected_data(self, candidate: CatalogueCandidate) -> CandidateMetadata:
-        data = self.facts[candidate]
-        assert data is not None
+        data = self.facts.get(candidate)
+        if data is None:
+            raise InstallationError(
+                f"Could not read the selected metadata for {candidate.package} "
+                f"{candidate.label}"
+            )
+
         return data
 
     def exact_dependencies(
@@ -851,10 +855,11 @@ class PipCandidateCatalogue(
         dependencies = []
         for requirement in data.requirements:
             required, _ = requirement.get_candidate_lookup()
-            if required is None:
+            # The interpreter's exact version is already in the dependency ranges.
+            if required is None or required is self.factory.python_candidate:
                 continue
 
-            # Preserve the finder identity for self edges and extra-to-base edges.
+            # Explicit self-dependencies retain the finder identity.
             if required is data.pip_candidate:
                 dependencies.append(candidate)
             elif (
@@ -862,10 +867,6 @@ class PipCandidateCatalogue(
                 and required is data.pip_candidate.base
             ):
                 dependencies.append(self.base_candidate(candidate))
-            elif required is self.factory.python_candidate:
-                # The interpreter has one candidate at the target version, already
-                # present in the dependency ranges.
-                continue
             else:
                 dependencies.append(self.source_candidate(required.name, required))
         return tuple(dependencies)

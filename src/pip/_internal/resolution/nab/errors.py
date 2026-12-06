@@ -12,6 +12,7 @@ from pip._vendor.packaging.version import Version
 
 from pip._internal.exceptions import InstallationError
 from pip._internal.resolution.nab.base import RequirementCause
+from pip._internal.resolution.nab.candidates import ExtrasCandidate
 from pip._internal.resolution.nab.requirements import UnsatisfiableRequirement
 
 if TYPE_CHECKING:
@@ -42,7 +43,9 @@ def native_requirement_causes(
         )
         return
 
-    assert parent_range is not None
+    if parent_range is None:
+        return
+
     for choice, data in catalogue.facts.items():
         if (
             data is None
@@ -51,10 +54,18 @@ def native_requirement_causes(
         ):
             continue
 
+        candidate = data.pip_candidate
+        if isinstance(candidate, ExtrasCandidate) and candidate.base.name == child:
+            base_requirement = catalogue.factory.make_requirement_from_candidate(
+                candidate.base
+            )
+            yield RequirementCause(base_requirement, candidate)
+
         for requirement in data.requirements:
             if requirement.name != child:
                 continue
-            yield RequirementCause(requirement, data.pip_candidate)
+
+            yield RequirementCause(requirement, candidate)
 
             # A rejected URL still needs its conflicting mandatory source.
             if (
