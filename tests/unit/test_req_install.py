@@ -1,4 +1,5 @@
 import os
+import sys
 import tempfile
 from pathlib import Path
 
@@ -12,6 +13,15 @@ from pip._internal.req.constructors import (
     install_req_from_req_string,
 )
 from pip._internal.req.req_install import InstallRequirement
+
+
+def test_from_path_handles_a_deep_dependency_chain() -> None:
+    names = [f"package-{index}" for index in range(sys.getrecursionlimit() + 1)]
+    requirement = install_req_from_line(names[0], comes_from="requirements.txt")
+    for name in names[1:]:
+        requirement = install_req_from_line(name, comes_from=requirement)
+
+    assert requirement.from_path() == "->".join([*reversed(names), "requirements.txt"])
 
 
 class TestInstallRequirementBuildDirectory:

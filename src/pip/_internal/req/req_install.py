@@ -337,19 +337,19 @@ class InstallRequirement:
         return Hashes(good_hashes)
 
     def from_path(self) -> str | None:
-        """Format a nice indicator to show where this "comes from" """
-        if self.req is None:
-            return None
-        s = str(self.req)
-        if self.comes_from:
-            comes_from: str | None
-            if isinstance(self.comes_from, str):
-                comes_from = self.comes_from
-            else:
-                comes_from = self.comes_from.from_path()
-            if comes_from:
-                s += "->" + comes_from
-        return s
+        """Format the requirement chain back to its origin."""
+        parts = []
+        origin: str | InstallRequirement | None = self
+        while origin is not None and not isinstance(origin, str):
+            if origin.req is None:
+                break
+
+            parts.append(str(origin.req))
+            origin = origin.comes_from
+
+        if isinstance(origin, str) and origin:
+            parts.append(origin)
+        return "->".join(parts) if parts else None
 
     def ensure_build_location(
         self, build_dir: str, autodelete: bool, parallel_builds: bool

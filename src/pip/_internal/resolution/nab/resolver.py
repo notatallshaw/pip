@@ -111,8 +111,12 @@ class Resolver(BaseResolver):
         py_version_info: tuple[int, ...] | None = None,
     ):
         super().__init__()
-        assert upgrade_strategy in self._allowed_strategies
-        assert not (ignore_dependencies and only_dependencies)
+        if upgrade_strategy not in self._allowed_strategies:
+            raise InstallationError(f"Unknown upgrade strategy {upgrade_strategy!r}.")
+        if ignore_dependencies and only_dependencies:
+            raise InstallationError(
+                "Cannot ignore dependencies and install only dependencies."
+            )
 
         self.factory = Factory(
             finder=finder,
@@ -276,13 +280,16 @@ class Resolver(BaseResolver):
 
         Weight calculation prunes leaves from the stored result graph in place.
         """
-        assert self._result is not None, "must call resolve() first"
+        result = self._result
+        if result is None:
+            raise InstallationError(
+                "Cannot determine installation order before resolving dependencies."
+            )
 
         if not req_set.requirements:
             return []
 
-        graph = self._result.graph
-        weights = get_topological_weights(graph, set(req_set.requirements.keys()))
+        weights = get_topological_weights(result.graph, set(req_set.requirements))
 
         sorted_items = sorted(
             req_set.requirements.items(),
@@ -294,7 +301,7 @@ class Resolver(BaseResolver):
 
 def get_topological_weights(
     graph: DependencyGraph, requirement_keys: set[str]
-) -> dict[str | None, int]:
+) -> dict[str, int]:
     """Weight installation keys by leaf layer, then recorded path depths.
 
     Prune leaves in place; each layer uses the graph's current non-root node count.
@@ -305,29 +312,7 @@ def get_topological_weights(
     Stop traversing installation keys after five recorded depths.
     Other nodes have no recorded-depth limit.
     """
-    path: set[str | None] = set()
-    weights: dict[str | None, list[int]] = {}
-
-    def visit(node: str | None) -> None:
-        if node in path:
-            return
-
-        # Only installation keys accumulate depths in weights.
-        cur_weights = weights.get(node, [])
-        if len(cur_weights) >= 5:
-            return
-
-        path.add(node)
-        for child in graph[node]:
-            visit(child)
-        path.remove(node)
-
-        if node not in requirement_keys:
-            return
-
-        cur_weights.append(len(path))
-        weights[node] = cur_weights
-
+    weights: dict[str, list[int]] = {}
     # Prune whole layers before walking the part of the graph that contains cycles.
     while leaves := {
         key for key, children in graph.items() if key is not None and not children
@@ -341,19 +326,32 @@ def get_topological_weights(
         for children in graph.values():
             children.difference_update(leaves)
 
-    # None is the virtual root joining all requested packages.
-    visit(None)
+    # Keep one iterator per active path node so long cycles need no recursion.
+    path: set[str | None] = {None}
+    stack: list[tuple[str | None, Iterator[str | None]]] = [(None, iter(graph[None]))]
+    while stack:
+        node, remaining_children = stack[-1]
+        for child in remaining_children:
+            if child in path or (
+                child is not None and len(weights.get(child, ())) >= 5
+            ):
+                continue
 
-    # Only installation keys may have weights.
-    difference = weights.keys() - requirement_keys
-    assert not difference, difference
+            path.add(child)
+            stack.append((child, iter(graph[child])))
+            break
+        else:
+            stack.pop()
+            path.remove(node)
+            if node is not None and node in requirement_keys:
+                weights.setdefault(node, []).append(len(path))
 
     return {node: max(wgts) for (node, wgts) in weights.items()}
 
 
 def _req_set_item_sorter(
     item: tuple[str, InstallRequirement],
-    weights: dict[str | None, int],
+    weights: dict[str, int],
 ) -> tuple[int, str]:
     """Break equal installation weights by canonical package name."""
     name = canonicalize_name(item[0])

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sys
 from typing import cast
 from unittest import mock
 
@@ -299,3 +300,13 @@ def test_new_resolver_topological_weights(
 
     weights = get_topological_weights(graph, requirement_keys)
     assert weights == expected_weights
+
+
+def test_topological_weights_handles_a_cycle_beyond_the_recursion_limit() -> None:
+    names = [f"package-{index}" for index in range(sys.getrecursionlimit() + 1)]
+    edges = zip(names, [*names[1:], names[0]], strict=True)
+    graph = _make_graph([(None, names[0]), *edges])
+
+    weights = get_topological_weights(graph, set(names))
+
+    assert weights == {name: depth for depth, name in enumerate(names, 1)}
