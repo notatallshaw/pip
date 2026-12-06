@@ -756,10 +756,7 @@ def test_direct_replacement_uses_its_own_dependencies(
     initial = script.scratch_path / "initial" / "selfpkg-1-py3-none-any.whl"
     target = script.scratch_path / "target" / f"selfpkg-{version}-py3-none-any.whl"
     self_reference = f"selfpkg @ {target.as_uri()}"
-    old_dependencies = [self_reference]
-    if version != "1":
-        old_dependencies.append("missing==1")
-    _self_wheel(initial, "1", old_dependencies)
+    _self_wheel(initial, "1", [self_reference, "missing==1"])
     _self_wheel(target, version, [self_reference, "child==1"])
     create_basic_wheel_for_package(script, "child", "1")
     script.pip("install", "--no-index", "--no-deps", initial)

@@ -245,8 +245,13 @@ class Resolver(BaseResolver):
                 # A matching version does not establish unchanged editable source.
                 ireq.should_reinstall = True
             elif candidate.source_link and candidate.source_link.is_file:
-                if candidate.source_link.is_wheel:
-                    # Use --force-reinstall to replace a same-version local wheel.
+                if (
+                    candidate.source_link.is_wheel
+                    and not self.factory.is_discovered_replacement(
+                        candidate, installed_dist
+                    )
+                ):
+                    # Keep the usual force-reinstall rule for a supplied wheel.
                     logger.info(
                         "%s is already installed with the same version as the "
                         "provided wheel. Use --force-reinstall to force an "

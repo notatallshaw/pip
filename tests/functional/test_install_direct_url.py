@@ -1,3 +1,4 @@
+import json
 import shutil
 from pathlib import Path
 
@@ -351,8 +352,9 @@ def test_matching_constraint_url_applies_dependency_extras(
     assert origin.url == supplied.as_uri()
 
 
-def test_direct_url_discovered_after_installed_candidate(
-    script: PipTestEnvironment,
+@pytest.mark.parametrize("explicit", [False, True], ids=["discovered", "supplied"])
+def test_same_version_replacement_respects_how_the_source_was_requested(
+    script: PipTestEnvironment, explicit: bool
 ) -> None:
     wheel = create_basic_wheel_for_package(script, "dep", "1.0")
     script.pip("install", "--no-index", wheel)
@@ -368,9 +370,15 @@ def test_direct_url_discovered_after_installed_candidate(
         script, "app", "1.0", depends=[f"dep @ {replacement.as_uri()}"]
     )
 
-    script.pip_install_local("dep", "app", find_links=script.scratch_path)
+    script.pip_install_local(
+        replacement if explicit else "dep", "app", find_links=script.scratch_path
+    )
 
     script.assert_installed(app="1.0", dep="1.0", child="1.0")
+    origin = script.site_packages_path / "dep-1.0.dist-info" / "direct_url.json"
+    assert json.loads(origin.read_text())["url"] == (
+        wheel.as_uri() if explicit else replacement.as_uri()
+    )
 
 
 @pytest.mark.parametrize("editable", [False, True])

@@ -438,6 +438,21 @@ class Factory:
             base.get_install_requirement().is_direct,
         )
 
+    def is_discovered_replacement(
+        self, candidate: Candidate, installed: BaseDistribution
+    ) -> bool:
+        """Check whether resolution selected a new source for an installed wheel."""
+        key = self.candidate_source_key(candidate)
+        if (
+            key is None
+            or key not in self.observed_source_keys
+            or key in self.input_source_keys
+        ):
+            return False
+
+        origin = installed.direct_url
+        return origin is None or not source_links_equivalent(key[0], Link(origin.url))
+
     def seed_source(self, candidate: Candidate) -> None:
         """Retain an input source without making the registry an admission rule."""
         base = as_base_candidate(candidate)
