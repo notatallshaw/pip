@@ -206,22 +206,6 @@ class PipCandidateCatalogue(
             for package, constraint in collected.constraints.items()
         }
 
-    @staticmethod
-    @override
-    def base_candidate(candidate: CatalogueCandidate) -> CatalogueCandidate:
-        base = candidate.base
-        if base == candidate.package:
-            return candidate
-
-        return CatalogueCandidate(
-            base,
-            candidate.version,
-            yanked=candidate.yanked,
-            artifact=candidate.artifact,
-            origin=candidate.origin,
-            source_key=candidate.source_key,
-        )
-
     def eligible_for_upgrade(self, package: str) -> bool:
         return self.upgrade_all or self.base_name(package) in self.upgrade_projects
 
