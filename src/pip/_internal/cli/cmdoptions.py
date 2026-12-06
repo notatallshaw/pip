@@ -103,14 +103,12 @@ def check_dist_restriction(options: Values, check_target: bool = False) -> None:
     :param options: The OptionParser options.
     :param check_target: Whether or not to check if --target is being used.
     """
-    dist_restriction_set = any(
-        [
-            options.python_version,
-            options.platforms,
-            options.abis,
-            options.implementation,
-        ]
-    )
+    dist_restriction_set = any([
+        options.python_version,
+        options.platforms,
+        options.abis,
+        options.implementation,
+    ])
 
     binary_only = FormatControl(set(), {":all:"})
     sdist_dependencies_allowed = (

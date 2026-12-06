@@ -1048,13 +1048,11 @@ def create_os_error_message(
         permissions_part = "Check the permissions"
 
         if not running_under_virtualenv() and not using_user_site:
-            parts.extend(
-                [
-                    user_option_part,
-                    " or ",
-                    permissions_part.lower(),
-                ]
-            )
+            parts.extend([
+                user_option_part,
+                " or ",
+                permissions_part.lower(),
+            ])
         else:
             parts.append(permissions_part)
         parts.append(".\n")

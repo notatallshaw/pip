@@ -16,10 +16,11 @@ repos:
   - id: trailing-whitespace
     exclude: .patch
 
-- repo: https://github.com/psf/black-pre-commit-mirror
-  rev: 26.10.1
+- repo: https://github.com/psf/black
+  rev: 26.12.0
   hooks:
   - id: black
+    args: [--preview]
 
 - repo: https://github.com/astral-sh/ruff-pre-commit
   rev: v0.17.3

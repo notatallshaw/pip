@@ -205,14 +205,12 @@ def typecheck(session: nox.Session) -> None:
         mypy_cmd.extend(session.posargs)
     else:
         # Otherwise, run against all important files.
-        mypy_cmd.extend(
-            [
-                "src/pip",
-                "tests",
-                "tools",
-                "noxfile.py",
-            ]
-        )
+        mypy_cmd.extend([
+            "src/pip",
+            "tests",
+            "tools",
+            "noxfile.py",
+        ])
     session.run(*mypy_cmd)
 
 

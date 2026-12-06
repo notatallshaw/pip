@@ -140,12 +140,10 @@ def print_results(
         return
     if name_column_width is None:
         name_column_width = (
-            max(
-                [
-                    len(hit["name"]) + len(highest_version(hit.get("versions", ["-"])))
-                    for hit in hits
-                ]
-            )
+            max([
+                len(hit["name"]) + len(highest_version(hit.get("versions", ["-"])))
+                for hit in hits
+            ])
             + 4
         )
 

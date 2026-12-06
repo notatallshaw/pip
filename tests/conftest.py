@@ -342,12 +342,10 @@ def isolate(tmpdir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         )
         monkeypatch.setenv(
             "XDG_DATA_DIRS",
-            os.pathsep.join(
-                [
-                    os.path.join(fake_root, "usr", "local", "share"),
-                    os.path.join(fake_root, "usr", "share"),
-                ]
-            ),
+            os.pathsep.join([
+                os.path.join(fake_root, "usr", "local", "share"),
+                os.path.join(fake_root, "usr", "share"),
+            ]),
         )
         monkeypatch.setenv(
             "XDG_CONFIG_DIRS",
@@ -459,19 +457,17 @@ def pip_editable_parts(
         rx=re.compile("noxfile.py$"),
     )
     pip_self_install_path = tmpdir_factory.mktemp("pip_self_install")
-    subprocess.check_call(
-        [
-            sys.executable,
-            "-m",
-            "pip",
-            "install",
-            "--no-build-isolation",
-            "--target",
-            pip_self_install_path,
-            "-e",
-            pip_editable,
-        ]
-    )
+    subprocess.check_call([
+        sys.executable,
+        "-m",
+        "pip",
+        "install",
+        "--no-build-isolation",
+        "--target",
+        pip_self_install_path,
+        "-e",
+        pip_editable,
+    ])
     pth = next(pip_self_install_path.glob("*pip*.pth"))
     dist_info = next(pip_self_install_path.glob("*.dist-info"))
     return (pth, dist_info)

@@ -794,12 +794,10 @@ class TestParseRequirements:
         def make_var(name: str) -> str:
             return f"${{{name}}}"
 
-        env_vars = collections.OrderedDict(
-            [
-                ("GITHUB_TOKEN", "notarealtoken"),
-                ("DO_12_FACTOR", "awwyeah"),
-            ]
-        )
+        env_vars = collections.OrderedDict([
+            ("GITHUB_TOKEN", "notarealtoken"),
+            ("DO_12_FACTOR", "awwyeah"),
+        ])
 
         with open(tmpdir.joinpath("req1.txt"), "w") as fp:
             fp.write(template.format(*map(make_var, env_vars)))

@@ -799,8 +799,8 @@ def test_install_distribution_union_with_versions(
     )
     if resolver_variant == "resolvelib":
         assert "Cannot install localextras" in result.stderr
-        assert ("The user requested localextras 0.0.1") in result.stdout
-        assert ("The user requested localextras 0.0.2") in result.stdout
+        assert "The user requested localextras 0.0.1" in result.stdout
+        assert "The user requested localextras 0.0.2" in result.stdout
     else:
         assert (
             "Successfully installed LocalExtras-0.0.1 simple-3.0 singlemodule-0.0.1"

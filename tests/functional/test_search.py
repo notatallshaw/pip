@@ -160,13 +160,11 @@ def test_latest_prerelease_install_message(
     """
     Test documentation for installing pre-release packages is displayed
     """
-    hits: list[TransformedHit] = [
-        {
-            "name": "ni",
-            "summary": "For knights who say Ni!",
-            "versions": ["1.0.0", "1.0.1a"],
-        }
-    ]
+    hits: list[TransformedHit] = [{
+        "name": "ni",
+        "summary": "For knights who say Ni!",
+        "versions": ["1.0.0", "1.0.1a"],
+    }]
 
     installed_package = mock.Mock(project_name="ni")
     monkeypatch.setattr("pip._vendor.pkg_resources.working_set", [installed_package])

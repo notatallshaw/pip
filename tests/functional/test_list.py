@@ -363,14 +363,12 @@ def test_outdated_respects_binary_options(
         "--outdated",
         "--format=json",
     )
-    assert json.loads(result.stdout) == [
-        {
-            "name": "simple",
-            "version": "1.0",
-            "latest_version": expected_version,
-            "latest_filetype": expected_filetype,
-        }
-    ]
+    assert json.loads(result.stdout) == [{
+        "name": "simple",
+        "version": "1.0",
+        "latest_version": expected_version,
+        "latest_filetype": expected_filetype,
+    }]
 
 
 @pytest.mark.parametrize(
@@ -713,14 +711,12 @@ def test_outdated_formats(script: PipTestEnvironment, data: TestData) -> None:
         "--outdated",
         "--format=json",
     )
-    assert json.loads(result.stdout) == [
-        {
-            "name": "simple",
-            "version": "1.0",
-            "latest_version": "1.1",
-            "latest_filetype": "wheel",
-        }
-    ]
+    assert json.loads(result.stdout) == [{
+        "name": "simple",
+        "version": "1.0",
+        "latest_version": "1.1",
+        "latest_filetype": "wheel",
+    }]
 
 
 def test_not_required_flag(script: PipTestEnvironment, data: TestData) -> None:

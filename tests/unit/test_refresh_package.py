@@ -50,53 +50,45 @@ def test_all() -> None:
 
 def test_none() -> None:
     cmd = SimpleCommand()
-    cmd.main(
-        [
-            "fake",
-            "--refresh-package=requests",
-            "--refresh-package=:none:",
-        ]
-    )
+    cmd.main([
+        "fake",
+        "--refresh-package=requests",
+        "--refresh-package=:none:",
+    ])
 
     assert cmd.options.refresh_package == set()
 
 
 def test_all_then_none() -> None:
     cmd = SimpleCommand()
-    cmd.main(
-        [
-            "fake",
-            "--refresh-package=:all:",
-            "--refresh-package=:none:",
-        ]
-    )
+    cmd.main([
+        "fake",
+        "--refresh-package=:all:",
+        "--refresh-package=:none:",
+    ])
 
     assert cmd.options.refresh_package == set()
 
 
 def test_none_then_package() -> None:
     cmd = SimpleCommand()
-    cmd.main(
-        [
-            "fake",
-            "--refresh-package=:all:",
-            "--refresh-package=:none:",
-            "--refresh-package=requests",
-        ]
-    )
+    cmd.main([
+        "fake",
+        "--refresh-package=:all:",
+        "--refresh-package=:none:",
+        "--refresh-package=requests",
+    ])
 
     assert cmd.options.refresh_package == {"requests"}
 
 
 def test_all_discards_previous_values() -> None:
     cmd = SimpleCommand()
-    cmd.main(
-        [
-            "fake",
-            "--refresh-package=requests",
-            "--refresh-package=:all:",
-        ]
-    )
+    cmd.main([
+        "fake",
+        "--refresh-package=requests",
+        "--refresh-package=:all:",
+    ])
 
     assert cmd.options.refresh_package == {":all:"}
 

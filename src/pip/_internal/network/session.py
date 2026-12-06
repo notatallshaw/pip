@@ -210,13 +210,11 @@ class LocalFSAdapter(BaseAdapter):
         else:
             modified = email.utils.formatdate(stats.st_mtime, usegmt=True)
             content_type = mimetypes.guess_type(pathname)[0] or "text/plain"
-            resp.headers = CaseInsensitiveDict(
-                {
-                    "Content-Type": content_type,
-                    "Content-Length": str(stats.st_size),
-                    "Last-Modified": modified,
-                }
-            )
+            resp.headers = CaseInsensitiveDict({
+                "Content-Type": content_type,
+                "Content-Length": str(stats.st_size),
+                "Last-Modified": modified,
+            })
 
             resp.raw = open(pathname, "rb")
             resp.close = resp.raw.close  # type: ignore[method-assign]
