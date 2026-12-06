@@ -17,6 +17,7 @@ from pip._vendor.nab_resolver.result import IncompleteSelectionError, walk_selec
 
 from ._compat import override
 from .admission import (
+    UNLISTED_FILE_TOKEN,
     CandidateType,
     PinnedRequirementType,
     RangeType,
@@ -195,7 +196,15 @@ class CandidateResolution(Generic[CandidateType, RangeType, PinnedRequirementTyp
         trial.package_tokens = self.provider.package_tokens
         resolver = trial.new_resolver(self.remaining_rounds)
         try:
-            pins = resolver.resolve(trial.encode_roots())
+            roots = trial.encode_roots()
+            # Discovering a missing root file requires the complete search.
+            if trial.extend_exact_listings and any(
+                allowed.single_version() == UNLISTED_FILE_TOKEN
+                for allowed in roots.values()
+            ):
+                return None
+
+            pins = resolver.resolve(roots)
         except (_NeedsYankAdmissionError, CatalogueExpandedError):
             return None
         except ResolutionTerminatedError:
@@ -315,19 +324,14 @@ class _LiveProvider(
         return super().eligible(candidate)
 
     @override
-    def _file_rejected(self, candidate: CandidateType) -> bool:
-        """Check an extra's base for refusal using the catalogue's lookahead policy."""
-        if super()._file_rejected(candidate):
-            return True
-        if candidate.base == candidate.package or candidate.yanked:
-            return False
-
+    def _base_rejected(self, base: CandidateType) -> bool:
+        """Check an extra's live base using the catalogue's lookahead policy."""
         catalogue = self.catalogue
-        base = catalogue.base_candidate(candidate)
         # An extra can introduce its base before the solver has a base decision.
         # A refused base rules out this extra without adding it to the trail.
         if (
-            base not in catalogue.facts
+            not base.yanked
+            and base not in catalogue.facts
             and base.package not in self.positive
             and catalogue.allows_metadata_lookahead(base)
         ):
@@ -337,7 +341,7 @@ class _LiveProvider(
                     self.on_candidate_considered(base)
                 catalogue.prepare(base)
 
-        return super()._file_rejected(base)
+        return super()._base_rejected(base)
 
     @override
     def get_dependencies(

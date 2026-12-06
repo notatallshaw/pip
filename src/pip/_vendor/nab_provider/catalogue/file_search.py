@@ -843,7 +843,17 @@ class FileSearchProvider(
 
     def _file_rejected(self, candidate: CandidateType) -> bool:
         """Check for a definitive metadata refusal."""
-        return self.catalogue.facts.get(candidate, candidate) is None
+        catalogue = self.catalogue
+        if catalogue.facts.get(candidate, candidate) is None:
+            return True
+
+        return candidate.base != candidate.package and self._base_rejected(
+            catalogue.base_candidate(candidate)
+        )
+
+    def _base_rejected(self, base: CandidateType) -> bool:
+        """Reuse a definitive refusal of the extra's exact base."""
+        return self.catalogue.facts.get(base, base) is None
 
     def _ordered_candidates(
         self,
