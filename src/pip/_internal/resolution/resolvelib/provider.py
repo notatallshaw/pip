@@ -222,12 +222,10 @@ class PipProvider(_ProviderBase):
             # Go through the information and for each requirement,
             # check if it's explicit (e.g., a direct link) and get the
             # InstallRequirement (the second element) from get_candidate_lookup()
-            directs, ireqs = zip(
-                *(
-                    (isinstance(r, ExplicitRequirement), r.get_candidate_lookup()[1])
-                    for r, _ in information[identifier]
-                )
-            )
+            directs, ireqs = zip(*(
+                (isinstance(r, ExplicitRequirement), r.get_candidate_lookup()[1])
+                for r, _ in information[identifier]
+            ))
             direct = any(directs)
 
         operators: list[tuple[str, str]] = [

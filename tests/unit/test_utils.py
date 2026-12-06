@@ -423,16 +423,13 @@ class TestHashes:
         """
         file = tmpdir / "to_hash"
         file.write_text("hello")
-        hashes = Hashes(
-            {
-                "sha256": [
-                    "2cf24dba5fb0a30e26e83b2ac5b9e29e"
-                    "1b161e5c1fa7425e73043362938b9824"
-                ],
-                "sha224": ["wrongwrong"],
-                "md5": ["5d41402abc4b2a76b9719d911017c592"],
-            }
-        )
+        hashes = Hashes({
+            "sha256": [
+                "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+            ],
+            "sha224": ["wrongwrong"],
+            "md5": ["5d41402abc4b2a76b9719d911017c592"],
+        })
         hashes.check_against_path(os.fspath(file))
 
     def test_failure(self) -> None:

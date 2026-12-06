@@ -115,14 +115,12 @@ def test_order_tracking_only_final() -> None:
 def test_order_tracking_mixed() -> None:
     """Test that order is tracked when mixing --all-releases and --only-final."""
     cmd = SimpleCommand()
-    cmd.main(
-        [
-            "fake",
-            "--all-releases=pkg1",
-            "--only-final=pkg2",
-            "--all-releases=pkg3",
-        ]
-    )
+    cmd.main([
+        "fake",
+        "--all-releases=pkg1",
+        "--only-final=pkg2",
+        "--all-releases=pkg3",
+    ])
 
     ordered_args = cmd.options.release_control.get_ordered_args()
     assert ordered_args == [
@@ -160,14 +158,12 @@ def test_order_tracking_critical_case() -> None:
 def test_order_tracking_none_reset() -> None:
     """Test that :none: is tracked in order."""
     cmd = SimpleCommand()
-    cmd.main(
-        [
-            "fake",
-            "--all-releases=:all:",
-            "--all-releases=:none:",
-            "--all-releases=pkg1",
-        ]
-    )
+    cmd.main([
+        "fake",
+        "--all-releases=:all:",
+        "--all-releases=:none:",
+        "--all-releases=pkg1",
+    ])
 
     ordered_args = cmd.options.release_control.get_ordered_args()
     assert ordered_args == [

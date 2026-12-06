@@ -603,9 +603,12 @@ def test_subversion__get_url_rev_options() -> None:
     url, rev_options = Subversion().get_url_rev_options(hidden_url)
     assert url == hide_url("https://svn.example.com/MyProject")
     assert rev_options.rev == "v1.0"
-    assert rev_options.extra_args == (
-        ["--username", "user", "--password", hide_value("pass")]
-    )
+    assert rev_options.extra_args == [
+        "--username",
+        "user",
+        "--password",
+        hide_value("pass"),
+    ]
 
 
 def test_get_git_version() -> None:
@@ -802,60 +805,50 @@ class TestBazaarArgs(_TestVcsArgs):
 
     def test_fetch_new(self) -> None:
         self.svn.fetch_new(self.dest, hide_url(self.url), self.rev_options, verbosity=1)
-        self.assert_call_args(
-            [
-                "bzr",
-                "checkout",
-                "--lightweight",
-                hide_url("bzr+http://username:password@bzr.example.com/"),
-                self.dest,
-            ]
-        )
+        self.assert_call_args([
+            "bzr",
+            "checkout",
+            "--lightweight",
+            hide_url("bzr+http://username:password@bzr.example.com/"),
+            self.dest,
+        ])
 
     def test_fetch_new_quiet(self) -> None:
         self.svn.fetch_new(self.dest, hide_url(self.url), self.rev_options, verbosity=0)
-        self.assert_call_args(
-            [
-                "bzr",
-                "checkout",
-                "--lightweight",
-                "--quiet",
-                hide_url("bzr+http://username:password@bzr.example.com/"),
-                self.dest,
-            ]
-        )
+        self.assert_call_args([
+            "bzr",
+            "checkout",
+            "--lightweight",
+            "--quiet",
+            hide_url("bzr+http://username:password@bzr.example.com/"),
+            self.dest,
+        ])
 
     def test_fetch_new_very_verbose(self) -> None:
         self.svn.fetch_new(self.dest, hide_url(self.url), self.rev_options, verbosity=2)
-        self.assert_call_args(
-            [
-                "bzr",
-                "checkout",
-                "--lightweight",
-                "-vv",
-                hide_url("bzr+http://username:password@bzr.example.com/"),
-                self.dest,
-            ]
-        )
+        self.assert_call_args([
+            "bzr",
+            "checkout",
+            "--lightweight",
+            "-vv",
+            hide_url("bzr+http://username:password@bzr.example.com/"),
+            self.dest,
+        ])
 
     def test_update(self) -> None:
         self.svn.update(self.dest, hide_url(self.url), self.rev_options, verbosity=1)
-        self.assert_call_args(
-            [
-                "bzr",
-                "update",
-            ]
-        )
+        self.assert_call_args([
+            "bzr",
+            "update",
+        ])
 
     def test_update_quiet(self) -> None:
         self.svn.update(self.dest, hide_url(self.url), self.rev_options, verbosity=0)
-        self.assert_call_args(
-            [
-                "bzr",
-                "update",
-                "-q",
-            ]
-        )
+        self.assert_call_args([
+            "bzr",
+            "update",
+            "-q",
+        ])
 
 
 class TestGitArgs(_TestVcsArgs):
@@ -1209,112 +1202,96 @@ class TestSubversionArgs(_TestVcsArgs):
 
     def test_obtain(self) -> None:
         self.svn.obtain(self.dest, hide_url(self.url), verbosity=1)
-        self.assert_call_args(
-            [
-                "svn",
-                "checkout",
-                "--non-interactive",
-                "--username",
-                "username",
-                "--password",
-                hide_value("password"),
-                hide_url("http://svn.example.com/"),
-                self.dest,
-            ]
-        )
+        self.assert_call_args([
+            "svn",
+            "checkout",
+            "--non-interactive",
+            "--username",
+            "username",
+            "--password",
+            hide_value("password"),
+            hide_url("http://svn.example.com/"),
+            self.dest,
+        ])
 
     def test_obtain_quiet(self) -> None:
         self.svn.obtain(self.dest, hide_url(self.url), verbosity=0)
-        self.assert_call_args(
-            [
-                "svn",
-                "checkout",
-                "--quiet",
-                "--non-interactive",
-                "--username",
-                "username",
-                "--password",
-                hide_value("password"),
-                hide_url("http://svn.example.com/"),
-                self.dest,
-            ]
-        )
+        self.assert_call_args([
+            "svn",
+            "checkout",
+            "--quiet",
+            "--non-interactive",
+            "--username",
+            "username",
+            "--password",
+            hide_value("password"),
+            hide_url("http://svn.example.com/"),
+            self.dest,
+        ])
 
     def test_fetch_new(self) -> None:
         self.svn.fetch_new(self.dest, hide_url(self.url), self.rev_options, verbosity=1)
-        self.assert_call_args(
-            [
-                "svn",
-                "checkout",
-                "--non-interactive",
-                hide_url("svn+http://username:password@svn.example.com/"),
-                self.dest,
-            ]
-        )
+        self.assert_call_args([
+            "svn",
+            "checkout",
+            "--non-interactive",
+            hide_url("svn+http://username:password@svn.example.com/"),
+            self.dest,
+        ])
 
     def test_fetch_new_quiet(self) -> None:
         self.svn.fetch_new(self.dest, hide_url(self.url), self.rev_options, verbosity=0)
-        self.assert_call_args(
-            [
-                "svn",
-                "checkout",
-                "--quiet",
-                "--non-interactive",
-                hide_url("svn+http://username:password@svn.example.com/"),
-                self.dest,
-            ]
-        )
+        self.assert_call_args([
+            "svn",
+            "checkout",
+            "--quiet",
+            "--non-interactive",
+            hide_url("svn+http://username:password@svn.example.com/"),
+            self.dest,
+        ])
 
     def test_fetch_new_revision(self) -> None:
         rev_options = RevOptions(Subversion, "123")
         self.svn.fetch_new(self.dest, hide_url(self.url), rev_options, verbosity=1)
-        self.assert_call_args(
-            [
-                "svn",
-                "checkout",
-                "--non-interactive",
-                "-r",
-                "123",
-                hide_url("svn+http://username:password@svn.example.com/"),
-                self.dest,
-            ]
-        )
+        self.assert_call_args([
+            "svn",
+            "checkout",
+            "--non-interactive",
+            "-r",
+            "123",
+            hide_url("svn+http://username:password@svn.example.com/"),
+            self.dest,
+        ])
 
     def test_fetch_new_revision_quiet(self) -> None:
         rev_options = RevOptions(Subversion, "123")
         self.svn.fetch_new(self.dest, hide_url(self.url), rev_options, verbosity=0)
-        self.assert_call_args(
-            [
-                "svn",
-                "checkout",
-                "--quiet",
-                "--non-interactive",
-                "-r",
-                "123",
-                hide_url("svn+http://username:password@svn.example.com/"),
-                self.dest,
-            ]
-        )
+        self.assert_call_args([
+            "svn",
+            "checkout",
+            "--quiet",
+            "--non-interactive",
+            "-r",
+            "123",
+            hide_url("svn+http://username:password@svn.example.com/"),
+            self.dest,
+        ])
 
     def test_switch(self) -> None:
         self.svn.switch(self.dest, hide_url(self.url), self.rev_options)
-        self.assert_call_args(
-            [
-                "svn",
-                "switch",
-                "--non-interactive",
-                hide_url("svn+http://username:password@svn.example.com/"),
-                self.dest,
-            ]
-        )
+        self.assert_call_args([
+            "svn",
+            "switch",
+            "--non-interactive",
+            hide_url("svn+http://username:password@svn.example.com/"),
+            self.dest,
+        ])
 
     def test_update(self) -> None:
         self.svn.update(self.dest, hide_url(self.url), self.rev_options)
-        self.assert_call_args(
-            [
-                "svn",
-                "update",
-                "--non-interactive",
-                self.dest,
-            ]
-        )
+        self.assert_call_args([
+            "svn",
+            "update",
+            "--non-interactive",
+            self.dest,
+        ])

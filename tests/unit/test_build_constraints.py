@@ -33,18 +33,16 @@ def test_build_constraints_use_command_session(cert_factory: Callable[[], str]) 
     with make_mock_server(ssl_context=context) as server:
         constraint_url = f"https://localhost:{server.port}/build.txt"
         server.mock.side_effect = [text_html_response("setuptools==1\n")]
-        options, _ = command.parse_args(
-            [
-                "--build-constraint",
-                constraint_url,
-                "--cert",
-                cert_path,
-                "--proxy",
-                "",
-                "--retries",
-                "0",
-            ]
-        )
+        options, _ = command.parse_args([
+            "--build-constraint",
+            constraint_url,
+            "--cert",
+            cert_path,
+            "--proxy",
+            "",
+            "--retries",
+            "0",
+        ])
 
         with command.main_context(), server_running(server):
             command.check_build_constraints(options)
@@ -55,13 +53,11 @@ def test_build_constraints_use_command_session(cert_factory: Callable[[], str]) 
 def test_build_constraints_require_build_isolation() -> None:
     command = create_command("download")
     assert isinstance(command, RequirementCommand)
-    options, _ = command.parse_args(
-        [
-            "--build-constraint",
-            "https://constraints.example/build.txt",
-            "--no-build-isolation",
-        ]
-    )
+    options, _ = command.parse_args([
+        "--build-constraint",
+        "https://constraints.example/build.txt",
+        "--no-build-isolation",
+    ])
 
     with pytest.raises(
         CommandError,

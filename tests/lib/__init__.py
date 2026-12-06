@@ -1271,7 +1271,8 @@ def create_basic_sdist_for_package(
     setup_py_prelude: str = "",
 ) -> pathlib.Path:
     files = {
-        "setup.py": textwrap.dedent("""\
+        "setup.py": (
+            textwrap.dedent("""\
             import sys
             from setuptools import find_packages, setup
 
@@ -1285,11 +1286,12 @@ def create_basic_sdist_for_package(
             setup(name={name!r}, version={version!r},
                 install_requires={depends!r})
         """).format(
-            name=name,
-            version=version,
-            depends=depends or [],
-            setup_py_prelude=setup_py_prelude,
-            fails_build=fails_build,
+                name=name,
+                version=version,
+                depends=depends or [],
+                setup_py_prelude=setup_py_prelude,
+                fails_build=fails_build,
+            )
         ),
     }
 

@@ -59,11 +59,9 @@ def test_refresh_package_sends_cache_control_header(
     """
     server = make_mock_server()
     server.mock.side_effect = [
-        package_page(
-            {
-                "simple-3.0.tar.gz": "/files/simple-3.0.tar.gz",
-            }
-        ),
+        package_page({
+            "simple-3.0.tar.gz": "/files/simple-3.0.tar.gz",
+        }),
         file_response(data.packages / "simple-3.0.tar.gz"),
     ]
     url = f"http://{server.host}:{server.port}/simple/"
@@ -94,13 +92,11 @@ def test_refresh_package_per_package(
     server.mock.side_effect = [
         package_page({"simple-3.0.tar.gz": "/files/simple-3.0.tar.gz"}),
         file_response(data.packages / "simple-3.0.tar.gz"),
-        package_page(
-            {
-                "simplewheel-2.0-py2.py3-none-any.whl": (
-                    "/files/simplewheel-2.0-py2.py3-none-any.whl"
-                )
-            }
-        ),
+        package_page({
+            "simplewheel-2.0-py2.py3-none-any.whl": (
+                "/files/simplewheel-2.0-py2.py3-none-any.whl"
+            )
+        }),
         file_response(data.packages / "simplewheel-2.0-py2.py3-none-any.whl"),
     ]
     url = f"http://{server.host}:{server.port}/simple/"
@@ -1215,8 +1211,7 @@ def test_hashed_install_failure_later_flag(
         "tracefront==0.1 --hash=sha256:somehash\n"
         "https://files.pythonhosted.org/packages/source/m/more-itertools/"
         "more-itertools-1.0.tar.gz#md5=b21850c3cfa7efbb70fd662ab5413bdd\n"
-        "https://files.pythonhosted.org/"
-        "packages/source/p/peep/peep-3.1.1.tar.gz\n",
+        "https://files.pythonhosted.org/packages/source/p/peep/peep-3.1.1.tar.gz\n",
         tmpdir,
     ) as reqs_file:
         result = script.pip("install", "-r", reqs_file.resolve(), expect_error=True)
@@ -2766,11 +2761,9 @@ def test_install_sends_client_cert(
 
     server = make_mock_server(ssl_context=ctx)
     server.mock.side_effect = [
-        package_page(
-            {
-                "simple-3.0.tar.gz": "/files/simple-3.0.tar.gz",
-            }
-        ),
+        package_page({
+            "simple-3.0.tar.gz": "/files/simple-3.0.tar.gz",
+        }),
         file_response(data.packages / "simple-3.0.tar.gz"),
     ]
 
@@ -3247,9 +3240,10 @@ def test_blocked_upgrade_restores_original_distribution(
     installed = script.site_packages_path
     assert result.returncode == ERROR
     assert (installed / "recoveryprobe/__init__.py").read_text() == "value = 'before'\n"
-    assert {path.name for path in installed.glob("recoveryprobe-*.dist-info")} == {
-        f"recoveryprobe-{old_version}.dist-info"
-    }
+    assert (
+        {path.name for path in installed.glob("recoveryprobe-*.dist-info")}
+        == {f"recoveryprobe-{old_version}.dist-info"}
+    )
     assert not (installed / "replacement_only.py").exists()
     script_suffix = ".exe" if sys.platform == "win32" else ""
     assert (script.bin_path / f"original{script_suffix}").exists()

@@ -158,13 +158,11 @@ class SimpleWheelCache(Cache):
             if not wheel.supported(supported_tags_set):
                 # Built for a different python/arch/etc
                 continue
-            candidates.append(
-                (
-                    wheel.support_index_min(supported_tags),
-                    wheel_name,
-                    wheel_dir,
-                )
-            )
+            candidates.append((
+                wheel.support_index_min(supported_tags),
+                wheel_name,
+                wheel_dir,
+            ))
 
         if not candidates:
             return link

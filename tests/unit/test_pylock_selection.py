@@ -184,9 +184,10 @@ def test_select_pylock_default_group_can_also_be_public(tmp_path: Path) -> None:
             )
         )
 
-    assert [(package.name, str(package.version)) for package, _ in selected] == [
-        ("package", "1")
-    ]
+    assert (
+        [(package.name, str(package.version)) for package, _ in selected]
+        == [("package", "1")]
+    )
 
 
 def get_requirements(arguments: list[str]) -> list[InstallRequirement]:
@@ -460,9 +461,10 @@ def test_requirements_brackets_preserve_literal_filename(tmp_path: Path) -> None
 
     requirements = get_requirements(["-r", str(requirements_path)])
 
-    assert [str(requirement.req) for requirement in requirements] == [
-        "ordinary-dependency==1"
-    ]
+    assert (
+        [str(requirement.req) for requirement in requirements]
+        == ["ordinary-dependency==1"]
+    )
 
 
 @pytest.mark.parametrize(
