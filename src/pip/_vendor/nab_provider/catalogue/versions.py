@@ -183,7 +183,7 @@ class VersionCandidateCatalogue(ABC, Generic[CandidateType, CandidateDataType]):
         return None
 
     def allows_metadata_lookahead(self, candidate: CandidateType) -> bool:
-        """Whether release lookahead may prepare metadata before a decision."""
+        """Whether lookahead may prepare metadata before a decision."""
         del candidate
         return True
 

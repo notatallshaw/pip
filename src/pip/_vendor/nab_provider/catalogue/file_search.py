@@ -547,7 +547,7 @@ class FileSearchProvider(
         ):
             return Range[int].empty()
 
-        return Range[int].singleton(self.identify(candidate))
+        return self._token_ranges.singleton(self.identify(candidate))
 
     def receive_decision_scan_hint(
         self,
@@ -813,10 +813,7 @@ class FileSearchProvider(
             ):
                 return None
 
-            if (
-                candidate in self.catalogue.facts
-                and self.catalogue.facts[candidate] is None
-            ):
+            if self._file_rejected(candidate):
                 self._reject_candidates(package, [token])
                 return None
 
@@ -835,10 +832,7 @@ class FileSearchProvider(
             token = self.identify(candidate)
             if token not in version_range:
                 continue
-            if (
-                candidate in self.catalogue.facts
-                and self.catalogue.facts[candidate] is None
-            ):
+            if self._file_rejected(candidate):
                 rejected.append(token)
                 continue
             chosen = token
@@ -846,6 +840,10 @@ class FileSearchProvider(
         if rejected:
             self._reject_candidates(package, rejected)
         return chosen
+
+    def _file_rejected(self, candidate: CandidateType) -> bool:
+        """Check for a definitive metadata refusal."""
+        return self.catalogue.facts.get(candidate, candidate) is None
 
     def _ordered_candidates(
         self,
@@ -1009,9 +1007,9 @@ class FileSearchProvider(
             if base != package:
                 # The extra must bind to the same version text and yanked files.
                 underlying = catalogue.base_candidate(candidate)
-                token = self.identify(underlying)
-                self._register_exact((package, version), underlying, token)
-                result[base] = self._token_ranges.singleton(token)
+                result[base] = self._encode_exact_dependency(
+                    (package, version), underlying, catalogue.full_range()
+                )
             return result
         if isinstance(package, YankAdmissionKey):
             support = next(s for s, v in self.proofs[package].items() if v == version)

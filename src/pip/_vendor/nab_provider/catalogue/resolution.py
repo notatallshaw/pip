@@ -315,6 +315,31 @@ class _LiveProvider(
         return super().eligible(candidate)
 
     @override
+    def _file_rejected(self, candidate: CandidateType) -> bool:
+        """Check an extra's base for refusal using the catalogue's lookahead policy."""
+        if super()._file_rejected(candidate):
+            return True
+        if candidate.base == candidate.package or candidate.yanked:
+            return False
+
+        catalogue = self.catalogue
+        base = catalogue.base_candidate(candidate)
+        # An extra can introduce its base before the solver has a base decision.
+        # A refused base rules out this extra without adding it to the trail.
+        if (
+            base not in catalogue.facts
+            and base.package not in self.positive
+            and catalogue.allows_metadata_lookahead(base)
+        ):
+            constraint = self.constraints.get(base.package, catalogue.full_range())
+            if catalogue.range_contains(base, constraint):
+                if self.on_candidate_considered is not None:
+                    self.on_candidate_considered(base)
+                catalogue.prepare(base)
+
+        return super()._file_rejected(base)
+
+    @override
     def get_dependencies(
         self, package: FileSearchKey, version: int
     ) -> dict[FileSearchKey, Range[int]]:

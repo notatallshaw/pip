@@ -1009,7 +1009,7 @@ diff --git a/src/pip/_vendor/nab_provider/catalogue/file_search.py b/src/pip/_ve
 new file mode 100644
 --- /dev/null
 +++ b/src/pip/_vendor/nab_provider/catalogue/file_search.py
-@@ -0,0 +1,1382 @@
+@@ -0,0 +1,1380 @@
 +"""Enforce grounded candidate admission using shared PubGrub proxy packages."""
 +
 +from __future__ import annotations
@@ -1559,7 +1559,7 @@ new file mode 100644
 +        ):
 +            return Range[int].empty()
 +
-+        return Range[int].singleton(self.identify(candidate))
++        return self._token_ranges.singleton(self.identify(candidate))
 +
 +    def receive_decision_scan_hint(
 +        self,
@@ -1825,10 +1825,7 @@ new file mode 100644
 +            ):
 +                return None
 +
-+            if (
-+                candidate in self.catalogue.facts
-+                and self.catalogue.facts[candidate] is None
-+            ):
++            if self._file_rejected(candidate):
 +                self._reject_candidates(package, [token])
 +                return None
 +
@@ -1847,10 +1844,7 @@ new file mode 100644
 +            token = self.identify(candidate)
 +            if token not in version_range:
 +                continue
-+            if (
-+                candidate in self.catalogue.facts
-+                and self.catalogue.facts[candidate] is None
-+            ):
++            if self._file_rejected(candidate):
 +                rejected.append(token)
 +                continue
 +            chosen = token
@@ -1858,6 +1852,10 @@ new file mode 100644
 +        if rejected:
 +            self._reject_candidates(package, rejected)
 +        return chosen
++
++    def _file_rejected(self, candidate: CandidateType) -> bool:
++        """Check for a definitive metadata refusal."""
++        return self.catalogue.facts.get(candidate, candidate) is None
 +
 +    def _ordered_candidates(
 +        self,
@@ -2021,9 +2019,9 @@ new file mode 100644
 +            if base != package:
 +                # The extra must bind to the same version text and yanked files.
 +                underlying = catalogue.base_candidate(candidate)
-+                token = self.identify(underlying)
-+                self._register_exact((package, version), underlying, token)
-+                result[base] = self._token_ranges.singleton(token)
++                result[base] = self._encode_exact_dependency(
++                    (package, version), underlying, catalogue.full_range()
++                )
 +            return result
 +        if isinstance(package, YankAdmissionKey):
 +            support = next(s for s, v in self.proofs[package].items() if v == version)
@@ -3377,7 +3375,7 @@ diff --git a/src/pip/_vendor/nab_provider/catalogue/resolution.py b/src/pip/_ven
 new file mode 100644
 --- /dev/null
 +++ b/src/pip/_vendor/nab_provider/catalogue/resolution.py
-@@ -0,0 +1,487 @@
+@@ -0,0 +1,512 @@
 +"""Resolve prepared catalogues and return their selected dependency graph."""
 +
 +from __future__ import annotations
@@ -3693,6 +3691,31 @@ new file mode 100644
 +                raise _NeedsYankAdmissionError
 +            return False
 +        return super().eligible(candidate)
++
++    @override
++    def _file_rejected(self, candidate: CandidateType) -> bool:
++        """Check an extra's base for refusal using the catalogue's lookahead policy."""
++        if super()._file_rejected(candidate):
++            return True
++        if candidate.base == candidate.package or candidate.yanked:
++            return False
++
++        catalogue = self.catalogue
++        base = catalogue.base_candidate(candidate)
++        # An extra can introduce its base before the solver has a base decision.
++        # A refused base rules out this extra without adding it to the trail.
++        if (
++            base not in catalogue.facts
++            and base.package not in self.positive
++            and catalogue.allows_metadata_lookahead(base)
++        ):
++            constraint = self.constraints.get(base.package, catalogue.full_range())
++            if catalogue.range_contains(base, constraint):
++                if self.on_candidate_considered is not None:
++                    self.on_candidate_considered(base)
++                catalogue.prepare(base)
++
++        return super()._file_rejected(base)
 +
 +    @override
 +    def get_dependencies(
@@ -4055,7 +4078,7 @@ new file mode 100644
 +        return None
 +
 +    def allows_metadata_lookahead(self, candidate: CandidateType) -> bool:
-+        """Whether release lookahead may prepare metadata before a decision."""
++        """Whether lookahead may prepare metadata before a decision."""
 +        del candidate
 +        return True
 +
