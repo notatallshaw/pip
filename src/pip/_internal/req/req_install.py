@@ -57,6 +57,9 @@ from pip._internal.vcs import vcs
 
 logger = logging.getLogger(__name__)
 
+# Limit the length of a requirement chain in logs and errors.
+_MAX_PROVENANCE_REQUIREMENTS = 1024
+
 
 class InstallRequirement:
     """
@@ -337,11 +340,18 @@ class InstallRequirement:
         return Hashes(good_hashes)
 
     def from_path(self) -> str | None:
-        """Format the requirement chain back to its origin."""
-        parts = []
+        """Show which requirements led pip to this one.
+
+        Follow ``comes_from`` back toward the original input. End a truncated
+        chain with an ellipsis.
+        """
+        parts: list[str] = []
         origin: str | InstallRequirement | None = self
         while origin is not None and not isinstance(origin, str):
             if origin.req is None:
+                break
+            if len(parts) == _MAX_PROVENANCE_REQUIREMENTS:
+                parts.append("...")
                 break
 
             parts.append(str(origin.req))

@@ -47,6 +47,9 @@ from pip._internal.utils.packaging import get_requirement
 logger = logging.getLogger(__name__)
 _IS_CPYTHON = sys.implementation.name == "cpython"
 
+# Cap the search by counting edges, including those between installed packages.
+_MAX_ORDER_EDGE_VISITS = 100_000
+
 DependencyGraph = dict[str | None, set[str | None]]
 
 
@@ -302,48 +305,65 @@ class Resolver(BaseResolver):
 def get_topological_weights(
     graph: DependencyGraph, requirement_keys: set[str]
 ) -> dict[str, int]:
-    """Weight installation keys by leaf layer, then recorded path depths.
+    """Give higher weights to packages that should be installed first.
 
-    Prune leaves in place; each layer uses the graph's current non-root node count.
+    Remove packages with no remaining dependencies from the graph in place,
+    one layer at a time. Earlier layers receive higher weights.
 
-    The remaining graph uses the largest recorded depth from the None root.
-    Each path excludes repeated nodes.
-
-    Stop traversing installation keys after five recorded depths.
-    Other nodes have no recorded-depth limit.
+    Prefer the longest path found to each remaining installation key. When
+    the search reaches its edge limit, use the order in which a single
+    depth-first walk finishes the remaining packages.
     """
-    weights: dict[str, list[int]] = {}
-    # Prune whole layers before walking the part of the graph that contains cycles.
-    while leaves := {
-        key for key, children in graph.items() if key is not None and not children
-    }:
+    weights: dict[str, int] = {}
+    parents: defaultdict[str | None, set[str | None]] = defaultdict(set)
+    leaves: set[str] = set()
+    for node, children in graph.items():
+        if node is not None and not children:
+            leaves.add(node)
+        for child in children:
+            parents[child].add(node)
+
+    while leaves:
         weight = len(graph) - 1
+        next_leaves: set[str] = set()
         for leaf in leaves:
             if leaf in requirement_keys:
-                weights[leaf] = [weight]
+                weights[leaf] = weight
             del graph[leaf]
 
-        for children in graph.values():
-            children.difference_update(leaves)
+            # Only parents of removed packages can lose their last dependency.
+            for parent in parents.pop(leaf, ()):
+                children = graph[parent]
+                children.remove(leaf)
+                if parent is not None and not children:
+                    next_leaves.add(parent)
+        leaves = next_leaves
 
     remaining = requirement_keys - weights.keys()
     if not remaining:
-        return {name: depths[0] for name, depths in weights.items()}
+        return weights
 
     # Paths through installed packages matter only if they reach an unweighted
     # installation key. Dense cycles elsewhere have no effect on ordering.
-    relevant = _paths_to_requirements(graph, remaining)
+    relevant = _paths_to_requirements(parents, remaining)
 
     # Keep one iterator per active path node so long cycles need no recursion.
+    depths: dict[str, list[int]] = {}
+    remaining_edges = _MAX_ORDER_EDGE_VISITS
     path: set[str | None] = {None}
     stack: list[tuple[str | None, Iterator[str | None]]] = [(None, iter(graph[None]))]
     while stack:
         node, remaining_children = stack[-1]
         for child in remaining_children:
+            remaining_edges -= 1
+            if remaining_edges == 0:
+                # Partial depth scores cover only the paths seen so far.
+                return weights | _finish_order_weights(graph, remaining, relevant)
+
             if (
                 child not in relevant
                 or child in path
-                or (child is not None and len(weights.get(child, ())) >= 5)
+                or (child is not None and len(depths.get(child, ())) >= 5)
             ):
                 continue
 
@@ -353,21 +373,16 @@ def get_topological_weights(
         else:
             stack.pop()
             path.remove(node)
-            if node is not None and node in requirement_keys:
-                weights.setdefault(node, []).append(len(path))
+            if node is not None and node in remaining:
+                depths.setdefault(node, []).append(len(path))
 
-    return {node: max(wgts) for (node, wgts) in weights.items()}
+    return weights | {node: max(lengths) for node, lengths in depths.items()}
 
 
 def _paths_to_requirements(
-    graph: DependencyGraph, requirements: set[str]
+    parents: defaultdict[str | None, set[str | None]], requirements: set[str]
 ) -> set[str | None]:
     """Find nodes on a path to any remaining installation key."""
-    parents: dict[str | None, set[str | None]] = defaultdict(set)
-    for parent, children in graph.items():
-        for child in children:
-            parents[child].add(parent)
-
     relevant: set[str | None] = set(requirements)
     pending: list[str | None] = list(requirements)
     while pending:
@@ -375,6 +390,39 @@ def _paths_to_requirements(
         relevant.update(new_parents)
         pending.extend(new_parents)
     return relevant
+
+
+def _finish_order_weights(
+    graph: DependencyGraph,
+    requirements: set[str],
+    relevant: set[str | None],
+) -> dict[str, int]:
+    """Rank each package after visiting its dependencies once.
+
+    An edge back to a package on the stack closes a cycle. Skip that edge.
+    Edges between distinct cycles still put dependencies before dependents.
+    """
+    weights: dict[str, int] = {}
+    # Leaves already removed have higher weights than any node left here.
+    weight = len(graph) - 1
+    visited: set[str | None] = {None}
+    stack: list[tuple[str | None, Iterator[str | None]]] = [(None, iter(graph[None]))]
+    while stack:
+        node, remaining_children = stack[-1]
+        for child in remaining_children:
+            if child not in relevant or child in visited:
+                continue
+
+            visited.add(child)
+            stack.append((child, iter(graph[child])))
+            break
+        else:
+            stack.pop()
+            if node is not None and node in requirements:
+                weights[node] = weight
+                weight -= 1
+
+    return weights
 
 
 def _req_set_item_sorter(

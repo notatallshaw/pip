@@ -12,6 +12,7 @@ from pip._internal.index.package_finder import PackageFinder
 from pip._internal.operations.prepare import RequirementPreparer
 from pip._internal.req.constructors import install_req_from_line
 from pip._internal.req.req_set import RequirementSet
+from pip._internal.resolution.nab import resolver as resolver_module
 from pip._internal.resolution.nab.resolver import (
     DependencyGraph,
     Resolver,
@@ -337,3 +338,27 @@ def test_topological_weights_skips_cycles_unrelated_to_installation() -> None:
 
     assert weights == {"new": 2}
     assert graph.expanded == {None, "installed", "new"}
+
+
+def test_topological_weights_uses_dependency_order_after_the_edge_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(resolver_module, "_MAX_ORDER_EDGE_VISITS", 1)
+    graph = _make_graph(
+        [
+            (None, "app"),
+            ("app", "a"),
+            ("a", "b"),
+            ("b", "a"),
+            ("b", "leaf"),
+        ]
+    )
+
+    weights = get_topological_weights(graph, {"app", "a", "b", "leaf"})
+
+    assert sorted(weights, key=weights.__getitem__, reverse=True) == [
+        "leaf",
+        "b",
+        "a",
+        "app",
+    ]
