@@ -12,6 +12,7 @@ from pip._vendor.packaging.version import Version
 from pip._internal.exceptions import (
     FailedToPrepareCandidate,
     HashError,
+    InstallationError,
     InstallationSubprocessError,
     InvalidInstalledPackage,
     MetadataInconsistent,
@@ -68,7 +69,8 @@ def make_install_req_from_link(
     source_link: Link,
 ) -> InstallRequirement:
     """Create a requirement with its original source and selected fetch link."""
-    assert not template.editable, "template is editable"
+    if template.editable:
+        raise InstallationError(f"Expected a non-editable requirement for {link}")
 
     if version is not None and template.req and template.hash_options:
         # When hashes are provided via constraints for an unpinned requirement,
@@ -100,7 +102,9 @@ def make_install_req_from_link(
 def make_install_req_from_editable(
     link: Link, template: InstallRequirement
 ) -> InstallRequirement:
-    assert template.editable, "template not editable"
+    if not template.editable:
+        raise InstallationError(f"Expected an editable requirement for {link}")
+
     if template.name:
         req_string = f"{template.name} @ {link.url}"
     else:
@@ -303,25 +307,27 @@ class LinkCandidate(_InstallRequirementBackedCandidate):
             logger.debug("Using cached wheel link: %s", cache_entry.link)
             link = cache_entry.link
 
+        if link.is_wheel and not link.is_file:
+            wheel = Wheel(link.filename)
+            if name is not None and name != wheel.name:
+                raise InstallationError(
+                    f"Wheel {link.filename} is for {wheel.name}, "
+                    f"but {name} was requested."
+                )
+            if version is not None and version != Version(wheel.version):
+                raise InstallationError(
+                    f"Wheel {link.filename} has version {wheel.version}, but "
+                    f"{version} was requested."
+                )
+
         ireq = make_install_req_from_link(
             link,
             template,
             version=version,
             source_link=source_link,
         )
-        assert ireq.link == link
-        if ireq.link.is_wheel and not ireq.link.is_file:
-            wheel = Wheel(ireq.link.filename)
-            wheel_name = wheel.name
-            assert name == wheel_name, f"{name!r} != {wheel_name!r} for wheel"
-            # Version may not be present for PEP 508 direct URLs
-            if version is not None:
-                actual = Version(wheel.version)
-                assert version == actual, f"{version!r} != {actual!r} for wheel {name}"
 
         if cache_entry is not None:
-            assert ireq.link.is_wheel
-            assert ireq.link.is_file
             if cache_entry.persistent and template.link is template.original_link:
                 ireq.cached_wheel_source_link = source_link
             if cache_entry.origin is not None:
