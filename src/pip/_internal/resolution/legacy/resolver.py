@@ -41,11 +41,7 @@ from pip._internal.req.req_install import (
     check_invalid_constraint_type,
 )
 from pip._internal.req.req_set import RequirementSet
-from pip._internal.resolution.base import (
-    BaseResolver,
-    InstallRequirementProvider,
-    format_yanked_warning,
-)
+from pip._internal.resolution.base import BaseResolver, InstallRequirementProvider
 from pip._internal.utils import compatibility_tags
 from pip._internal.utils.compatibility_tags import get_supported
 from pip._internal.utils.direct_url_helpers import direct_url_from_link
@@ -391,9 +387,16 @@ class Resolver(BaseResolver):
         # Log a warning per PEP 592 if necessary before returning.
         link = best_candidate.link
         if link.is_yanked:
-            logger.warning(
-                format_yanked_warning(best_candidate.name, best_candidate.version, link)
+            reason = link.yanked_reason or "<none given>"
+            msg = (
+                # Mark this as a unicode string to prevent
+                # "UnicodeEncodeError: 'ascii' codec can't encode character"
+                # in Python 2 when the reason contains non-ascii characters.
+                "The candidate selected for download or install is a "
+                f"yanked version: {best_candidate}\n"
+                f"Reason for being yanked: {reason}"
             )
+            logger.warning(msg)
 
         return link
 

@@ -28,7 +28,6 @@ from pip._internal.req.req_set import RequirementSet
 from pip._internal.resolution.base import (
     BaseResolver,
     InstallRequirementProvider,
-    format_yanked_warning,
 )
 from pip._internal.resolution.nab.base import (
     Candidate,
@@ -263,9 +262,11 @@ class Resolver(BaseResolver):
             link = candidate.source_link
             if link and link.is_yanked:
                 logger.warning(
-                    format_yanked_warning(
-                        candidate.project_name, candidate.version, link
-                    )
+                    "Using a yanked file for %s %s (%s): %s",
+                    candidate.project_name,
+                    candidate.version,
+                    link.filename,
+                    link.yanked_reason or "no reason given",
                 )
 
             req_set.add_named_requirement(ireq)
