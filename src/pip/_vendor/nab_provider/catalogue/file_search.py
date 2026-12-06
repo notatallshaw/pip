@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections import deque
+from collections import defaultdict, deque
 from collections.abc import Hashable
 from functools import partial
 from itertools import chain
@@ -75,6 +75,10 @@ class CandidateCatalogue(
     @property
     def unavailable_reason(self) -> str:
         """Describe the latest listing or metadata uncertainty."""
+        ...
+
+    def cached_choices(self, package: str) -> Sequence[CandidateType] | None:
+        """Return a listing if known without asking the installer to read it."""
         ...
 
     def prepare(
@@ -940,7 +944,14 @@ class FileSearchProvider(
                 for name, value in self.decisions.items()
                 if isinstance(name, str)
             }
-            status = self.admission.check(candidate, selected, self.scope)
+            status = self.admission.check(
+                candidate,
+                selected,
+                self.scope,
+                known_live_source=self._can_discover_live_source
+                if self.extend_exact_listings
+                else None,
+            )
             if status is not AdmissionStatus.ALLOWED:
                 self.incomplete |= status is AdmissionStatus.INCOMPLETE
                 if (
@@ -1093,33 +1104,83 @@ class FileSearchProvider(
         ):
             return decisions
 
-        # A project whose files have no dependencies can change its selection
-        # without discovering new files. Drop its metadata decision as well.
-        leaves = {
+        # When the listing and metadata close a branch to further sources, its
+        # real and metadata choices cannot contribute to this absence proof.
+        possible_sources = self._possible_source_branches(
+            name for name in decisions if isinstance(name, str)
+        )
+        independent = {
             token
             for name, token in decisions.items()
-            if isinstance(name, str) and self._is_leaf_listing(name)
+            if isinstance(name, str) and name not in possible_sources
         }
         return [
             name
             for name, token in decisions.items()
-            if (token if isinstance(name, str) else name.candidate) not in leaves
+            if (token if isinstance(name, str) else name.candidate) not in independent
         ]
 
-    def _is_leaf_listing(self, package: str) -> bool:
-        listed = self._ordinary_listings.get(package)
-        if not listed or self.admission.exact_files.get(package):
-            return False
+    def _possible_source_branches(self, packages: Iterable[str]) -> set[str]:
+        """Find decisions that could reach an exact source or unread metadata."""
+        parents: dict[str, set[str]] = defaultdict(set)
+        pending = set(packages)
+        visited: set[str] = set()
+        possible: set[str] = set()
 
-        facts = self.catalogue.facts
-        for candidate in listed:
+        while pending:
+            package = pending.pop()
+            visited.add(package)
+            dependencies = self._closed_branch_dependencies(package)
+            if dependencies is None:
+                possible.add(package)
+                continue
+
+            for child in dependencies:
+                parents[child].add(package)
+                if child not in visited:
+                    pending.add(child)
+
+        # A chosen parent can change which sources its dependency selects.
+        sources = list(possible)
+        while sources:
+            newly_reachable = parents[sources.pop()] - possible
+            possible.update(newly_reachable)
+            sources.extend(newly_reachable)
+        return possible
+
+    def _closed_branch_dependencies(self, package: str) -> set[str] | None:
+        """Find ordinary dependencies when all of a listing's files are known."""
+        catalogue = self.catalogue
+        listing = catalogue.cached_choices(package)
+        if (
+            listing is None
+            or package in catalogue.missing_listings
+            or self.admission.exact_files.get(package)
+        ):
+            return None
+
+        facts = catalogue.facts
+        exact_dependencies = self.admission.exact_dependencies
+        allowed = self._bounded_range(package, catalogue.full_range())
+        children: set[str] = set()
+        for candidate in listing:
+            if not catalogue.range_contains(candidate, allowed):
+                continue
+
             if candidate.base != package or candidate.yanked or candidate not in facts:
-                return False
+                return None
 
             data = facts[candidate]
-            if data is not None and (data.dependencies or data.pins):
-                return False
-        return True
+            if data is None:
+                continue
+            if data.pins or (
+                exact_dependencies is not None and exact_dependencies(candidate)
+            ):
+                return None
+
+            children.update(data.dependencies)
+
+        return children
 
     def _open_failed_domains(self, proof: Incompatibility[FileSearchKey, int]) -> bool:
         """Retry a conflict whose version bounds could admit an unseen exact file."""
@@ -1137,7 +1198,12 @@ class FileSearchProvider(
         self.admission.open_file_domains.update(domains)
         return True
 
-    def _can_discover_files(self, domains: set[str]) -> bool:
+    def _can_discover_live_source(self, package: str) -> bool:
+        return self._can_discover_files({package}, live_only=True)
+
+    def _can_discover_files(
+        self, domains: set[str], *, live_only: bool = False
+    ) -> bool:
         """Check whether an open trail could reach an unlisted file."""
         catalogue = self.catalogue
         full = catalogue.full_range()
@@ -1158,8 +1224,10 @@ class FileSearchProvider(
                 return True
 
             for file, base in self._reachable_files(files, allowed, visited):
-                if self._unlisted_source(file, domains) or self._unlisted_source(
-                    base, domains
+                if any(
+                    (not live_only or not source.yanked)
+                    and self._unlisted_source(source, domains)
+                    for source in (file, base)
                 ):
                     return True
 
@@ -1193,7 +1261,7 @@ class FileSearchProvider(
         if fixed_file is not None:
             return (fixed_file,)
 
-        listed = self._ordinary_listings.get(package)
+        listed = self.catalogue.cached_choices(package)
         if listed is None and self.admission.discover_unseen:
             return None
 
@@ -1246,7 +1314,7 @@ class FileSearchProvider(
         package = file.package
         return (
             package in domains
-            and file not in self._ordinary_listings.get(package, ())
+            and file not in (self.catalogue.cached_choices(package) or ())
             and file not in self.admission.exact_files.get(package, ())
             and self.eligible(file)
             and self.catalogue.range_contains(
@@ -1279,6 +1347,15 @@ class FileSearchProvider(
         except ResolutionTerminatedError:
             raise
         except ResolutionError as exc:
+            # A known source can still give a complete plan when other files
+            # or listings could not be read.
+            if (
+                self.extend_exact_listings
+                and exc.incompatibility is not None
+                and self._open_failed_domains(exc.incompatibility)
+            ):
+                raise CatalogueExpandedError from exc
+
             if (
                 self.incomplete
                 or exc.incompatibility is None
@@ -1291,11 +1368,6 @@ class FileSearchProvider(
                     self.catalogue.unavailable_reason if self.incomplete else str(exc)
                 )
                 raise _incomplete_query(detail) from exc
-
-            if self.extend_exact_listings and self._open_failed_domains(
-                exc.incompatibility
-            ):
-                raise CatalogueExpandedError from exc
 
             raise
         finally:

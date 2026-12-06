@@ -252,6 +252,10 @@ class VersionCandidateCatalogue(ABC, Generic[CandidateType, CandidateDataType]):
             self.candidates[package] = cached
         return cached
 
+    def cached_choices(self, package: str) -> tuple[CandidateType, ...] | None:
+        """Return an existing listing without requesting any new files."""
+        return self.candidates.get(package)
+
     def ordered(
         self, package: str, allowed: VersionRange, /
     ) -> Sequence[CandidateType]:

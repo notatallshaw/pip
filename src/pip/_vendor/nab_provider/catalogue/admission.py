@@ -445,6 +445,8 @@ class YankAdmissionSearch(
         candidate: CandidateType,
         selected: Mapping[str, CandidateType],
         scope: AdmissionScope[CandidateType],
+        *,
+        known_live_source: Callable[[str], bool] | None = None,
     ) -> AdmissionStatus:
         """Request non-yanked alternatives before preparing yanked metadata."""
         if not candidate.yanked:
@@ -457,9 +459,12 @@ class YankAdmissionSearch(
 
         base = candidate.base
         exact_parent = self._has_exact_parent(candidate, parents)
-        if not (
-            exact_parent or self.discover_unseen
-        ) and not self._has_live_alternative(base, allowed):
+        if (
+            not exact_parent
+            and not self.discover_unseen
+            and not self._has_live_alternative(base, allowed)
+            and (known_live_source is None or not known_live_source(base))
+        ):
             # A cached file can survive a failed listing of its alternatives.
             return (
                 AdmissionStatus.INCOMPLETE
