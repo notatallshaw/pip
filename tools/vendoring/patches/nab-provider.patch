@@ -1009,7 +1009,7 @@ diff --git a/src/pip/_vendor/nab_provider/catalogue/file_search.py b/src/pip/_ve
 new file mode 100644
 --- /dev/null
 +++ b/src/pip/_vendor/nab_provider/catalogue/file_search.py
-@@ -0,0 +1,1381 @@
+@@ -0,0 +1,1382 @@
 +"""Enforce grounded candidate admission using shared PubGrub proxy packages."""
 +
 +from __future__ import annotations
@@ -2246,12 +2246,13 @@ new file mode 100644
 +                if file not in facts and self.admission.discover_unseen:
 +                    return True
 +
++                # The extra's identity determines its base before metadata is read.
++                if file.base != name:
++                    pending.append((file.base, full, base))
++
 +                data = facts.get(file)
 +                if data is None:
 +                    continue
-+
-+                if file.base != name:
-+                    pending.append((file.base, full, base))
 +
 +                pending.extend(
 +                    (child, required, None)

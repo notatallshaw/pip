@@ -1234,12 +1234,13 @@ class FileSearchProvider(
                 if file not in facts and self.admission.discover_unseen:
                     return True
 
+                # The extra's identity determines its base before metadata is read.
+                if file.base != name:
+                    pending.append((file.base, full, base))
+
                 data = facts.get(file)
                 if data is None:
                     continue
-
-                if file.base != name:
-                    pending.append((file.base, full, base))
 
                 pending.extend(
                     (child, required, None)
