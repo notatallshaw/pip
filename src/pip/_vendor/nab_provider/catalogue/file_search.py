@@ -265,6 +265,7 @@ class FileSearchProvider(
         self.positive: Mapping[FileSearchKey, RangeProtocol[int]] = {}
         self.pending: list[Incompatibility[FileSearchKey, int]] = []
         self.incomplete = False
+        self._filtered_domains = False
         self.stats = admission.stats
 
         self._metadata_is_admitted = metadata_is_admitted
@@ -446,6 +447,11 @@ class FileSearchProvider(
             if self.eligible(candidate)
         )
         if not self.extend_exact_listings:
+            if listed and not self._filtered_domains:
+                # An ordered subset can change as more metadata becomes known.
+                self._filtered_domains = versions.count_sorted_members(
+                    self.package_tokens.get(package, ()), limit=len(listed)
+                ) != len(listed)
             return versions
 
         self._ordinary_listings[package] = listed
@@ -1120,6 +1126,7 @@ class FileSearchProvider(
             or self._query_is_complete is not None
             or self.resolver_factory is not None
             or live_query.incomplete
+            or live_query._filtered_domains
         ):
             return False
 

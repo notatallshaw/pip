@@ -1009,7 +1009,7 @@ diff --git a/src/pip/_vendor/nab_provider/catalogue/file_search.py b/src/pip/_ve
 new file mode 100644
 --- /dev/null
 +++ b/src/pip/_vendor/nab_provider/catalogue/file_search.py
-@@ -0,0 +1,1439 @@
+@@ -0,0 +1,1446 @@
 +"""Enforce grounded candidate admission using shared PubGrub proxy packages."""
 +
 +from __future__ import annotations
@@ -1277,6 +1277,7 @@ new file mode 100644
 +        self.positive: Mapping[FileSearchKey, RangeProtocol[int]] = {}
 +        self.pending: list[Incompatibility[FileSearchKey, int]] = []
 +        self.incomplete = False
++        self._filtered_domains = False
 +        self.stats = admission.stats
 +
 +        self._metadata_is_admitted = metadata_is_admitted
@@ -1458,6 +1459,11 @@ new file mode 100644
 +            if self.eligible(candidate)
 +        )
 +        if not self.extend_exact_listings:
++            if listed and not self._filtered_domains:
++                # An ordered subset can change as more metadata becomes known.
++                self._filtered_domains = versions.count_sorted_members(
++                    self.package_tokens.get(package, ()), limit=len(listed)
++                ) != len(listed)
 +            return versions
 +
 +        self._ordinary_listings[package] = listed
@@ -2132,6 +2138,7 @@ new file mode 100644
 +            or self._query_is_complete is not None
 +            or self.resolver_factory is not None
 +            or live_query.incomplete
++            or live_query._filtered_domains
 +        ):
 +            return False
 +
