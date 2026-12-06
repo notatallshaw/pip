@@ -43,7 +43,7 @@ new file mode 100644
 +                                   scan_release_batch, LOOKAHEAD_ABORT_THRESHOLD,
 +                                   MAX_FORCE_BACKTRACKS_PER_PACKAGE
 +    nab_candidates.records         CandidateIdentity, Record, HashableRecord,
-+                                   record_fields
++                                   record_fields, replace_record
 +"""
 diff --git a/src/pip/_vendor/nab_provider/catalogue/_compat.py b/src/pip/_vendor/nab_provider/catalogue/_compat.py
 new file mode 100644
@@ -2628,18 +2628,24 @@ diff --git a/src/pip/_vendor/nab_provider/catalogue/records.py b/src/pip/_vendor
 new file mode 100644
 --- /dev/null
 +++ b/src/pip/_vendor/nab_provider/catalogue/records.py
-@@ -0,0 +1,99 @@
+@@ -0,0 +1,131 @@
 +"""Field-based equality and hashing for candidate identities and metadata records."""
 +
 +from __future__ import annotations
 +
 +from collections.abc import Hashable
 +from reprlib import recursive_repr
-+from typing import ClassVar, Protocol
++from typing import ClassVar, Protocol, TypeVar
 +
 +from ._compat import override
 +
-+__all__ = ["CandidateIdentity", "HashableRecord", "Record", "record_fields"]
++__all__ = [
++    "CandidateIdentity",
++    "HashableRecord",
++    "Record",
++    "record_fields",
++    "replace_record",
++]
 +
 +
 +class CandidateIdentity(Hashable, Protocol):
@@ -2722,12 +2728,38 @@ new file mode 100644
 +
 +
 +def record_fields(value: Record | type[Record]) -> tuple[str, ...]:
-+    """Return the data fields declared by a record in constructor order."""
++    """Return the fields a record exposes for inspection."""
 +    return (
 +        value.__match_args__
 +        if value.__record_fields__ is None
 +        else value.__record_fields__
 +    )
++
++
++_RecordType = TypeVar("_RecordType", bound=Record)
++
++
++def replace_record(value: _RecordType, /, **changes: object) -> _RecordType:
++    """Reconstruct a record with changes to its declared constructor arguments."""
++    fields = record_fields(value)
++    init_fields = value.__record_init_fields__
++    if init_fields is None:
++        init_fields = fields
++    else:
++        for name in changes:
++            if name not in init_fields and name in fields:
++                msg = (
++                    f"field {name} is declared with init=False, "
++                    "it cannot be specified with replace()"
++                )
++                raise ValueError(msg)
++
++    # Constructors can take inputs that equality and repr intentionally omit.
++    for name in init_fields:
++        if name not in changes:
++            changes[name] = getattr(value, name)
++
++    return type(value)(**changes)
 diff --git a/src/pip/_vendor/nab_provider/catalogue/release_search.py b/src/pip/_vendor/nab_provider/catalogue/release_search.py
 new file mode 100644
 --- /dev/null
@@ -3979,7 +4011,7 @@ diff --git a/src/pip/_vendor/nab_provider/catalogue/versions.py b/src/pip/_vendo
 new file mode 100644
 --- /dev/null
 +++ b/src/pip/_vendor/nab_provider/catalogue/versions.py
-@@ -0,0 +1,305 @@
+@@ -0,0 +1,310 @@
 +"""PEP 440 candidate identities and exact-pin rules for prepared catalogues."""
 +
 +from __future__ import annotations
@@ -3993,7 +4025,7 @@ new file mode 100644
 +from nab_resolver.errors import ResolutionInvariantError
 +
 +from ._compat import override
-+from .records import CandidateIdentity, HashableRecord, Record
++from .records import CandidateIdentity, HashableRecord, Record, replace_record
 +
 +if TYPE_CHECKING:
 +    from collections.abc import Hashable, Sequence
@@ -4014,7 +4046,8 @@ new file mode 100644
 +class VersionCandidate(HashableRecord, CandidateIdentity):
 +    """A package choice identified by its name, version label and yanked status.
 +
-+    Subclasses retain the ``(package, version, *, yanked)`` constructor.
++    Subclasses with additional constructor inputs declare their names in
++    ``__record_init_fields__`` to preserve them when dropping extras.
 +    """
 +
 +    __record_fields__: ClassVar[tuple[str, ...] | None]
@@ -4156,7 +4189,11 @@ new file mode 100644
 +        if base == candidate.package:
 +            return candidate
 +
-+        return type(candidate)(base, candidate.version, yanked=candidate.yanked)
++        # Keep the direct constructor for candidates with only the default fields.
++        if candidate.__record_init_fields__ is VersionCandidate.__record_init_fields__:
++            return type(candidate)(base, candidate.version, yanked=candidate.yanked)
++
++        return replace_record(candidate, package=base)
 +
 +    def candidate_prereleases(self, package: str) -> bool | None:
 +        """Return the listing prerelease policy, or None for automatic selection."""
