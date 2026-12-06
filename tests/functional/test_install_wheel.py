@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 
 from tests.lib import PipTestEnvironment, TestData, create_basic_wheel_for_package
+from tests.lib.resolver import preparation_count, tracked_install
 from tests.lib.wheel import WheelBuilder, make_wheel
 
 
@@ -857,3 +858,70 @@ def test_wheel_with_unknown_subdir_in_data_dir_has_reasonable_error(
 
     result = script.pip("install", "--no-index", str(wheel_path), expect_error=True)
     assert "simple-0.1.0.data/unknown/hello.txt" in result.stderr
+
+
+@pytest.mark.parametrize("specifier", ["dep==1.0", "dep===1.0"])
+def test_exact_version_text_distinguishes_the_installed_file(
+    script: PipTestEnvironment, specifier: str
+) -> None:
+    installed = create_basic_wheel_for_package(script, "dep", "1")
+    script.pip("install", "--no-index", installed)
+    installed.unlink()
+    create_basic_wheel_for_package(script, "dep", "1.0")
+
+    script.pip_install_local(specifier, find_links=script.scratch_path)
+
+    script.assert_installed(dep="1.0" if "===" in specifier else "1")
+
+
+def test_invalid_metadata_rejects_equivalent_version_text_in_the_same_group(
+    script: PipTestEnvironment,
+) -> None:
+    create_basic_wheel_for_package(script, "dep", "1")
+    rejected = script.scratch_path / "dep-2-2-py3-none-any.whl"
+    make_wheel(
+        name="dep", version="2", metadata_updates={"Requires-Dist": "broken>=?"}
+    ).save_to(rejected)
+    alternative = create_basic_wheel_for_package(script, "dep", "2.0")
+    alternative.rename(script.scratch_path / "dep-2.0-1-py3-none-any.whl")
+
+    result = script.pip_install_local(
+        "-v",
+        "dep",
+        find_links=script.scratch_path,
+        build_isolation=True,
+        allow_stderr_warning=True,
+    )
+
+    assert "Ignoring version 2 of dep since it has invalid metadata" in result.stderr
+    script.assert_installed(dep="1")
+
+
+def test_inconsistent_wheel_is_prepared_once_before_trying_its_sibling(
+    script: PipTestEnvironment,
+) -> None:
+    create_basic_wheel_for_package(script, "pkg", "1")
+    wrong = script.scratch_path / "pkg-1-2-py2.py3-none-any.whl"
+    make_wheel("pkg", "1", metadata_updates={"Version": "9"}).save_to(wrong)
+
+    result = tracked_install(script, "pkg")
+
+    script.assert_installed(pkg="1")
+    assert preparation_count(result.stdout, wrong) == 1
+
+
+def test_named_remote_wheel_with_a_different_project_reports_an_installation_error(
+    script: PipTestEnvironment,
+) -> None:
+    result = script.pip(
+        "install",
+        "--no-index",
+        "other @ https://example.invalid/pkg-1-py3-none-any.whl",
+        expect_error=True,
+    )
+
+    assert result.returncode == 1
+    assert "Wheel pkg-1-py3-none-any.whl is for pkg, but other was requested." in (
+        result.stderr
+    )
+    assert "Traceback" not in result.stderr

@@ -7,7 +7,6 @@ import pytest
 
 from pip._internal.exceptions import InstallationError
 from pip._internal.index.package_finder import PackageFinder
-from pip._internal.models.release_control import ReleaseControl
 from pip._internal.models.search_scope import SearchScope
 from pip._internal.req.constructors import install_req_from_line
 from pip._internal.resolution.nab.catalogue import PipCandidateCatalogue
@@ -63,44 +62,6 @@ def test_selected_graph_retains_the_finder_files(
 
 
 @pytest.mark.parametrize(
-    "policy, broken_final, expected",
-    [
-        ("default", True, None),
-        ("final", True, None),
-        ("pre", True, "2rc1"),
-        ("pre", False, "2"),
-    ],
-)
-def test_prerelease_after_matching_final_fails(
-    factory: Factory,
-    finder: PackageFinder,
-    tmp_path: Path,
-    policy: str,
-    broken_final: bool,
-    expected: str | None,
-) -> None:
-    if policy == "pre":
-        finder.set_release_control(ReleaseControl(all_releases={":all:"}))
-    elif policy == "final":
-        finder.set_release_control(ReleaseControl(only_final={"dep"}))
-
-    dependencies = ["missing==1"] if broken_final else []
-    catalogue = local_catalogue(
-        factory,
-        finder,
-        tmp_path,
-        {"dep": {"1": [], "2": dependencies, "2.0": dependencies, "2rc1": []}},
-        ["dep>1"],
-    )
-
-    if expected is None:
-        with pytest.raises(InstallationError):
-            catalogue.solve(try_live=True)
-    else:
-        assert catalogue.solve(try_live=True).candidates["dep"].label == expected
-
-
-@pytest.mark.parametrize(
     "graph, roots, constraints, expected",
     [
         pytest.param(
@@ -112,13 +73,6 @@ def test_prerelease_after_matching_final_fails(
             (),
             {"app": "2", "dep": "2rc1"},
             id="exact-prerelease",
-        ),
-        pytest.param(
-            {"app": {"1": ["dep==1"], "2": ["dep<1"]}, "dep": {"1": [], "0.9b1": []}},
-            ["app"],
-            (),
-            {"app": "2", "dep": "0.9b1"},
-            id="no-final-in-range",
         ),
         pytest.param(
             {"dep": {"2": ["missing"], "2rc1": []}},

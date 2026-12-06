@@ -4,13 +4,15 @@ from pathlib import Path
 import pytest
 
 from tests.lib import PipTestEnvironment, create_basic_wheel_for_package
+from tests.lib.wheel import make_wheel
 
 
 @pytest.fixture
 def reqs_test_package(tmp_path: Path) -> Path:
     project_path = tmp_path / "pkga"
     project_path.mkdir()
-    project_path.joinpath("pyproject.toml").write_text(textwrap.dedent("""\
+    project_path.joinpath("pyproject.toml").write_text(
+        textwrap.dedent("""\
             [build-system]
             requires = ["setuptools"]
             build-backend = "setuptools.build_meta"
@@ -26,7 +28,8 @@ def reqs_test_package(tmp_path: Path) -> Path:
 
             [dependency-groups]
             dev = ["child==0.1"]
-            """))
+            """)
+    )
     return project_path
 
 
@@ -151,3 +154,33 @@ def test_install_only_deps_incompatible_with_legacy_resolver(
     )
     assert "--use-deprecated legacy-resolver" in result.stderr
     assert "--only-dep" in result.stderr
+
+
+def test_no_deps_can_certify_failure_without_reading_possible_url_dependencies(
+    script: PipTestEnvironment,
+) -> None:
+    index = script.scratch_path / "index"
+    index.mkdir()
+    supplied = create_basic_wheel_for_package(script, "dep", "3")
+    make_wheel(name="dep", version="1").save_to(index / "dep-1-py3-none-any.whl")
+    make_wheel(
+        name="bridge",
+        version="1",
+        metadata_updates={
+            "Metadata-Version": "2.2",
+            "Requires-Dist": f"dep @ {supplied.as_uri()}",
+        },
+    ).save_to(index / "bridge-1-py3-none-any.whl")
+
+    result = script.pip_install_local(
+        "-v",
+        "--no-deps",
+        "dep>=3",
+        "bridge",
+        find_links=index,
+        build_isolation=True,
+        expect_error=True,
+    )
+
+    assert "No matching distribution found for dep>=3" in result.stderr
+    script.assert_not_installed("dep", "bridge")

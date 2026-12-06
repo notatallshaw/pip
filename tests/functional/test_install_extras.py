@@ -259,7 +259,8 @@ def test_install_extra_merging(
     # Check that extra specifications in the extras section are honoured.
     pkga_path = script.scratch_path / "pkga"
     pkga_path.mkdir()
-    pkga_path.joinpath("setup.py").write_text(textwrap.dedent("""
+    pkga_path.joinpath("setup.py").write_text(
+        textwrap.dedent("""
         from setuptools import setup
         setup(name='pkga',
               version='0.1',
@@ -267,7 +268,8 @@ def test_install_extra_merging(
               extras_require={'extra1': ['simple<3'],
                               'extra2': ['simple==1.*']},
         )
-    """))
+    """)
+    )
 
     result = script.pip_install_local(
         f"{pkga_path}{extra_to_install}",
@@ -622,12 +624,28 @@ def test_install_setuptools_extras_inconsistency(
 ) -> None:
     test_project_path = tmp_path.joinpath("test")
     test_project_path.mkdir()
-    test_project_path.joinpath("setup.py").write_text(textwrap.dedent("""
+    test_project_path.joinpath("setup.py").write_text(
+        textwrap.dedent("""
                 from setuptools import setup
                 setup(
                     name='test',
                     version='0.1',
                     extras_require={'extra_underscored': ['packaging']},
                 )
-            """))
+            """)
+    )
     script.pip("install", "--no-build-isolation", "--dry-run", test_project_path)
+
+
+def test_extra_follows_a_base_version_after_backtracking(
+    script: PipTestEnvironment,
+) -> None:
+    create_basic_wheel_for_package(script, "chooser", "2", depends=["dep==1"])
+    create_basic_wheel_for_package(script, "chooser", "1", depends=["dep==2"])
+    create_basic_wheel_for_package(script, "dep", "1", extras={"feature": ["missing"]})
+    create_basic_wheel_for_package(script, "dep", "2", extras={"feature": ["leaf"]})
+    create_basic_wheel_for_package(script, "leaf", "1")
+
+    script.pip_install_local("chooser", "dep[feature]", find_links=script.scratch_path)
+
+    script.assert_installed(chooser="1", dep="2", leaf="1")

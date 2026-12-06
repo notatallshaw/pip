@@ -1,8 +1,13 @@
 import pathlib
 import sys
+import zipfile
+
+import pytest
 
 from tests.lib import (
     PipTestEnvironment,
+    TestData,
+    create_basic_sdist_for_package,
     create_basic_wheel_for_package,
     create_test_package_with_setup,
 )
@@ -193,3 +198,119 @@ def test_new_resolver_no_versions_available_hint(script: PipTestEnvironment) -> 
         "pip found no matching distributions for these projects:\n"
         "    incompatible-dep\n\n" in result.stdout
     ), str(result)
+
+
+def test_conflicting_root_bounds(
+    script: PipTestEnvironment,
+) -> None:
+    result = script.pip("install", "--no-index", "app<1", "app>=2", expect_error=True)
+
+    assert "ResolutionImpossible" in result.stderr
+
+
+def test_fixed_url_conflict_reports_both_requirements(
+    script: PipTestEnvironment,
+) -> None:
+    direct = create_basic_wheel_for_package(script, "dep", "1")
+    alternate = script.scratch_path / "alternate"
+    alternate.mkdir()
+    other = alternate / direct.name
+    other.write_bytes(direct.read_bytes())
+    parent = script.scratch_path / "app-1-py3-none-any.whl"
+    make_wheel(
+        name="app",
+        version="1",
+        metadata_updates={
+            "Metadata-Version": "2.2",
+            "Requires-Dist": f"dep @ {other.as_uri()}",
+        },
+    ).save_to(parent)
+
+    result = script.pip("install", "--no-index", parent, direct, expect_error=True)
+
+    assert "ResolutionImpossible" in result.stderr
+    assert "app 1 depends on dep" in result.stdout
+    assert str(direct) in result.stdout
+    assert other.as_uri() in result.stdout
+
+
+@pytest.mark.parametrize(
+    "invalid_field,expected", [("Version", "2.0"), ("Requires-Dist", "1.0")]
+)
+def test_metadata_rejection_scope_preserves_artifact_alternatives(
+    script: PipTestEnvironment, invalid_field: str, expected: str
+) -> None:
+    create_basic_wheel_for_package(script, "pkg", "1.0")
+    create_basic_sdist_for_package(script, "pkg", "2.0")
+    rejected = script.scratch_path / "pkg-2.0-py2.py3-none-any.whl"
+    make_wheel(
+        name="pkg",
+        version="2.0",
+        metadata_updates={
+            invalid_field: "9.0" if invalid_field == "Version" else "broken>=?"
+        },
+    ).save_to(rejected)
+
+    script.pip_install_local(
+        "pkg", find_links=script.scratch_path, allow_stderr_warning=True
+    )
+
+    script.assert_installed(pkg=expected)
+
+
+def test_invalid_installed_metadata_stops_resolution(
+    script: PipTestEnvironment, data: TestData
+) -> None:
+    with zipfile.ZipFile(
+        data.packages / "require_invalid_version-1.0-py3-none-any.whl"
+    ) as wheel:
+        wheel.extractall(script.site_packages_path)
+
+    result = script.pip(
+        "install", "--no-index", "require-invalid-version", expect_error=True
+    )
+
+    assert "invalid-installed-package" in result.stderr
+
+
+def test_conflict_reports_dependencies_of_the_exact_wheel(
+    script: PipTestEnvironment,
+) -> None:
+    create_basic_wheel_for_package(script, "app", "2", depends=["lib==3", "absent"])
+    create_basic_wheel_for_package(script, "app", "2.0", depends=["lib==4"])
+    create_basic_wheel_for_package(script, "lib", "3")
+
+    result = script.pip(
+        "install",
+        "--no-index",
+        "--find-links",
+        script.scratch_path,
+        "app",
+        "lib==3",
+        expect_error=True,
+    )
+
+    assert result.returncode == 1
+    assert "app 2 depends on absent" in result.stdout
+    assert "app 2.0 depends on lib==4" in result.stdout
+    assert "app 2 depends on lib==3" not in result.stdout
+
+
+def test_shared_dependency_conflict_avoids_an_older_source_build(
+    script: PipTestEnvironment,
+) -> None:
+    for version in ("1", "2"):
+        create_basic_wheel_for_package(script, "runtime", version)
+        create_basic_wheel_for_package(script, "library", version)
+    create_basic_wheel_for_package(script, "plugin", "5", depends=["runtime<2"])
+    for version in ("4", "3", "2"):
+        create_basic_wheel_for_package(
+            script, "plugin", version, depends=["library<2", "runtime<2"]
+        )
+    create_basic_sdist_for_package(script, "plugin", "1", fails_build=True)
+
+    script.pip_install_local(
+        "runtime", "library", "plugin", find_links=script.scratch_path
+    )
+
+    script.assert_installed(runtime="1", library="2", plugin="5")

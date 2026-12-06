@@ -1,42 +1,37 @@
 from __future__ import annotations
 
+import contextlib
+import gc
 import sys
+from collections.abc import Iterator
 from typing import cast
-from unittest import mock
 
 import pytest
 
+from pip._vendor.nab_provider.catalogue.admission import IncompleteAdmissionError
+from pip._vendor.nab_resolver.errors import (
+    ResolutionError,
+    ResolutionInvariantError,
+    ResolutionLimitError,
+    ResolutionStalledError,
+)
 from pip._vendor.packaging.utils import canonicalize_name
 
-from pip._internal.index.package_finder import PackageFinder
-from pip._internal.operations.prepare import RequirementPreparer
+from pip._internal.exceptions import InstallationError
 from pip._internal.req.constructors import install_req_from_line
 from pip._internal.req.req_set import RequirementSet
 from pip._internal.resolution.nab import resolver as resolver_module
+from pip._internal.resolution.nab.base import CandidateSourcesChanged
+from pip._internal.resolution.nab.catalogue import (
+    CatalogueCandidate,
+    PipCandidateCatalogue,
+)
 from pip._internal.resolution.nab.resolver import (
     DependencyGraph,
     Resolver,
     Result,
     get_topological_weights,
 )
-
-
-@pytest.fixture
-def resolver(preparer: RequirementPreparer, finder: PackageFinder) -> Resolver:
-    resolver = Resolver(
-        preparer=preparer,
-        finder=finder,
-        wheel_cache=None,
-        make_install_req=mock.Mock(),
-        use_user_site=False,
-        ignore_dependencies=False,
-        only_dependencies=False,
-        ignore_installed=False,
-        ignore_requires_python=False,
-        force_reinstall=False,
-        upgrade_strategy="to-satisfy-only",
-    )
-    return resolver
 
 
 def _make_graph(
@@ -362,3 +357,136 @@ def test_topological_weights_uses_dependency_order_after_the_edge_limit(
         "a",
         "app",
     ]
+
+
+@pytest.mark.parametrize(
+    "cpython, enabled",
+    [
+        pytest.param(False, True, id="non-cpython"),
+        pytest.param(True, False, id="already-disabled"),
+    ],
+)
+def test_collector_state_survives_success_and_failure(
+    monkeypatch: pytest.MonkeyPatch, cpython: bool, enabled: bool
+) -> None:
+    original = gc.isenabled()
+    monkeypatch.setattr(resolver_module, "_IS_CPYTHON", cpython)
+    (gc.enable if enabled else gc.disable)()
+    try:
+        with resolver_module._collector_paused():
+            assert gc.isenabled() == (enabled and not cpython)
+        assert gc.isenabled() == enabled
+    finally:
+        (gc.enable if original else gc.disable)()
+
+
+@pytest.mark.parametrize("failure", [False, True])
+def test_real_resolution_restores_collection_after_its_factory_context(
+    resolver: Resolver,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: bool,
+) -> None:
+    owner = resolver.factory
+    inputs = owner.collect_root_requirements([])
+    factory_context = owner.catalogue_context
+    observed = []
+
+    @contextlib.contextmanager
+    def context() -> Iterator[None]:
+        observed.append(gc.isenabled())
+        with factory_context():
+            if failure:
+                raise RuntimeError("factory failure")
+
+            yield
+
+    original = gc.isenabled()
+    monkeypatch.setattr(resolver_module, "_IS_CPYTHON", True)
+    monkeypatch.setattr(owner, "catalogue_context", context)
+    expected = pytest.raises(RuntimeError) if failure else contextlib.nullcontext()
+    gc.enable()
+    try:
+        with expected:
+            resolver._resolve(inputs)
+        assert observed == [False]
+        assert gc.isenabled()
+    finally:
+        (gc.enable if original else gc.disable)()
+
+
+def test_resolver_reports_exhausted_work_budget(
+    resolver: Resolver, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(resolver_module, "DEFAULT_MAX_ITERATIONS", 0)
+    collected = resolver.factory.collect_root_requirements(
+        [install_req_from_line("probe")]
+    )
+
+    with pytest.raises(InstallationError) as failure:
+        resolver._resolve(collected)
+
+    assert isinstance(failure.value.__cause__, ResolutionLimitError)
+
+
+def test_source_change_during_listing_uses_the_last_round(
+    resolver: Resolver, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(resolver_module, "DEFAULT_MAX_ITERATIONS", 1)
+    listings: list[str] = []
+
+    def list_candidates(
+        catalogue: PipCandidateCatalogue, package: str
+    ) -> tuple[CatalogueCandidate, ...]:
+        listings.append(package)
+        if len(listings) == 1:
+            catalogue.factory.source_epoch += 1
+            raise CandidateSourcesChanged("Found a new source")
+
+        return ()
+
+    monkeypatch.setattr(PipCandidateCatalogue, "read_choices", list_candidates)
+    collected = resolver.factory.collect_root_requirements(
+        [install_req_from_line("probe")]
+    )
+
+    with pytest.raises(InstallationError) as failure:
+        resolver._resolve(collected)
+
+    assert listings == ["probe"]
+    assert isinstance(failure.value.__cause__, ResolutionLimitError)
+
+
+@pytest.mark.parametrize(
+    "error_type",
+    [
+        ResolutionError,
+        IncompleteAdmissionError,
+        ResolutionLimitError,
+        ResolutionStalledError,
+        ResolutionInvariantError,
+    ],
+)
+def test_terminal_errors_do_not_restart_after_source_discovery(
+    resolver: Resolver,
+    monkeypatch: pytest.MonkeyPatch,
+    error_type: type[ResolutionError],
+) -> None:
+    attempts = 0
+    original = error_type("analysis interrupted")
+
+    def stop(
+        catalogue: PipCandidateCatalogue, *_args: object, **_kwargs: object
+    ) -> None:
+        nonlocal attempts
+        attempts += 1
+        catalogue.factory.source_epoch += 1
+        raise original
+
+    monkeypatch.setattr(PipCandidateCatalogue, "solve", stop)
+    collected = resolver.factory.collect_root_requirements([])
+
+    with pytest.raises(InstallationError, match="analysis interrupted") as failure:
+        resolver._resolve(collected)
+
+    assert attempts == 1
+    assert failure.value.__cause__ is original
