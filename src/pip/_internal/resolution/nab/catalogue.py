@@ -188,9 +188,7 @@ class PipCandidateCatalogue(
         self.rejections: list[str] = []
         self.invalid_versions: set[tuple[str, Version, bool]] = set()
         self.templates: dict[str, InstallRequirement] = {}
-        self.file_groups: dict[
-            tuple[str, str, bool], tuple[CatalogueCandidate, ...]
-        ] = {}
+        self.file_groups: dict[tuple[str, str, bool], list[CatalogueCandidate]] = {}
 
         # Preserve prepared input identities before binding any dependencies.
         self._explicit_inputs: dict[str, list[PipCandidate]] = {}
@@ -396,10 +394,11 @@ class PipCandidateCatalogue(
             groups.setdefault((package, candidate.label, candidate.yanked), []).append(
                 candidate
             )
-        # Only competing files need a remembered finder order.
-        self.file_groups.update(
-            (key, tuple(values)) for key, values in groups.items() if len(values) > 1
-        )
+        # Keep the preferred file at the end so rejections can be popped in order.
+        for key, siblings in groups.items():
+            if len(siblings) > 1:
+                siblings.reverse()
+                self.file_groups[key] = siblings
         installed = self.installed_version(package)
         if installed is not None:
             available.insert(0, CatalogueCandidate(package, installed, yanked=False))
@@ -511,12 +510,18 @@ class PipCandidateCatalogue(
     def read_candidate(self, candidate: CatalogueCandidate) -> CandidateMetadata | None:
         """Prepare metadata after the provider admits this candidate."""
         if candidate.artifact is not None:
-            group = candidate.package, candidate.label, candidate.yanked
-            for preferred in self.file_groups.get(group, ()):
-                if preferred == candidate:
-                    break
-                if self.prepare(preferred) is not None:
+            key = candidate.package, candidate.label, candidate.yanked
+            predecessors = self.file_groups.get(key)
+            while (
+                predecessors is not None
+                and predecessors
+                and predecessors[-1] != candidate
+            ):
+                if self.prepare(predecessors[-1]) is not None:
                     return None
+
+                # Refused metadata stays refused for this catalogue.
+                predecessors.pop()
         if (
             candidate.artifact is not None
             and (candidate.base, candidate.version, candidate.yanked)
@@ -829,7 +834,7 @@ class PipCandidateCatalogue(
     def reject_later_files(self, candidate: CatalogueCandidate) -> None:
         """Reject later finder files after this file's metadata succeeded."""
         group = candidate.package, candidate.label, candidate.yanked
-        files = iter(self.file_groups.get(group, ()))
+        files = reversed(self.file_groups.get(group, ()))
         for alternative in files:
             if alternative == candidate:
                 break
