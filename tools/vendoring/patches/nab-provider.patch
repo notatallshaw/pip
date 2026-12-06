@@ -1009,7 +1009,7 @@ diff --git a/src/pip/_vendor/nab_provider/catalogue/file_search.py b/src/pip/_ve
 new file mode 100644
 --- /dev/null
 +++ b/src/pip/_vendor/nab_provider/catalogue/file_search.py
-@@ -0,0 +1,1397 @@
+@@ -0,0 +1,1418 @@
 +"""Enforce grounded candidate admission using shared PubGrub proxy packages."""
 +
 +from __future__ import annotations
@@ -1046,6 +1046,7 @@ new file mode 100644
 +    dependency_names,
 +    encode_dependencies,
 +)
++from .candidate_tokens import CandidateTokenRange
 +from .records import HashableRecord
 +
 +if TYPE_CHECKING:
@@ -1263,6 +1264,7 @@ new file mode 100644
 +            str, dict[FileMetadataKey | None, tuple[RangeType, Range[int]]]
 +        ] = {}
 +        self._exact_owners: dict[int, set[tuple[FileSearchKey, int]]] = {}
++        self._exact_cells: dict[Range[int], int] | None = None
 +        self._order_prefixes: dict[
 +            tuple[str, bool], tuple[tuple[CandidateType, ...], int, int, int]
 +        ] = {}
@@ -1450,7 +1452,7 @@ new file mode 100644
 +        allowed = self.catalogue.intersect_ranges(
 +            allowed, self.constraints.get(package, self.catalogue.full_range())
 +        )
-+        versions = Range[int].from_versions(
++        versions = self._token_ranges.from_versions(
 +            self.identify(candidate)
 +            for candidate in self.catalogue.ordered(package, allowed)
 +            if self.eligible(candidate)
@@ -1566,7 +1568,13 @@ new file mode 100644
 +        ):
 +            return Range[int].empty()
 +
-+        return self._token_ranges.singleton(self.identify(candidate))
++        token = self.identify(candidate)
++        domain = self._token_ranges.singleton(token)
++        if self._exact_cells is not None:
++            # An exact dependency can name a file outside the ordinary listing.
++            self._exact_cells[domain] = token
++
++        return domain
 +
 +    def receive_decision_scan_hint(
 +        self,
@@ -1798,7 +1806,11 @@ new file mode 100644
 +        """Find a registered token when the query permits only that identity."""
 +        tokens = self.package_tokens.get(package, ())
 +        if isinstance(allowed, Range) and type(allowed) is Range:
-+            token = allowed.single_version()
++            token = (
++                allowed.single_version()
++                if self._exact_cells is None
++                else self._exact_cells.get(allowed)
++            )
 +            if token is None or type(token) is int:
 +                candidate = self.items.get(token) if token is not None else None
 +                return (
@@ -1952,9 +1964,10 @@ new file mode 100644
 +
 +    def _reject_candidates(self, package: str, tokens: Sequence[int]) -> None:
 +        """Publish final catalogue rejections before skipping their identities."""
++        rejected = self._token_ranges.from_versions(tokens)
 +        self.pending.append(
 +            Incompatibility(
-+                [Term(package, Range[int].from_versions(tokens), positive=True)],
++                [Term(package, rejected, positive=True)],
 +                cause=IncompatibilityCause.NO_VERSIONS,
 +            )
 +        )
@@ -2111,9 +2124,17 @@ new file mode 100644
 +
 +    def new_resolver(self, limit: int) -> Resolver[FileSearchKey, int]:
 +        """Refresh deferred queries when this snapshot gains a real fact."""
++        if not self.extend_exact_listings:
++            # Use the same intervals for decisions and exclusions so
++            # consecutive file tokens stay together as choices are removed.
++            self._token_ranges = CandidateTokenRange
++            self._metadata_version = CandidateTokenRange.singleton(0)
++            self._exact_cells = {}
++
 +        return Resolver(
 +            self,
 +            max_iterations=limit,
++            range_type=self._token_ranges,
 +            availability_generation=lambda: len(self.catalogue.facts),
 +            availability_support=(
 +                self._availability_support
@@ -2696,7 +2717,7 @@ diff --git a/src/pip/_vendor/nab_provider/catalogue/release_search.py b/src/pip/
 new file mode 100644
 --- /dev/null
 +++ b/src/pip/_vendor/nab_provider/catalogue/release_search.py
-@@ -0,0 +1,691 @@
+@@ -0,0 +1,706 @@
 +"""Search ordinary release versions before resolving individual file identities."""
 +
 +from __future__ import annotations
@@ -2842,8 +2863,10 @@ new file mode 100644
 +        self.preferred = session.preferred_candidate
 +        self.considered = session.provider.on_candidate_considered
 +        self.exact_dependencies = session.provider.admission.exact_dependencies
++        self.closed_listings = not session.provider.extend_exact_listings
 +
 +        self.files: dict[tuple[str, Version], _Choice] = {}
++        self.empty_listings: set[str] = set()
 +        self.prepared_sources: dict[str, Mapping[str, VersionRange]] = {}
 +        self.source_input_conflicts: set[str] = set()
 +        self.files_by_version: dict[str, dict[Version, list[_Choice]]] = {}
@@ -2925,6 +2948,16 @@ new file mode 100644
 +        if data is None:
 +            return None
 +
++        if (
++            self.empty_listings
++            and not self.empty_listings.isdisjoint(data.dependencies)
++            and self.file_trial_budget
++            >= _FILE_HANDOFF_ROUNDS_PER_CHOICE
++            * len(self.catalogue.choices(choice.package))
++        ):
++            # Repeat the absence check over compact file domains.
++            raise _NeedsFileSearchError
++
 +        # Even a release rejected by lookahead may declare an admitting pin.
 +        for pin in data.pins:
 +            self.pins.setdefault(self.catalogue.pin_project(pin), set()).add(pin)
@@ -2991,6 +3024,9 @@ new file mode 100644
 +        choices = self._live_files(package, allowed)
 +        first = next(choices, None)
 +        if first is None:
++            listed = self.catalogue.cached_choices(package)
++            if self.closed_listings and listed is not None and not listed:
++                self.empty_listings.add(package)
 +            return None
 +        if first.base != package:
 +            # Extra metadata is scheduled after the matching base choice.

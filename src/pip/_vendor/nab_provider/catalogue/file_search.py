@@ -34,6 +34,7 @@ from .admission import (
     dependency_names,
     encode_dependencies,
 )
+from .candidate_tokens import CandidateTokenRange
 from .records import HashableRecord
 
 if TYPE_CHECKING:
@@ -251,6 +252,7 @@ class FileSearchProvider(
             str, dict[FileMetadataKey | None, tuple[RangeType, Range[int]]]
         ] = {}
         self._exact_owners: dict[int, set[tuple[FileSearchKey, int]]] = {}
+        self._exact_cells: dict[Range[int], int] | None = None
         self._order_prefixes: dict[
             tuple[str, bool], tuple[tuple[CandidateType, ...], int, int, int]
         ] = {}
@@ -438,7 +440,7 @@ class FileSearchProvider(
         allowed = self.catalogue.intersect_ranges(
             allowed, self.constraints.get(package, self.catalogue.full_range())
         )
-        versions = Range[int].from_versions(
+        versions = self._token_ranges.from_versions(
             self.identify(candidate)
             for candidate in self.catalogue.ordered(package, allowed)
             if self.eligible(candidate)
@@ -554,7 +556,13 @@ class FileSearchProvider(
         ):
             return Range[int].empty()
 
-        return self._token_ranges.singleton(self.identify(candidate))
+        token = self.identify(candidate)
+        domain = self._token_ranges.singleton(token)
+        if self._exact_cells is not None:
+            # An exact dependency can name a file outside the ordinary listing.
+            self._exact_cells[domain] = token
+
+        return domain
 
     def receive_decision_scan_hint(
         self,
@@ -786,7 +794,11 @@ class FileSearchProvider(
         """Find a registered token when the query permits only that identity."""
         tokens = self.package_tokens.get(package, ())
         if isinstance(allowed, Range) and type(allowed) is Range:
-            token = allowed.single_version()
+            token = (
+                allowed.single_version()
+                if self._exact_cells is None
+                else self._exact_cells.get(allowed)
+            )
             if token is None or type(token) is int:
                 candidate = self.items.get(token) if token is not None else None
                 return (
@@ -940,9 +952,10 @@ class FileSearchProvider(
 
     def _reject_candidates(self, package: str, tokens: Sequence[int]) -> None:
         """Publish final catalogue rejections before skipping their identities."""
+        rejected = self._token_ranges.from_versions(tokens)
         self.pending.append(
             Incompatibility(
-                [Term(package, Range[int].from_versions(tokens), positive=True)],
+                [Term(package, rejected, positive=True)],
                 cause=IncompatibilityCause.NO_VERSIONS,
             )
         )
@@ -1099,9 +1112,17 @@ class FileSearchProvider(
 
     def new_resolver(self, limit: int) -> Resolver[FileSearchKey, int]:
         """Refresh deferred queries when this snapshot gains a real fact."""
+        if not self.extend_exact_listings:
+            # Use the same intervals for decisions and exclusions so
+            # consecutive file tokens stay together as choices are removed.
+            self._token_ranges = CandidateTokenRange
+            self._metadata_version = CandidateTokenRange.singleton(0)
+            self._exact_cells = {}
+
         return Resolver(
             self,
             max_iterations=limit,
+            range_type=self._token_ranges,
             availability_generation=lambda: len(self.catalogue.facts),
             availability_support=(
                 self._availability_support

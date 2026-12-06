@@ -143,8 +143,10 @@ class _ReleaseProvider(BaseProvider[_Package, Version], Generic[_Choice]):
         self.preferred = session.preferred_candidate
         self.considered = session.provider.on_candidate_considered
         self.exact_dependencies = session.provider.admission.exact_dependencies
+        self.closed_listings = not session.provider.extend_exact_listings
 
         self.files: dict[tuple[str, Version], _Choice] = {}
+        self.empty_listings: set[str] = set()
         self.prepared_sources: dict[str, Mapping[str, VersionRange]] = {}
         self.source_input_conflicts: set[str] = set()
         self.files_by_version: dict[str, dict[Version, list[_Choice]]] = {}
@@ -226,6 +228,16 @@ class _ReleaseProvider(BaseProvider[_Package, Version], Generic[_Choice]):
         if data is None:
             return None
 
+        if (
+            self.empty_listings
+            and not self.empty_listings.isdisjoint(data.dependencies)
+            and self.file_trial_budget
+            >= _FILE_HANDOFF_ROUNDS_PER_CHOICE
+            * len(self.catalogue.choices(choice.package))
+        ):
+            # Repeat the absence check over compact file domains.
+            raise _NeedsFileSearchError
+
         # Even a release rejected by lookahead may declare an admitting pin.
         for pin in data.pins:
             self.pins.setdefault(self.catalogue.pin_project(pin), set()).add(pin)
@@ -292,6 +304,9 @@ class _ReleaseProvider(BaseProvider[_Package, Version], Generic[_Choice]):
         choices = self._live_files(package, allowed)
         first = next(choices, None)
         if first is None:
+            listed = self.catalogue.cached_choices(package)
+            if self.closed_listings and listed is not None and not listed:
+                self.empty_listings.add(package)
             return None
         if first.base != package:
             # Extra metadata is scheduled after the matching base choice.
