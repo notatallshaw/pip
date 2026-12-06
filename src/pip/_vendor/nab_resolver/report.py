@@ -379,6 +379,7 @@ def _render_contextual_no_versions(
             str(unavailable.package), format_range(incompatibility.constraint_range)
         )
         return f"because the user constrained {requirement} with {context} selected"
+
     requirement = _format_requirement(unavailable, format_range)
     return f"because no versions of {requirement} are available with {context} selected"
 

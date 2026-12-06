@@ -889,10 +889,12 @@ class Resolver(Generic[PackageType, VersionType]):
                     deferred.refresh(self.stats.derivations, self.stats.decisions)
                     if not deferred.packages:
                         continue
+
                     changed_package = next(iter(deferred.packages))
                     decide.record_contextual_no_versions(self, changed_package)
                     deferred.clear()
                     continue
+
                 return self._build_result()
 
             changed_package = self._decide_next(

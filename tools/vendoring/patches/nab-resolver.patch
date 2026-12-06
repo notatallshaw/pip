@@ -1,7 +1,7 @@
 diff --git a/src/pip/_vendor/nab_resolver/__init__.py b/src/pip/_vendor/nab_resolver/__init__.py
 --- a/src/pip/_vendor/nab_resolver/__init__.py
 +++ b/src/pip/_vendor/nab_resolver/__init__.py
-@@ -10,8 +10,11 @@
+@@ -10,9 +10,12 @@
                              ResolutionStalledError, ResolutionTerminatedError
      nab_resolver.priority   compute_tier
      nab_resolver.ranges     IntegerRangeMembership, Range
@@ -9,10 +9,12 @@ diff --git a/src/pip/_vendor/nab_resolver/__init__.py b/src/pip/_vendor/nab_reso
 +                            select_dependency_causes
      nab_resolver.resolver   BaseProvider, DEFAULT_MAX_ITERATIONS, Resolver,
                              ResolverObserver, ResolverProvider, Solution
+-    nab_resolver.root       ROOT
 +    nab_resolver.result     IncompleteSelectionError, walk_selected
-     nab_resolver.root       ROOT
++    nab_resolver.root       ROOT, RootPackage
      nab_resolver.testing    ProviderConformanceError, ProviderScenario, check_provider,
                              check_provider_scenarios
+     nab_resolver.types      Incompatibility, IncompatibilityCause,
 diff --git a/src/pip/_vendor/nab_resolver/conflict.py b/src/pip/_vendor/nab_resolver/conflict.py
 --- a/src/pip/_vendor/nab_resolver/conflict.py
 +++ b/src/pip/_vendor/nab_resolver/conflict.py
@@ -58,7 +60,7 @@ diff --git a/src/pip/_vendor/nab_resolver/conflict.py b/src/pip/_vendor/nab_reso
  
              from_level = resolver.solution.decision_level
              resolver.solution.backtrack(backjump_target)
-@@ -204,13 +194,22 @@
+@@ -204,13 +194,21 @@
              cause_right=cause,
          )
  
@@ -71,9 +73,8 @@ diff --git a/src/pip/_vendor/nab_resolver/conflict.py b/src/pip/_vendor/nab_reso
 -        stalled_message, incompatibility=current_incompatibility
 +    else:
 +        stalled_message = (
-+            f"Conflict resolution made no progress in {step_budget} steps; this is "
-+            "a resolver bug rather than an unsatisfiable requirement. Stalled on "
-+            f"{current_incompatibility!r}"
++            f"Conflict resolution made no progress in {step_budget} steps. "
++            f"This is a resolver bug. Stalled on {current_incompatibility!r}"
 +        )
 +        raise ResolutionStalledError(
 +            stalled_message, incompatibility=current_incompatibility
@@ -394,7 +395,7 @@ diff --git a/src/pip/_vendor/nab_resolver/proofs.py b/src/pip/_vendor/nab_resolv
 new file mode 100644
 --- /dev/null
 +++ b/src/pip/_vendor/nab_resolver/proofs.py
-@@ -0,0 +1,188 @@
+@@ -0,0 +1,191 @@
 +"""Recover original dependency requests from a PubGrub failure proof."""
 +
 +from __future__ import annotations
@@ -525,6 +526,7 @@ new file mode 100644
 +            positive = [term for term in clause.terms if term.is_positive()]
 +            if len(positive) != 1:
 +                continue
++
 +            package = positive[0].package
 +
 +        if clause.cause is IncompatibilityCause.CONSTRAINT:
@@ -556,9 +558,11 @@ new file mode 100644
 +            IncompatibilityCause.DEPENDENCY,
 +        }:
 +            continue
++
 +        cause = _requested_cause(clause)
 +        if cause is None:
 +            continue
++
 +        requested.append(cause)
 +        if clause.cause is IncompatibilityCause.DEPENDENCY and any(
 +            not term.is_positive() and term.constraint.is_empty for term in clause.terms
@@ -586,7 +590,28 @@ new file mode 100644
 diff --git a/src/pip/_vendor/nab_resolver/propagate.py b/src/pip/_vendor/nab_resolver/propagate.py
 --- a/src/pip/_vendor/nab_resolver/propagate.py
 +++ b/src/pip/_vendor/nab_resolver/propagate.py
-@@ -68,8 +68,10 @@
+@@ -13,7 +13,7 @@
+ __lazy_modules__ = ("collections",)
+ 
+ from collections import deque
+-from typing import TYPE_CHECKING, Any
++from typing import TYPE_CHECKING
+ 
+ from .types import IncompatibilityState, SetRelation, Term
+ 
+@@ -55,8 +55,9 @@
+ 
+ 
+ def unit_propagation(
+-    resolver: Resolver[Any, Any], changed_package: Any
+-) -> Incompatibility[Any, Any] | None:
++    resolver: Resolver[PackageType, VersionType],
++    changed_package: object,
++) -> Incompatibility[PackageType, VersionType] | None:
+     """Propagate constraints from incompatibilities.
+ 
+     When an incompatibility has all but one term satisfied, the
+@@ -68,18 +69,21 @@
      narrows.  Ranges only narrow until a backtrack, and a backtrack removes a
      suffix of the trail, so each clause records the trail entry that was its
      contradicting package's latest when the contradiction was read, and is
@@ -596,18 +621,23 @@ diff --git a/src/pip/_vendor/nab_resolver/propagate.py b/src/pip/_vendor/nab_res
 +    An emptied range reads as both subset and disjoint. The contradiction
 +    epoch tells us when to recheck the range of the package that settled
 +    each clause.
-
+ 
      Reference: https://github.com/dart-lang/pub/blob/master/doc/solver.md#unit-propagation
      """
-@@ -80,6 +82,7 @@
+-    propagation_queue: deque[Any] = deque()
+-    in_queue: set[Any] = set()
++    propagation_queue: deque[PackageType] = deque()
++    in_queue: set[PackageType] = set()
+ 
+     solution = resolver.solution
      stamps = resolver.clause_contradicted_by
      trail = solution._assignments  # noqa: SLF001 - same package
      by_package = solution._assignments_by_package  # noqa: SLF001
 +    effective_ranges = solution._effective_range_cache  # noqa: SLF001
      epoch = solution.contradiction_epoch
      incompatibilities = resolver.incompatibilities
-
-@@ -88,13 +91,19 @@
+ 
+@@ -88,13 +92,19 @@
      )
      while True:
          for incompatibility_index in related_indices:
@@ -628,7 +658,100 @@ diff --git a/src/pip/_vendor/nab_resolver/propagate.py b/src/pip/_vendor/nab_res
 +                )
              ):
                  continue
-
+ 
+@@ -132,19 +142,17 @@
+             return None
+ 
+ 
+-_UNIT = object()
+-
+-
+ def _evaluate(
+-    resolver: Resolver[Any, Any], incompatibility: Incompatibility[Any, Any]
+-) -> tuple[Any, Term[Any, Any] | None]:
++    resolver: Resolver[PackageType, VersionType],
++    incompatibility: Incompatibility[PackageType, VersionType],
++) -> tuple[IncompatibilityState | None, Term[PackageType, VersionType] | None]:
+     """Evaluate a clause and return the term that decided it.
+ 
+-    ``(CONTRADICTED, term)`` names the contradicted term, ``(_UNIT, term)``
++    ``(CONTRADICTED, term)`` names the contradicted term, ``(None, term)``
+     the single undetermined term, ``(CONFLICT, None)`` a satisfied clause and
+     ``(None, None)`` two or more undetermined terms.
+     """
+-    undetermined_term: Term[Any, Any] | None = None
++    undetermined_term: Term[PackageType, VersionType] | None = None
+ 
+     for term in incompatibility.terms:
+         relation = term_relation(resolver, term)
+@@ -157,7 +165,8 @@
+         undetermined_term = term
+ 
+     if undetermined_term is not None:
+-        return _UNIT, undetermined_term
++        return None, undetermined_term
++
+     return _CONFLICT_STATE, None
+ 
+ 
+@@ -181,8 +190,9 @@
+ 
+ 
+ def evaluate_incompatibility(
+-    resolver: Resolver[Any, Any], incompatibility: Incompatibility[Any, Any]
+-) -> IncompatibilityState | Term[Any, Any] | None:
++    resolver: Resolver[PackageType, VersionType],
++    incompatibility: Incompatibility[PackageType, VersionType],
++) -> IncompatibilityState | Term[PackageType, VersionType] | None:
+     """Evaluate an incompatibility against the current partial solution.
+ 
+     Returns:
+@@ -192,10 +202,12 @@
+       ``None``: two or more undetermined terms (nothing to do yet)
+     """
+     state, term = _evaluate(resolver, incompatibility)
+-    return term if state is _UNIT else state
+-
+-
+-def _intern_range(resolver: Resolver[Any, Any], range_: RangeProtocol[Any]) -> int:
++    return term if state is None else state
++
++
++def _intern_range(
++    resolver: Resolver[PackageType, VersionType], range_: RangeProtocol[VersionType]
++) -> int:
+     """Return the token for ``range_``, minting one the first time it is seen.
+ 
+     Equal ranges share a token, so the relation cache keys on range value
+@@ -220,7 +232,7 @@
+     return token
+ 
+ 
+-def _resample_relation_gate(resolver: Resolver[Any, Any]) -> None:
++def _resample_relation_gate(resolver: Resolver[PackageType, VersionType]) -> None:
+     """Judge the window of probes that just ended and open the next one.
+ 
+     While the memo is on, the window counts hits, and too few switch the memo
+@@ -239,7 +251,9 @@
+     resolver.relation_gate_probes_left = window
+ 
+ 
+-def term_relation(resolver: Resolver[Any, Any], term: Term[Any, Any]) -> SetRelation:
++def term_relation(
++    resolver: Resolver[PackageType, VersionType], term: Term[PackageType, VersionType]
++) -> SetRelation:
+     """Check how the partial solution relates to this term.
+ 
+     A term can only be satisfied or contradicted when the package has a
+@@ -305,7 +319,7 @@
+ 
+ 
+ def classify_relation(
+-    term: Term[Any, Any],
++    term: Term[PackageType, VersionType],
+     *,
+     subset: bool,
+     disjoint: bool,
 diff --git a/src/pip/_vendor/nab_resolver/ranges.py b/src/pip/_vendor/nab_resolver/ranges.py
 --- a/src/pip/_vendor/nab_resolver/ranges.py
 +++ b/src/pip/_vendor/nab_resolver/ranges.py
@@ -849,7 +972,7 @@ diff --git a/src/pip/_vendor/nab_resolver/report.py b/src/pip/_vendor/nab_resolv
  
      if cause is IncompatibilityCause.ROOT and len(terms) == _ATTRIBUTION_CLAUSE_TERMS:
          _, dep = terms
-@@ -368,6 +331,58 @@
+@@ -368,6 +331,59 @@
      return _render_prefix_line(cause, terms, format_range)
  
  
@@ -901,6 +1024,7 @@ diff --git a/src/pip/_vendor/nab_resolver/report.py b/src/pip/_vendor/nab_resolv
 +            str(unavailable.package), format_range(incompatibility.constraint_range)
 +        )
 +        return f"because the user constrained {requirement} with {context} selected"
++
 +    requirement = _format_requirement(unavailable, format_range)
 +    return f"because no versions of {requirement} are available with {context} selected"
 +
@@ -1022,7 +1146,7 @@ diff --git a/src/pip/_vendor/nab_resolver/resolver.py b/src/pip/_vendor/nab_reso
              self.stats.rounds += 1
  
              # Phase 1: Unit propagation.
-@@ -843,16 +872,39 @@
+@@ -843,16 +872,41 @@
                  continue
  
              # Phase 3: Decision making.
@@ -1046,10 +1170,12 @@ diff --git a/src/pip/_vendor/nab_resolver/resolver.py b/src/pip/_vendor/nab_reso
 +                    deferred.refresh(self.stats.derivations, self.stats.decisions)
 +                    if not deferred.packages:
 +                        continue
++
 +                    changed_package = next(iter(deferred.packages))
 +                    decide.record_contextual_no_versions(self, changed_package)
 +                    deferred.clear()
 +                    continue
++
                  return self._build_result()
  
 -            changed_package = self._decide_next(next_package)
@@ -1066,7 +1192,7 @@ diff --git a/src/pip/_vendor/nab_resolver/resolver.py b/src/pip/_vendor/nab_reso
  
      def try_resolve_preferred(
          self,
-@@ -1065,6 +1117,8 @@
+@@ -1065,6 +1119,8 @@
          restarts_remaining: int,
      ) -> tuple[Any, int, int]:
          """Run conflict resolution, targeted backtrack, and restart phases."""
@@ -1075,7 +1201,7 @@ diff --git a/src/pip/_vendor/nab_resolver/resolver.py b/src/pip/_vendor/nab_reso
          self.stats.conflicts += 1
          self.observer.on_conflict(conflicting_incompatibility)
          learned = conflict.conflict_resolution(self, conflicting_incompatibility)
-@@ -1082,9 +1136,16 @@
+@@ -1082,9 +1138,16 @@
              changed_package = ROOT
          return changed_package, restart_threshold, restarts_remaining
  
@@ -1094,7 +1220,7 @@ diff --git a/src/pip/_vendor/nab_resolver/resolver.py b/src/pip/_vendor/nab_reso
          had_pending = decide.absorb_pending_clauses(self)
  
          # Provider-driven force back-track. When the provider returns
-@@ -1095,6 +1156,8 @@
+@@ -1095,6 +1158,8 @@
              self.priority_epoch += 1
              triggering = conflict.force_targeted_backtrack(self, force_targets)
              if triggering is not None:
@@ -1103,7 +1229,7 @@ diff --git a/src/pip/_vendor/nab_resolver/resolver.py b/src/pip/_vendor/nab_reso
                  return triggering
  
          if chosen_version is None:
-@@ -1190,6 +1253,8 @@
+@@ -1190,6 +1255,8 @@
          constraints: Mapping[PackageType, RangeProtocol[VersionType]] | None,
      ) -> None:
          """Reset solver state for a new resolution."""
@@ -1180,6 +1306,32 @@ diff --git a/src/pip/_vendor/nab_resolver/result.py b/src/pip/_vendor/nab_resolv
  
  
  def build_solution_data(
+diff --git a/src/pip/_vendor/nab_resolver/root.py b/src/pip/_vendor/nab_resolver/root.py
+--- a/src/pip/_vendor/nab_resolver/root.py
++++ b/src/pip/_vendor/nab_resolver/root.py
+@@ -13,10 +13,11 @@
+ 
+ __all__ = [
+     "ROOT",
++    "RootPackage",
+ ]
+ 
+ 
+-class _RootPackage:
++class RootPackage:
+     """Singleton sentinel for the virtual root package.
+ 
+     Uses object identity so it can never collide with user package names.
+@@ -34,7 +35,8 @@
+ 
+     @override
+     def __repr__(self) -> str:
++        """Label the virtual root in diagnostic output."""
+         return "<root>"
+ 
+ 
+-ROOT: Final[object] = _RootPackage()
++ROOT: Final[object] = RootPackage()
 diff --git a/src/pip/_vendor/nab_resolver/types.py b/src/pip/_vendor/nab_resolver/types.py
 --- a/src/pip/_vendor/nab_resolver/types.py
 +++ b/src/pip/_vendor/nab_resolver/types.py

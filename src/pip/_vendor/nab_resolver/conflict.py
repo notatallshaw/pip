@@ -196,9 +196,8 @@ def conflict_resolution(
 
     else:
         stalled_message = (
-            f"Conflict resolution made no progress in {step_budget} steps; this is "
-            "a resolver bug rather than an unsatisfiable requirement. Stalled on "
-            f"{current_incompatibility!r}"
+            f"Conflict resolution made no progress in {step_budget} steps. "
+            f"This is a resolver bug. Stalled on {current_incompatibility!r}"
         )
         raise ResolutionStalledError(
             stalled_message, incompatibility=current_incompatibility

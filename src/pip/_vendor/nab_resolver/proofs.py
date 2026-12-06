@@ -128,6 +128,7 @@ def _unavailable_ranges(
             positive = [term for term in clause.terms if term.is_positive()]
             if len(positive) != 1:
                 continue
+
             package = positive[0].package
 
         if clause.cause is IncompatibilityCause.CONSTRAINT:
@@ -159,9 +160,11 @@ def select_dependency_causes(
             IncompatibilityCause.DEPENDENCY,
         }:
             continue
+
         cause = _requested_cause(clause)
         if cause is None:
             continue
+
         requested.append(cause)
         if clause.cause is IncompatibilityCause.DEPENDENCY and any(
             not term.is_positive() and term.constraint.is_empty for term in clause.terms
