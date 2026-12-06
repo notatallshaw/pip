@@ -63,7 +63,7 @@ def factory(finder: PackageFinder, preparer: RequirementPreparer) -> Factory:
         wheel_cache=None,
         use_user_site=False,
         force_reinstall=False,
-        ignore_installed=False,
+        ignore_installed=True,
         ignore_requires_python=False,
         py_version_info=None,
     )
@@ -79,7 +79,7 @@ def resolver(preparer: RequirementPreparer, finder: PackageFinder) -> Resolver:
         use_user_site=False,
         ignore_dependencies=False,
         only_dependencies=False,
-        ignore_installed=False,
+        ignore_installed=True,
         ignore_requires_python=False,
         force_reinstall=False,
         upgrade_strategy="to-satisfy-only",

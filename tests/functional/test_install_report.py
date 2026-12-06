@@ -473,12 +473,8 @@ def test_index_metadata_can_replace_the_installed_file_at_the_same_version(
     assert dep["download_info"]["url"] == replacement.as_uri()
     assert not dep["is_direct"]
     assert not result.get_created_direct_url("dep")
-    assert (
-        script.run(
-            "python", "-c", "from dep.label import value; print(value)"
-        ).stdout.strip()
-        == "replacement"
-    )
+    label_file = script.site_packages_path / "dep" / "label.py"
+    assert label_file.read_text(encoding="utf-8") == "value = 'replacement'"
     script.assert_installed(dep=label)
     script.pip("check")
 

@@ -9,7 +9,12 @@ from pathlib import Path
 import pytest
 
 from tests.lib import PipTestEnvironment, create_basic_wheel_for_package
-from tests.lib.resolver import source_restart_positions, tracked_install, yanked_listing
+from tests.lib.resolver import (
+    preparation_count,
+    source_restart_positions,
+    tracked_install,
+    yanked_listing,
+)
 from tests.lib.wheel import make_wheel
 
 
@@ -596,12 +601,7 @@ def test_live_file_preference_uses_known_sources(
     )
 
     assert not source_restart_positions(result.stdout)
-    reads = [
-        line
-        for line in result.stdout.splitlines()
-        if line.startswith("DEPENDENCY_READ ")
-    ]
-    assert not any(direct.as_uri() in line for line in reads)
+    assert preparation_count(result.stdout, bridge) == 0
     selected = {
         item["metadata"]["name"]: item
         for item in json.loads(report.read_text())["install"]

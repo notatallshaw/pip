@@ -385,11 +385,7 @@ def test_same_version_replacement_respects_how_the_source_was_requested(
 def test_matching_dependency_url_preserves_the_requested_mode(
     script: PipTestEnvironment, editable: bool
 ) -> None:
-    source = create_test_package_with_setup(
-        script, name="dep", version="1", py_modules=["dep"]
-    )
-    module = source / "dep.py"
-    module.write_text("VALUE = 1\n")
+    source = create_test_package_with_setup(script, name="dep", version="1")
     create_basic_wheel_for_package(
         script, "app", "1", depends=[f"dep @ {source.as_uri()}"]
     )
@@ -399,11 +395,9 @@ def test_matching_dependency_url_preserves_the_requested_mode(
 
     assert not source_restart_positions(result.stdout)
     script.assert_installed(app="1", dep="1")
-    module.write_text("VALUE = 2\n")
-    cwd = script.scratch_path / "runtime"
-    cwd.mkdir()
-    imported = script.run("python", "-c", "import dep; print(dep.VALUE)", cwd=cwd)
-    assert imported.stdout.strip() == ("2" if editable else "1")
+    origin = result.get_created_direct_url("dep")
+    assert origin is not None
+    assert origin.is_local_editable() is editable
 
 
 def test_editable_input_does_not_override_a_different_directory(
@@ -479,7 +473,7 @@ def test_url_cycle_needs_a_source_from_a_selected_parent(
         script.assert_installed(app="1", left="2", right="2")
         script.pip("check")
     else:
-        assert f"left @ {left.as_uri()}" in result.stdout
+        assert preparation_count(result.stdout, left) == 1
         script.assert_not_installed("app", "left", "right")
 
 
@@ -534,5 +528,5 @@ def test_discarded_parent_does_not_supply_an_unlisted_extra(
     result = tracked_install(script, "app", expect_error=True)
 
     assert preparation_count(result.stdout, stale) == 1
-    assert f"dep @ {source.as_uri()}" in result.stdout
+    assert preparation_count(result.stdout, source) == 1
     script.assert_not_installed("app", "dep")

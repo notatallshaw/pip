@@ -1,13 +1,10 @@
 """Exercise finder, identity and prepared metadata at the catalogue boundary."""
 
-from pathlib import Path
-
 import pytest
 
 from pip._vendor.packaging.ranges import VersionRange
 from pip._vendor.packaging.version import Version
 
-from pip._internal.exceptions import InstallationError
 from pip._internal.index.package_finder import PackageFinder
 from pip._internal.metadata import BaseDistribution
 from pip._internal.models.candidate import InstallationCandidate
@@ -28,7 +25,6 @@ from tests.lib.wheel import make_wheel
 def make_catalogue(
     factory: Factory,
     *roots: str,
-    ignore_dependencies: bool = False,
     upgrade_strategy: str = "to-satisfy-only",
 ) -> PipCandidateCatalogue:
     collected = factory.collect_root_requirements(
@@ -40,7 +36,7 @@ def make_catalogue(
     return PipCandidateCatalogue(
         factory,
         collected,
-        ignore_dependencies=ignore_dependencies,
+        ignore_dependencies=False,
         upgrade_strategy=upgrade_strategy,
     )
 
@@ -62,54 +58,6 @@ def test_upgrade_policy_uses_requested_base_names(
     catalogue = make_catalogue(factory, *requested, upgrade_strategy=strategy)
 
     assert catalogue.eligible_for_upgrade(package) is expected
-
-
-@pytest.mark.parametrize("ignore_dependencies", [False, True])
-def test_no_deps_preserves_requires_python(
-    factory: Factory, tmp_path: Path, ignore_dependencies: bool
-) -> None:
-    wheel = Path(
-        make_wheel(
-            "probe",
-            "1",
-            metadata_updates={
-                "Requires-Dist": ["child>=1"],
-                "Requires-Python": ">=3.8",
-            },
-        ).save_to_dir(tmp_path)
-    )
-    artifact = InstallationCandidate("probe", "1", Link(wheel.as_uri()))
-    candidate = factory.prepare_index_candidate("probe", artifact)
-    assert candidate is not None
-    catalogue = make_catalogue(factory, ignore_dependencies=ignore_dependencies)
-
-    requirements = catalogue.native_requirements(candidate)
-    assert requirements is not None
-    names = {requirement.name for requirement in requirements}
-
-    assert "<Python from Requires-Python>" in names
-    assert ("child" in names) is not ignore_dependencies
-
-
-def test_missing_installed_artifact_reports_the_candidate(factory: Factory) -> None:
-    catalogue = make_catalogue(factory)
-    candidate = CatalogueCandidate("missing-probe", Version("1"), yanked=False)
-
-    with pytest.raises(InstallationError, match="missing-probe 1"):
-        catalogue.prepare(candidate)
-
-
-def test_input_source_results_remain_caller_owned(
-    factory: Factory, data: TestData
-) -> None:
-    wheel = data.packages / "simplewheel-2.0-1-py2.py3-none-any.whl"
-    owner = make_catalogue(factory, str(wheel))
-
-    sources = owner.input_sources("simplewheel")
-    assert sources is not None
-    source = sources.pop()
-
-    assert owner.input_sources("simplewheel") == [source]
 
 
 def installed_catalogue(

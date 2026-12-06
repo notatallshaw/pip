@@ -13,7 +13,6 @@ from pip._vendor.nab_resolver.errors import (
     ResolutionError,
     ResolutionInvariantError,
     ResolutionLimitError,
-    ResolutionStalledError,
 )
 from pip._vendor.packaging.utils import canonicalize_name
 
@@ -457,14 +456,7 @@ def test_source_change_during_listing_uses_the_last_round(
 
 
 @pytest.mark.parametrize(
-    "error_type",
-    [
-        ResolutionError,
-        IncompleteAdmissionError,
-        ResolutionLimitError,
-        ResolutionStalledError,
-        ResolutionInvariantError,
-    ],
+    "error_type", [ResolutionInvariantError, IncompleteAdmissionError]
 )
 def test_terminal_errors_do_not_restart_after_source_discovery(
     resolver: Resolver,

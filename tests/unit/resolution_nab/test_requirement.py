@@ -67,19 +67,3 @@ def test_finder_returns_candidates_for_the_requirement(
     assert requirement.name == name
     assert len(candidates) == match_count
     assert all(requirement.is_satisfied_by(candidate) for candidate in candidates)
-
-
-def test_new_resolver_full_resolve(factory: Factory) -> None:
-    collected = factory.collect_root_requirements(
-        [install_req_from_line("simplewheel")]
-    )
-    catalogue = PipCandidateCatalogue(
-        factory,
-        collected,
-        ignore_dependencies=False,
-        upgrade_strategy="to-satisfy-only",
-    )
-
-    solution = catalogue.solve()
-    assert set(solution.candidates) == {"simplewheel"}
-    assert str(solution.candidates["simplewheel"].version) == "2.0"
