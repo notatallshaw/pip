@@ -68,8 +68,10 @@ def unit_propagation(
     narrows.  Ranges only narrow until a backtrack, and a backtrack removes a
     suffix of the trail, so each clause records the trail entry that was its
     contradicting package's latest when the contradiction was read, and is
-    skipped while that entry survives.  An emptied range reads as both subset
-    and disjoint, so the contradiction epoch it advances voids every stamp.
+    skipped while that entry survives and its package has a nonempty range.
+    An emptied range reads as both subset and disjoint. The contradiction
+    epoch tells us when to recheck the range of the package that settled
+    each clause.
 
     Reference: https://github.com/dart-lang/pub/blob/master/doc/solver.md#unit-propagation
     """
@@ -80,6 +82,7 @@ def unit_propagation(
     stamps = resolver.clause_contradicted_by
     trail = solution._assignments  # noqa: SLF001 - same package
     by_package = solution._assignments_by_package  # noqa: SLF001
+    effective_ranges = solution._effective_range_cache  # noqa: SLF001
     epoch = solution.contradiction_epoch
     incompatibilities = resolver.incompatibilities
 
@@ -88,13 +91,19 @@ def unit_propagation(
     )
     while True:
         for incompatibility_index in related_indices:
-            # (entry, its trail index, epoch): skip while the entry stands.
+            # A surviving stamp still holds after an unrelated range empties.
             stamp = stamps[incompatibility_index]
             if (
                 stamp is not None
-                and stamp[2] == epoch
                 and stamp[1] < len(trail)
                 and trail[stamp[1]] is stamp[0]
+                and (
+                    stamp[2] == epoch
+                    or (
+                        (current := effective_ranges.get(stamp[0].package)) is not None
+                        and not current.is_empty
+                    )
+                )
             ):
                 continue
 
