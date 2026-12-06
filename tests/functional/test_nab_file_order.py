@@ -166,6 +166,29 @@ def test_try_another_file_when_preferred_wheel_has_inconsistent_metadata(
     script.assert_installed(pkg="1.0")
 
 
+def test_conflict_reports_dependencies_of_the_exact_wheel(
+    script: PipTestEnvironment,
+) -> None:
+    create_basic_wheel_for_package(script, "app", "2", depends=["lib==3", "absent"])
+    create_basic_wheel_for_package(script, "app", "2.0", depends=["lib==4"])
+    create_basic_wheel_for_package(script, "lib", "3")
+
+    result = script.pip(
+        "install",
+        "--no-index",
+        "--find-links",
+        script.scratch_path,
+        "app",
+        "lib==3",
+        expect_error=True,
+    )
+
+    assert result.returncode == 1
+    assert "app 2 depends on absent" in result.stdout
+    assert "app 2.0 depends on lib==4" in result.stdout
+    assert "app 2 depends on lib==3" not in result.stdout
+
+
 def test_named_remote_wheel_with_a_different_project_reports_an_installation_error(
     script: PipTestEnvironment,
 ) -> None:

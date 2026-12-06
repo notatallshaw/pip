@@ -53,7 +53,6 @@ __all__ = [
     "YankAdmissionKey",
 ]
 
-ProjectedVersionType = TypeVar("ProjectedVersionType", bound=Hashable)
 ClausePackageType = TypeVar("ClausePackageType", bound=Hashable)
 
 
@@ -342,7 +341,7 @@ class FileSearchProvider(
     def empty_requirements(
         self, clause: Incompatibility[FileSearchKey, int]
     ) -> Iterator[tuple[str, RangeType]]:
-        """Recover original requirements whose encoded candidate domains are empty."""
+        """Recover declared requirements whose encoded candidate domains are empty."""
         if clause.cause not in {
             IncompatibilityCause.ROOT,
             IncompatibilityCause.DEPENDENCY,
@@ -357,8 +356,12 @@ class FileSearchProvider(
             if isinstance(parent, FileMetadataKey):
                 data = self.prepared_data(parent.candidate)
                 allowed = data.dependencies[term.package]
-            else:
+            elif parent is ROOT:
                 allowed = self.roots[term.package]
+            else:
+                # Implicit base bindings retain their file identities in the proof.
+                continue
+
             yield (
                 term.package,
                 self.catalogue.intersect_ranges(
@@ -371,15 +374,13 @@ class FileSearchProvider(
         self,
         derivation: Incompatibility[ClausePackageType, int] | None,
         *,
-        version_of: Callable[[CandidateType], ProjectedVersionType],
-        range_type: type[RangeProtocol[ProjectedVersionType]],
         left_first: bool = True,
-    ) -> list[Incompatibility[object, ProjectedVersionType]]:
-        """Recover the original package version requirements from a conflict."""
+    ) -> list[Incompatibility[object, int]]:
+        """Recover package requirements from a conflict, retaining file identities."""
         # Only error reporting walks clauses outside the solver.
         from pip._vendor.nab_resolver.proofs import external_clauses  # noqa: PLC0415
 
-        projected: list[Incompatibility[object, ProjectedVersionType]] = []
+        projected: list[Incompatibility[object, int]] = []
         for clause in external_clauses(derivation, left_first=left_first):
             if clause.cause not in {
                 IncompatibilityCause.ROOT,
@@ -387,23 +388,16 @@ class FileSearchProvider(
             }:
                 continue
 
-            terms: list[Term[object, ProjectedVersionType]] = []
+            terms: list[Term[object, int]] = []
             for term in clause.terms:
-                # Solver-root terms share the proof with encoded catalogue packages.
                 package: object = term.package
+                allowed: RangeProtocol[int]
                 if isinstance(package, FileMetadataKey):
-                    candidate = self.items[package.candidate]
-                    named: object = candidate.package
-                    allowed = range_type.singleton(version_of(candidate))
-                elif isinstance(package, str):
+                    named: object = self.items[package.candidate].package
+                    allowed = self._token_ranges.singleton(package.candidate)
+                elif isinstance(package, str) or package is ROOT:
                     named = package
-                    allowed = range_type.empty()
-                    for token, candidate in self.items.items():
-                        if candidate.package == package and token in term.constraint:
-                            allowed |= range_type.singleton(version_of(candidate))
-                elif package is ROOT:
-                    named = ROOT
-                    allowed = range_type.full()
+                    allowed = term.constraint
                 else:
                     break
                 terms.append(Term(named, allowed, positive=term.is_positive()))
@@ -411,6 +405,19 @@ class FileSearchProvider(
                 if terms:
                     projected.append(Incompatibility(terms, cause=clause.cause))
         return projected
+
+    def matching_candidates(
+        self, package: str, allowed: RangeProtocol[int]
+    ) -> Iterator[CandidateType]:
+        """Recover registered files represented by a projected package range."""
+        token = self._exact_token(package, allowed)
+        if token is not None:
+            yield self.items[token]
+            return
+
+        for token in self.package_tokens.get(package, ()):
+            if token in allowed:
+                yield self.items[token]
 
     def identify(self, candidate: CandidateType) -> int:
         """Assign a stable identity without relying on the size of the catalogue."""
