@@ -25,6 +25,7 @@ from pip._vendor.nab_provider.catalogue.admission import (
     IncompleteAdmissionError,
     dependency_names,
 )
+from pip._vendor.nab_provider.catalogue.records import record_fields
 from pip._vendor.nab_provider.catalogue.release_search import PythonFileResolution
 from pip._vendor.nab_provider.catalogue.versions import (
     VersionCandidate,
@@ -90,7 +91,7 @@ class CatalogueCandidate(VersionCandidate):
     """Keep concrete finder files distinct at the same version."""
 
     __slots__ = ("artifact", "origin", "source_key")
-    __record_fields__ = (*VersionCandidate.__slots__, "artifact", "source_key")
+    __record_fields__ = (*record_fields(VersionCandidate), "artifact", "source_key")
     __record_init_fields__ = (
         "package",
         "version",
