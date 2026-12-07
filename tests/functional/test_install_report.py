@@ -6,6 +6,9 @@ from typing import Any
 import pytest
 from packaging.utils import canonicalize_name
 
+from tests.lib import create_basic_wheel_for_package
+from tests.lib.wheel import make_wheel
+
 from ..lib import PipTestEnvironment, TestData
 
 
@@ -305,14 +308,16 @@ def test_install_report_local_path_with_extras(
     """Test report remote editable."""
     project_path = tmp_path / "pkga"
     project_path.mkdir()
-    project_path.joinpath("pyproject.toml").write_text(textwrap.dedent("""\
+    project_path.joinpath("pyproject.toml").write_text(
+        textwrap.dedent("""\
             [project]
             name = "pkga"
             version = "1.0"
 
             [project.optional-dependencies]
             test = ["simple"]
-            """))
+            """)
+    )
     report_path = tmp_path / "report.json"
     script.pip(
         "install",
@@ -345,14 +350,16 @@ def test_install_report_editable_local_path_with_extras(
     """Test report remote editable."""
     project_path = tmp_path / "pkga"
     project_path.mkdir()
-    project_path.joinpath("pyproject.toml").write_text(textwrap.dedent("""\
+    project_path.joinpath("pyproject.toml").write_text(
+        textwrap.dedent("""\
             [project]
             name = "pkga"
             version = "1.0"
 
             [project.optional-dependencies]
             test = ["simple"]
-            """))
+            """)
+    )
     report_path = tmp_path / "report.json"
     script.pip(
         "install",
@@ -397,3 +404,163 @@ def test_install_report_to_stdout(
     report = json.loads(result.stdout)
     assert "install" in report
     assert len(report["install"]) == 1
+
+
+@pytest.mark.parametrize(
+    "explicit_extra", [False, True], ids=["base-root", "extra-with-url"]
+)
+def test_resolved_extras_keep_requested_metadata(
+    script: PipTestEnvironment, explicit_extra: bool
+) -> None:
+    create_basic_wheel_for_package(script, "app", "1", extras={"feature": ["child==1"]})
+    create_basic_wheel_for_package(script, "child", "1")
+    requirements = ["app[feature]" if explicit_extra else "app"]
+    if explicit_extra:
+        hidden = script.scratch_path / "hidden"
+        hidden.mkdir()
+        leaf = Path(make_wheel("leaf", "1").save_to_dir(hidden))
+        create_basic_wheel_for_package(
+            script, "bridge", "1", depends=[f"leaf @ {leaf.as_uri()}", "app==1"]
+        )
+    else:
+        create_basic_wheel_for_package(script, "bridge", "1", depends=["app[feature]"])
+    requirements.append("bridge")
+    report = script.scratch_path / "report.json"
+
+    result = script.pip_install_local(
+        "--report", report, *requirements, find_links=script.scratch_path
+    )
+
+    app = next(
+        item
+        for item in json.loads(report.read_text())["install"]
+        if item["metadata"]["name"] == "app"
+    )
+    assert app["requested"] is True
+    assert app["requested_extras"] == ["feature"]
+    requested = script.site_packages_path / "app-1.dist-info/REQUESTED"
+    result.did_create(requested.relative_to(script.base_path))
+
+
+@pytest.mark.parametrize("label", ["1", "1.0"])
+def test_index_metadata_can_replace_the_installed_file_at_the_same_version(
+    script: PipTestEnvironment, label: str
+) -> None:
+    installed = create_basic_wheel_for_package(
+        script,
+        "dep",
+        "1",
+        depends=["missing"],
+        extra_files={"dep/label.py": "value = 'installed'"},
+    )
+    script.pip("install", "--no-index", "--no-deps", installed)
+    installed.unlink()
+    replacement = create_basic_wheel_for_package(
+        script, "dep", label, extra_files={"dep/label.py": "value = 'replacement'"}
+    )
+    roots: list[str | Path] = ["dep"]
+    if label != "1":
+        roots.append(
+            create_basic_wheel_for_package(script, "other", "2", depends=["dep===1.0"])
+        )
+    report_path = script.scratch_path / "report.json"
+
+    result = script.pip_install_local(
+        "--report", report_path, *roots, find_links=script.scratch_path
+    )
+
+    dep = _install_dict(json.loads(report_path.read_text()))["dep"]
+    assert dep["download_info"]["url"] == replacement.as_uri()
+    assert not dep["is_direct"]
+    assert not result.get_created_direct_url("dep")
+    label_file = script.site_packages_path / "dep" / "label.py"
+    assert label_file.read_text(encoding="utf-8") == "value = 'replacement'"
+    script.assert_installed(dep=label)
+    script.pip("check")
+
+
+def test_discovered_source_reports_the_installed_direct_url(
+    script: PipTestEnvironment,
+) -> None:
+    dep = create_basic_wheel_for_package(script, "dep", "1")
+    create_basic_wheel_for_package(
+        script, "app", "1", depends=[f"dep @ {dep.as_uri()}"]
+    )
+    report = script.scratch_path / "report.json"
+
+    result = script.pip_install_local(
+        "--report", report, "app", find_links=script.scratch_path
+    )
+
+    selected = _install_dict(json.loads(report.read_text()))["dep"]
+    assert selected["is_direct"]
+    assert not selected["requested"]
+    assert selected["download_info"]["url"] == dep.as_uri()
+    origin = result.get_created_direct_url("dep")
+    assert origin is not None
+    assert origin.url == dep.as_uri()
+
+
+def test_rejected_source_keeps_the_index_artifact_in_the_report(
+    script: PipTestEnvironment,
+) -> None:
+    dep = create_basic_wheel_for_package(script, "dep", "1", extras={"feature": []})
+    create_basic_wheel_for_package(
+        script, "app", "2", depends=[f"dep @ {dep.as_uri()}", "missing"]
+    )
+    create_basic_wheel_for_package(script, "app", "1", depends=["dep>=1"])
+    report = script.scratch_path / "report.json"
+
+    result = script.pip_install_local(
+        "--report", report, "app", "dep[feature]==1", find_links=script.scratch_path
+    )
+
+    selected = _install_dict(json.loads(report.read_text()))
+    assert selected["app"]["metadata"]["version"] == "1"
+    assert not selected["dep"]["is_direct"]
+    assert selected["dep"]["requested"]
+    assert selected["dep"]["requested_extras"] == ["feature"]
+    assert not result.get_created_direct_url("dep")
+
+
+@pytest.mark.parametrize(
+    "with_extra,wrong_hash",
+    [
+        pytest.param(True, False, id="extra-alias"),
+        pytest.param(False, True, id="bad-checksum"),
+    ],
+)
+def test_index_self_url_keeps_source_mode_and_checks_hashes(
+    script: PipTestEnvironment, with_extra: bool, wrong_hash: bool
+) -> None:
+    path = script.scratch_path / "pkg-2.0-py2.py3-none-any.whl"
+    marker = ' ; extra == "speed"' if with_extra else ""
+    fragment = "egg=pkg" + ("&sha256=" + "0" * 64 if wrong_hash else "")
+    wheel = make_wheel(
+        name="pkg",
+        version="2.0",
+        metadata_updates={
+            "Provides-Extra": "speed",
+            "Requires-Dist": f"pkg @ {path.as_uri()}#{fragment}{marker}",
+        },
+    )
+    wheel.save_to(path)
+    requirement = "pkg[speed]==2.0" if with_extra else "pkg==2.0"
+    report = script.scratch_path / "report.json"
+    result = script.pip_install_local(
+        "--report",
+        report,
+        requirement,
+        find_links=script.scratch_path,
+        expect_error=wrong_hash,
+    )
+    if wrong_hash:
+        assert "THESE PACKAGES DO NOT MATCH THE HASHES" in result.stderr
+        script.assert_not_installed("pkg")
+        return
+
+    script.assert_installed(pkg="2.0")
+    script.pip("check")
+    installed = json.loads(report.read_text())["install"]
+    assert len(installed) == 1
+    assert installed[0]["is_direct"] is False

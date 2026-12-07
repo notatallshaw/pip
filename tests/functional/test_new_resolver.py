@@ -3,6 +3,7 @@ import pathlib
 import sys
 import textwrap
 from collections.abc import Callable
+from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
 import pytest
@@ -13,6 +14,11 @@ from tests.lib import (
     create_basic_sdist_for_package,
     create_basic_wheel_for_package,
     create_test_package_with_setup,
+)
+from tests.lib.resolver import (
+    preparation_count,
+    source_restart_positions,
+    tracked_install,
 )
 from tests.lib.venv import VirtualEnvironment
 from tests.lib.wheel import make_wheel
@@ -398,9 +404,8 @@ def test_new_resolver_requires_python_error(script: PipTestEnvironment) -> None:
         expect_error=True,
     )
 
-    message = (
-        "Package 'base' requires a different Python: "
-        "{}.{}.{} not in '<2'".format(*sys.version_info[:3])
+    message = "Package 'base' requires a different Python: {}.{}.{} not in '<2'".format(
+        *sys.version_info[:3]
     )
     assert message in result.stderr, str(result)
 
@@ -1045,49 +1050,32 @@ class TestExtraMerge:
 
 
 def test_new_resolver_build_directory_error_zazo_19(script: PipTestEnvironment) -> None:
-    """https://github.com/pradyunsg/zazo/issues/19#issuecomment-631615674
-
-    This will first resolve like this:
-
-    1. Pin pkg-b==2.0.0 (since pkg-b has fewer choices)
-    2. Pin pkg-a==3.0.0 -> Conflict due to dependency pkg-b<2
-    3. Pin pkg-b==1.0.0
-
-    Since pkg-b is only available as sdist, both the first and third steps
-    would trigger building from source. This ensures the preparer can build
-    different versions of a package for the resolver.
-
-    The preparer would fail with the following message if the different
-    versions end up using the same build directory::
-
-        ERROR: pip can't proceed with requirements 'pkg-b ...' due to a
-        pre-existing build directory (...). This is likely due to a previous
-        installation that failed. pip is being responsible and not assuming it
-        can delete this. Please delete it and try again.
-    """
+    """Build two backtracked sdist versions in separate directories."""
     create_basic_wheel_for_package(
         script,
         "pkg_a",
         "3.0.0",
         depends=["pkg-b<2"],
     )
-    create_basic_wheel_for_package(script, "pkg_a", "2.0.0")
-    create_basic_wheel_for_package(script, "pkg_a", "1.0.0")
+    create_basic_wheel_for_package(script, "pkg_a", "2.0.0", depends=["pkg-b<1"])
+    create_basic_wheel_for_package(script, "pkg_a", "1.0.0", depends=["pkg-b<1"])
 
     create_basic_sdist_for_package(script, "pkg_b", "2.0.0")
     create_basic_sdist_for_package(script, "pkg_b", "1.0.0")
 
-    script.pip(
+    result = script.pip(
         "install",
         "--no-build-isolation",
         "--no-cache-dir",
         "--no-index",
         "--find-links",
         script.scratch_path,
-        "pkg-a",
         "pkg-b",
+        "pkg-a",
     )
     script.assert_installed(pkg_a="3.0.0", pkg_b="1.0.0")
+    assert "pkg_b-2.0.0.tar.gz" in result.stdout
+    assert "pkg_b-1.0.0.tar.gz" in result.stdout
 
 
 def test_new_resolver_upgrade_same_version(script: PipTestEnvironment) -> None:
@@ -1159,9 +1147,8 @@ def test_new_resolver_no_deps_checks_requires_python(
         expect_error=True,
     )
 
-    message = (
-        "Package 'base' requires a different Python: "
-        "{}.{}.{} not in '<2'".format(*sys.version_info[:3])
+    message = "Package 'base' requires a different Python: {}.{}.{} not in '<2'".format(
+        *sys.version_info[:3]
     )
     assert message in result.stderr
 
@@ -2409,19 +2396,19 @@ def test_new_resolver_dont_backtrack_on_conflicting_constraints_on_extras(
         *(to_install if not swap_order else reversed(to_install)),
         expect_error=True,
     )
-    assert (
-        "pkg-2.0" not in result.stdout or "pkg-1.0" not in result.stdout
-    ), "Should only try one of 1.0, 2.0 depending on order"
+    assert "pkg-2.0" not in result.stdout or "pkg-1.0" not in result.stdout, (
+        "Should only try one of 1.0, 2.0 depending on order"
+    )
     assert "Reporter.starting()" in result.stdout, (
         "This should never fail unless the debug reporting format has changed,"
         " in which case the other assertions in this test need to be reviewed."
     )
-    assert (
-        "Reporter.rejecting_candidate" not in result.stdout
-    ), "Should be able to conclude conflict before even selecting a candidate"
-    assert (
-        "conflict is caused by" in result.stdout
-    ), "Resolver should be trivially able to find conflict cause"
+    assert "Reporter.rejecting_candidate" not in result.stdout, (
+        "Should be able to conclude conflict before even selecting a candidate"
+    )
+    assert "conflict is caused by" in result.stdout, (
+        "Resolver should be trivially able to find conflict cause"
+    )
 
 
 def test_new_resolver_respect_user_requested_if_extra_is_installed(
@@ -2572,3 +2559,57 @@ def test_new_resolver_comes_from_with_extra(
     assert "(from pkg[ext])" in result.stdout
     assert "(from pkg)" not in result.stdout
     script.assert_installed(pkg="1.0", dep="1.0")
+
+
+def late_url_wheels(script: PipTestEnvironment) -> tuple[Path, Path]:
+    """Make an older app release supply the dependency missing from the index."""
+    create_basic_wheel_for_package(script, "dep", "1.0")
+    hidden = script.scratch_path / "hidden"
+    hidden.mkdir()
+    direct = create_basic_wheel_for_package(script, "dep", "3.0")
+    direct = direct.rename(hidden / direct.name)
+    newer = create_basic_wheel_for_package(script, "app", "2.0", depends=["dep>=2"])
+    older = make_wheel(
+        name="app",
+        version="1.0",
+        metadata_updates={"Requires-Dist": f"dep @ {direct.as_uri()}"},
+    )
+    return Path(older.save_to_dir(script.scratch_path)), newer
+
+
+@pytest.mark.parametrize("explicit", [False, True], ids=["backtrack", "explicit-root"])
+def test_discovering_a_source_does_not_reprepare_wheels(
+    script: PipTestEnvironment, explicit: bool
+) -> None:
+    older, newer = late_url_wheels(script)
+
+    result = tracked_install(script, older if explicit else "app")
+
+    script.assert_installed(app="1.0", dep="3.0")
+    assert preparation_count(result.stdout, older) == 1
+    if not explicit:
+        assert preparation_count(result.stdout, newer) == 1
+    assert len(source_restart_positions(result.stdout)) == 1
+
+
+def test_backtracking_reads_the_preferred_requested_wheel_once(
+    script: PipTestEnvironment,
+) -> None:
+    for version in (1, 2, 3):
+        create_basic_wheel_for_package(script, "blocker", str(version))
+    create_basic_wheel_for_package(script, "hub", "2", depends=["blocker>=2"])
+    create_basic_wheel_for_package(script, "hub", "1", depends=["blocker>=1"])
+    apps = [
+        create_basic_wheel_for_package(script, "app", str(version), depends=["parent"])
+        for version in range(1, 5)
+    ]
+    for version in range(1, 6):
+        create_basic_wheel_for_package(
+            script, "parent", str(version), depends=["blocker<2"]
+        )
+
+    result = tracked_install(script, "app", "hub")
+
+    script.assert_installed(app="4", parent="5", hub="1", blocker="1")
+    assert preparation_count(result.stdout, apps[-1]) == 1
+    assert all(preparation_count(result.stdout, app) == 0 for app in apps[:-1])

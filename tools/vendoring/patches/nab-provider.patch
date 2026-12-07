@@ -1,0 +1,4332 @@
+diff --git a/src/pip/_vendor/nab_provider/__init__.py b/src/pip/_vendor/nab_provider/__init__.py
+--- a/src/pip/_vendor/nab_provider/__init__.py
++++ b/src/pip/_vendor/nab_provider/__init__.py
+@@ -1,15 +1 @@
+-"""Python packaging rules and candidates for the generic resolver.
+-
+-Supported imports:
+-
+-    nab_provider.diagnostics  Diagnostic, ResolutionMessage
+-    nab_provider.priority  compute_tier
+-    nab_provider.ranges  VersionRange
+-    nab_provider.records  IndexConfig
+-    nab_provider.target  ResolveTarget
+-    nab_provider.environment  classify_dependency, marker_environment
+-    nab_provider.requirements_file  expand_project_requirements
+-    nab_provider.preference  PreferenceSearch, PreferenceScope, PreparationStatus,
+-                             PreferenceCatalogue, DependencyData,
+-                             IncompletePreferenceError, UnavailableMetadataError
+-"""
++"""Prepared candidate resolution for pip."""
+diff --git a/src/pip/_vendor/nab_provider/catalogue/__init__.py b/src/pip/_vendor/nab_provider/catalogue/__init__.py
+new file mode 100644
+--- /dev/null
++++ b/src/pip/_vendor/nab_provider/catalogue/__init__.py
+@@ -0,0 +1,22 @@
++"""Select compatible Python package files and explain why a yanked file was chosen.
++
++Supported imports:
++
++    nab_candidates.resolution      CandidateResolution, CandidateSelection
++    nab_candidates.release_search  PythonFileResolution
++    nab_candidates.file_search     CandidateCatalogue, FileSearchProvider,
++                                   CatalogueAdmission, CandidateTokens, FileMetadataKey,
++                                   YankAdmissionKey, FileSearchKey
++    nab_candidates.versions        VersionCandidateCatalogue, VersionCandidate,
++                                   VersionCandidateMetadata, is_pin
++    nab_candidates.admission       DependencyMetadata,
++                                   AdmissionCatalogue, YankAdmissionSearch,
++                                   AdmissionScope, AdmissionStatus,
++                                   IncompleteAdmissionError, UnavailableMetadataError
++    nab_candidates.lookahead       DecisionConflict, RangeConflict,
++                                   find_dependency_conflict, queue_blocker,
++                                   scan_release_batch, LOOKAHEAD_ABORT_THRESHOLD,
++                                   MAX_FORCE_BACKTRACKS_PER_PACKAGE
++    nab_candidates.records         CandidateIdentity, Record, HashableRecord,
++                                   record_fields, replace_record
++"""
+diff --git a/src/pip/_vendor/nab_provider/catalogue/_compat.py b/src/pip/_vendor/nab_provider/catalogue/_compat.py
+new file mode 100644
+--- /dev/null
++++ b/src/pip/_vendor/nab_provider/catalogue/_compat.py
+@@ -0,0 +1,13 @@
++"""Use typing.override when available and the identity decorator on older Python."""
++
++from __future__ import annotations
++
++import typing
++from typing import TYPE_CHECKING
++
++__all__ = ["override"]
++
++if TYPE_CHECKING:
++    from typing_extensions import override
++else:
++    override = getattr(typing, "override", lambda method: method)
+diff --git a/src/pip/_vendor/nab_provider/catalogue/admission.py b/src/pip/_vendor/nab_provider/catalogue/admission.py
+new file mode 100644
+--- /dev/null
++++ b/src/pip/_vendor/nab_provider/catalogue/admission.py
+@@ -0,0 +1,887 @@
++"""Check whether selected requirements permit using a yanked package file."""
++
++from __future__ import annotations
++
++from abc import ABC, abstractmethod
++from collections import deque
++from collections.abc import Hashable
++from enum import Enum, auto
++from typing import TYPE_CHECKING, Final, Generic, Protocol, TypeVar
++
++from nab_resolver.errors import (
++    ResolutionError,
++    ResolutionInvariantError,
++    ResolutionLimitError,
++    ResolutionTerminatedError,
++)
++from nab_resolver.ranges import Range
++from nab_resolver.resolver import BaseProvider, Resolver, ResolverStats
++
++from .candidate_tokens import CandidateTokenRange
++from .records import CandidateIdentity
++
++if TYPE_CHECKING:
++    from collections.abc import Callable, Collection, Mapping, Sequence
++    from collections.abc import Set as AbstractSet
++    from typing import TypeGuard
++
++    from typing_extensions import override as _override
++
++    from nab_resolver.types import RangeProtocol
++else:
++    MethodType = TypeVar("MethodType")
++
++    def _override(method: MethodType) -> MethodType:
++        """Keep override annotations free of runtime dependencies on Python 3.10."""
++        return method
++
++
++__all__ = [
++    "UNLISTED_FILE_TOKEN",
++    "AdmissionCatalogue",
++    "AdmissionScope",
++    "AdmissionStatus",
++    "DependencyMetadata",
++    "IncompleteAdmissionError",
++    "UnavailableMetadataError",
++    "YankAdmissionSearch",
++]
++
++# Real file tokens start at one. An ordinary range can reserve zero for files
++# that an exact edge has yet to disclose.
++UNLISTED_FILE_TOKEN: Final = 0
++
++CandidateType = TypeVar("CandidateType", bound=CandidateIdentity)
++RangeType = TypeVar("RangeType")
++PinnedRequirementType = TypeVar("PinnedRequirementType")
++CovariantRangeType = TypeVar(  # noqa: PLC0105 - spell out covariance.
++    "CovariantRangeType", covariant=True
++)
++CovariantPinnedRequirementType = TypeVar(  # noqa: PLC0105 - spell out covariance.
++    "CovariantPinnedRequirementType", covariant=True
++)
++StatisticsPackageType = TypeVar("StatisticsPackageType", bound=Hashable)
++
++
++class DependencyMetadata(Protocol[CovariantRangeType, CovariantPinnedRequirementType]):
++    """Prepared dependency ranges and original admission declarations."""
++
++    @property
++    def dependencies(self) -> Mapping[str, CovariantRangeType]:
++        """Dependency ranges belonging to this exact candidate."""
++        ...
++
++    @property
++    def pins(self) -> Sequence[CovariantPinnedRequirementType]:
++        """Original exact-pin declarations from this candidate."""
++        ...
++
++
++class AdmissionCatalogue(Protocol[CandidateType, RangeType, PinnedRequirementType]):
++    """Use stable candidate lists and append-only, immutable dependency facts.
++
++    Each candidate's identity and existing dependency facts stay fixed.
++    Incomplete-proof caches use the fact count as their revision.
++    Record a listing failure before returning its query.
++    """
++
++    @property
++    def facts(
++        self,
++    ) -> Mapping[
++        CandidateType, DependencyMetadata[RangeType, PinnedRequirementType] | None
++    ]:
++        """Prepared candidate facts; None records rejected metadata."""
++        ...
++
++    @property
++    def missing_listings(self) -> AbstractSet[str]:
++        """Package listings whose absence has not been established."""
++        ...
++
++    def choices(self, package: str) -> Sequence[CandidateType]:
++        """Return all fixed candidate identities for one package."""
++        ...
++
++    def ordered(self, package: str, allowed: RangeType, /) -> Sequence[CandidateType]:
++        """Order candidates within the supplied version bounds."""
++        ...
++
++    def full_range(self) -> RangeType:
++        """Return the identity for version-range intersection."""
++        ...
++
++    def intersect_ranges(self, left: RangeType, right: RangeType) -> RangeType:
++        """Intersect two ranges using the native version algebra."""
++        ...
++
++    def range_contains(self, candidate: CandidateType, allowed: RangeType) -> bool:
++        """Test a candidate version against native bounds."""
++        ...
++
++    def pin_allows(self, pin: PinnedRequirementType, candidate: CandidateType) -> bool:
++        """Check whether an original pin permits this yanked candidate."""
++        ...
++
++    def pin_project(self, pin: PinnedRequirementType) -> str:
++        """Return the normalized project named by an original pin."""
++        ...
++
++    def base_name(self, package: str) -> str:
++        """Remove an extras proxy from a package identifier."""
++        ...
++
++    def base_candidate(self, candidate: CandidateType) -> CandidateType:
++        """Return the matching base identity for an extra candidate."""
++        ...
++
++
++def dependency_names(
++    package: str, base: str, dependencies: Collection[str]
++) -> Collection[str]:
++    """Include the base artifact required by an extra even if its metadata omits it."""
++    if base != package and base not in dependencies:
++        return (*dependencies, base)
++
++    return dependencies
++
++
++class UnavailableMetadataError(Exception):
++    """Unread metadata cannot establish the failure of a preferred choice."""
++
++
++class AdmissionScope(Generic[CandidateType]):
++    """Keep selected ancestors fixed and selected non-yanked packages non-yanked."""
++
++    __slots__ = ("_fixed", "_live", "_target")
++
++    def __init__(
++        self,
++        fixed: frozenset[CandidateType] = frozenset(),
++        live: frozenset[str] = frozenset(),
++        target: str = "",
++    ) -> None:
++        """Fix selected ancestors and preserve the required non-yanked choices."""
++        self._fixed: Final[frozenset[CandidateType]] = fixed
++        self._live: Final[frozenset[str]] = live
++        self._target: Final[str] = target
++
++    @property
++    def fixed(self) -> frozenset[CandidateType]:
++        """Candidate identities fixed by independently grounded ancestors."""
++        return self._fixed
++
++    @property
++    def live(self) -> frozenset[str]:
++        """Package bases restricted to non-yanked choices."""
++        return self._live
++
++    @property
++    def target(self) -> str:
++        """Package whose non-yanked alternatives this query must retain."""
++        return self._target
++
++    @_override
++    def __hash__(self) -> int:
++        """Hash the immutable query restrictions."""
++        return hash((self.fixed, self.live, self.target))
++
++    @_override
++    def __eq__(self, other: object) -> bool:
++        """Compare each restriction without inspecting candidate metadata."""
++        if not isinstance(other, AdmissionScope):
++            return NotImplemented
++
++        return (self.fixed, self.live, self.target) == (
++            other.fixed,
++            other.live,
++            other.target,
++        )
++
++
++class AdmissionStatus(Enum):
++    """Whether non-yanked alternatives allow preparing a yanked candidate."""
++
++    ALLOWED = auto()
++    IMPOSSIBLE = auto()
++    INCOMPLETE = auto()
++
++
++class IncompleteAdmissionError(ResolutionError):
++    """An interrupted or unknown query cannot prove that live choices fail."""
++
++
++# Cache proofs by scope and the exact selected candidate identities.
++_Context = tuple[AdmissionScope[CandidateType], frozenset[CandidateType]]
++
++
++class _SuspendSearchError(Exception):
++    """Suspend the current resolver callback while a proof is outstanding."""
++
++
++class _ProofRequestError(
++    _SuspendSearchError, Generic[CandidateType, RangeType, PinnedRequirementType]
++):
++    """Return control to the admission search that requested this proof."""
++
++    def __init__(
++        self,
++        search: YankAdmissionSearch[CandidateType, RangeType, PinnedRequirementType],
++        proof: AdmissionScope[CandidateType] | _Context[CandidateType],
++    ) -> None:
++        super().__init__("a admission proof is required")
++        self.search = search
++        self.proof = proof
++
++    def resume(self, stack: list[AdmissionScope[CandidateType]]) -> None:
++        """Schedule a live scope or check the requesting assignment's context."""
++        if isinstance(self.proof, AdmissionScope):
++            stack.append(self.proof)
++        else:
++            self.search.check_context(self.proof)
++
++
++def _requested_by(
++    error: _SuspendSearchError,
++    search: YankAdmissionSearch[CandidateType, RangeType, PinnedRequirementType],
++) -> TypeGuard[_ProofRequestError[CandidateType, RangeType, PinnedRequirementType]]:
++    """Narrow the proof to the candidate type of the search that requested it."""
++    return isinstance(error, _ProofRequestError) and error.search is search
++
++
++class YankAdmissionSearch(
++    ABC, Generic[CandidateType, RangeType, PinnedRequirementType]
++):
++    """Check non-yanked alternatives while keeping earlier choices fixed."""
++
++    def __init__(
++        self,
++        roots: Mapping[str, RangeType],
++        input_pins: Sequence[PinnedRequirementType],
++        constraints: Mapping[str, RangeType],
++        *,
++        max_steps: int = 100_000,
++        refresh_incomplete: bool = False,
++        exact_dependencies: Callable[[CandidateType], Sequence[CandidateType]]
++        | None = None,
++        extend_exact_listings: bool = False,
++        discover_unseen: bool = False,
++    ) -> None:
++        """Retain shared facts and the original target declarations."""
++        self.roots = roots
++        self.input_pins = input_pins
++        self.constraints = constraints
++        self.remaining = max_steps
++        self.refresh_incomplete = refresh_incomplete
++        self.exact_dependencies = exact_dependencies
++        self.extend_exact_listings = extend_exact_listings
++        self.discover_unseen = discover_unseen
++        self.exact_files: dict[str, dict[CandidateType, None]] = {}
++        self.open_file_domains: set[str] = set()
++        self.stats: ResolverStats[Hashable] = ResolverStats()
++
++        self.outcomes: dict[AdmissionScope[CandidateType], AdmissionStatus] = {}
++        self.incomplete_facts: dict[AdmissionScope[CandidateType], int] = {}
++        self.refuted: set[_Context[CandidateType]] = set()
++        self.possible: dict[_Context[CandidateType], int] = {}
++
++    def spend(self, steps: int) -> None:
++        """Charge work from any resolver query against the cumulative limit."""
++        self.remaining -= steps
++        if self.remaining < 0:
++            message = "live admission analysis is incomplete: search limit reached"
++            raise ResolutionLimitError(message)
++
++    def require_remaining_rounds(self) -> None:
++        """Stop before querying the catalogue if the search has used its last round."""
++        if self.remaining <= 0:
++            message = "live admission analysis is incomplete: search limit reached"
++            raise ResolutionLimitError(message)
++
++    @property
++    @abstractmethod
++    def catalogue(
++        self,
++    ) -> AdmissionCatalogue[CandidateType, RangeType, PinnedRequirementType]:
++        """Return the candidate catalogue used throughout the search."""
++        ...
++
++    def record_solver_stats(self, stats: ResolverStats[StatisticsPackageType]) -> None:
++        """Accumulate scalar and per-package work across all scoped queries."""
++        for name in ResolverStats.__slots__:
++            value = getattr(stats, name)
++            if isinstance(value, int):
++                setattr(self.stats, name, getattr(self.stats, name) + value)
++            else:
++                target = getattr(self.stats, name)
++                for package, count in value.items():
++                    target[package] += count
++
++    def parents(
++        self, candidate: CandidateType, selected: Mapping[str, CandidateType]
++    ) -> frozenset[CandidateType]:
++        """Find ancestors reachable from roots without the candidate's metadata."""
++        base = candidate.base
++        parents = self._grounded_parents(selected, excluded_base=base)
++        pending = [name for name, value in selected.items() if value.base == base]
++        pending.extend((base, candidate.package))
++
++        ancestors: set[str] = set()
++        while pending:
++            for parent in parents.get(pending.pop(), ()):
++                if parent not in ancestors:
++                    ancestors.add(parent)
++                    pending.append(parent)
++        return frozenset(selected[name] for name in ancestors)
++
++    def _grounded_parents(
++        self, selected: Mapping[str, CandidateType], *, excluded_base: str
++    ) -> dict[str, list[str]]:
++        """Index the edges reachable without reading the candidate under review."""
++        parents: dict[str, list[str]] = {}
++        demanded = set(self.roots)
++        pending = deque(self.roots)
++        pins: dict[str, list[PinnedRequirementType]] = {}
++        for pin in self.input_pins:
++            pins.setdefault(self.catalogue.pin_project(pin), []).append(pin)
++
++        waiting: dict[str, list[str]] = {}
++        while pending:
++            name = pending.popleft()
++            try:
++                parent = selected[name]
++            except KeyError:
++                continue
++            base = parent.base
++            if base == excluded_base:
++                continue
++
++            data = self.catalogue.facts.get(parent)
++            if data is None:
++                continue
++
++            # A later reachable parent can supply the pin this package needs.
++            if parent.yanked and not any(
++                self.catalogue.pin_allows(pin, parent) for pin in pins.get(base, ())
++            ):
++                waiting.setdefault(base, []).append(name)
++                continue
++
++            for child in dependency_names(name, base, data.dependencies):
++                parents.setdefault(child, []).append(name)
++                if child not in demanded:
++                    demanded.add(child)
++                    pending.append(child)
++
++            for pin in data.pins:
++                project = self.catalogue.pin_project(pin)
++                pins.setdefault(project, []).append(pin)
++                pending.extend(waiting.pop(project, ()))
++
++        return parents
++
++    def fixed_range(
++        self, candidate: CandidateType, parents: frozenset[CandidateType]
++    ) -> RangeType:
++        """Intersect target requirements from inputs and reachable selected parents."""
++        required = {
++            candidate.base,
++            candidate.package,
++        }
++        allowed = self.catalogue.full_range()
++        declarations = [self.roots]
++        for parent in parents:
++            data = self.catalogue.facts.get(parent)
++            if data is None:
++                name = parent.package
++                version = parent.label
++                message = (
++                    f"missing dependency metadata for fixed parent {name}=={version}"
++                )
++                raise ResolutionInvariantError(message)
++
++            declarations.append(data.dependencies)
++        for dependencies in declarations:
++            for package, version_range in dependencies.items():
++                if self.catalogue.base_name(package) == candidate.base:
++                    required.add(package)
++                    allowed = self.catalogue.intersect_ranges(allowed, version_range)
++        for package in required:
++            allowed = self.catalogue.intersect_ranges(
++                allowed, self.constraints.get(package, self.catalogue.full_range())
++            )
++        return allowed
++
++    def _has_exact_parent(
++        self, candidate: CandidateType, parents: frozenset[CandidateType]
++    ) -> bool:
++        """Check whether an ancestor fixes this identity or an extra's base."""
++        exact_dependencies = self.exact_dependencies
++        if exact_dependencies is None:
++            return False
++
++        for parent in parents:
++            for child in exact_dependencies(parent):
++                if child == candidate:
++                    return True
++
++                # An extra constrains only its own base artifact.
++                if (
++                    child.package != child.base
++                    and self.catalogue.base_candidate(child) == candidate
++                ):
++                    return True
++        return False
++
++    def _has_live_alternative(self, base: str, allowed: RangeType) -> bool:
++        """Include discovered exact sources when deciding whether to search."""
++        catalogue = self.catalogue
++        return any(
++            not choice.yanked and catalogue.range_contains(choice, allowed)
++            for choice in self.exact_files.get(base, ())
++        ) or any(not choice.yanked for choice in catalogue.ordered(base, allowed))
++
++    def check(
++        self,
++        candidate: CandidateType,
++        selected: Mapping[str, CandidateType],
++        scope: AdmissionScope[CandidateType],
++        *,
++        known_live_source: Callable[[str], bool] | None = None,
++    ) -> AdmissionStatus:
++        """Request non-yanked alternatives before preparing yanked metadata."""
++        if not candidate.yanked:
++            return AdmissionStatus.ALLOWED
++
++        parents = self.parents(candidate, selected)
++        allowed = self.fixed_range(candidate, parents)
++        if not self.catalogue.range_contains(candidate, allowed):
++            return AdmissionStatus.IMPOSSIBLE
++
++        base = candidate.base
++        exact_parent = self._has_exact_parent(candidate, parents)
++        if (
++            not exact_parent
++            and not self.discover_unseen
++            and not self._has_live_alternative(base, allowed)
++            and (known_live_source is None or not known_live_source(base))
++        ):
++            # A cached file can survive a failed listing of its alternatives.
++            return (
++                AdmissionStatus.INCOMPLETE
++                if base in self.catalogue.missing_listings
++                else AdmissionStatus.ALLOWED
++            )
++
++        live = (
++            scope.live
++            | {base}
++            | {value.base for value in selected.values() if not value.yanked}
++        )
++        query = AdmissionScope(parents, frozenset(live), base)
++
++        # Append-only fact counts identify the revision behind each proof.
++        outcome = self.outcomes.get(query)
++        if outcome is AdmissionStatus.INCOMPLETE:
++            if not self.refresh_incomplete or self.incomplete_facts.get(query) == len(
++                self.catalogue.facts
++            ):
++                return outcome
++
++            outcome = None
++        if outcome is None:
++            if not scope.live < query.live:
++                message = "live admission analysis is incomplete: cyclic query"
++                raise ResolutionInvariantError(message)
++
++            raise _ProofRequestError(self, query)
++
++        context = (scope, frozenset(selected.values()))
++        if context in self.refuted:
++            return AdmissionStatus.IMPOSSIBLE
++        if self.possible.get(context) != len(self.catalogue.facts):
++            raise _ProofRequestError(self, context)
++
++        return AdmissionStatus.ALLOWED
++
++    def run(
++        self,
++        callback: Callable[[AdmissionScope[CandidateType]], dict[str, CandidateType]],
++    ) -> dict[str, CandidateType]:
++        """Retry scopes after failed proofs and return a complete solution."""
++        stack = [AdmissionScope[CandidateType]()]
++        while True:
++            self.require_remaining_rounds()
++
++            scope = stack[-1]
++            # Unwind the callback before a prerequisite consumes the shared budget.
++            try:
++                selected = callback(scope)
++            except _SuspendSearchError as request:
++                if not _requested_by(request, self):
++                    raise
++
++                request.resume(stack)
++            except ResolutionTerminatedError:
++                raise
++            except ResolutionError as exc:
++                if len(stack) == 1:
++                    raise
++
++                self.record_failure(scope, exc)
++                stack.pop()
++            else:
++                if scope.target and not any(
++                    value.base == scope.target for value in selected.values()
++                ):
++                    message = (
++                        "live admission analysis is incomplete: target disappeared"
++                    )
++                    raise ResolutionInvariantError(message)
++
++                return selected
++
++    def record_failure(
++        self, scope: AdmissionScope[CandidateType], error: ResolutionError
++    ) -> None:
++        """Retain a failed scope and the metadata revision supporting its result."""
++        incomplete = isinstance(error, IncompleteAdmissionError)
++        self.outcomes[scope] = (
++            AdmissionStatus.INCOMPLETE if incomplete else AdmissionStatus.IMPOSSIBLE
++        )
++        if incomplete:
++            self.incomplete_facts[scope] = len(self.catalogue.facts)
++
++    def _selected_data(
++        self, package: str, selected: Mapping[str, CandidateType]
++    ) -> tuple[CandidateType, DependencyMetadata[RangeType, PinnedRequirementType]]:
++        """Return the chosen candidate and the dependency facts supporting its proof."""
++        if package not in selected:
++            message = (
++                f"cannot explain yanked admission: no selected candidate for {package}"
++            )
++            raise ResolutionInvariantError(message)
++
++        candidate = selected[package]
++        data = self.catalogue.facts.get(candidate)
++        if data is None:
++            message = f"cannot explain yanked admission: missing metadata for {package}"
++            raise ResolutionInvariantError(message)
++
++        return candidate, data
++
++    def explain(
++        self, selected: Mapping[str, CandidateType]
++    ) -> dict[str, tuple[str, ...]]:
++        """Find an allowing input or dependency pin for each selected yank."""
++        declarations: dict[str, list[tuple[PinnedRequirementType, str]]] = {}
++        for requirement in self.input_pins:
++            declarations.setdefault(self.catalogue.pin_project(requirement), []).append(
++                (requirement, f"input pin {requirement}")
++            )
++
++        pending = deque(self.roots)
++        demanded = set(self.roots)
++        expanded: set[str] = set()
++        waiting: dict[str, set[str]] = {}
++        sources: dict[str, tuple[str, ...]] = {}
++
++        while pending:
++            package = pending.popleft()
++            candidate, data = self._selected_data(package, selected)
++            base = candidate.base
++
++            # An unadmitted yanked parent cannot supply pins to its children.
++            if candidate.yanked:
++                source = next(
++                    (
++                        text
++                        for requirement, text in declarations.get(base, ())
++                        if self.catalogue.pin_allows(requirement, candidate)
++                    ),
++                    None,
++                )
++                if source is None:
++                    waiting.setdefault(base, set()).add(package)
++                    continue
++
++                sources.setdefault(base, (source,))
++
++            expanded.add(package)
++            for child in dependency_names(package, base, data.dependencies):
++                if child not in demanded:
++                    demanded.add(child)
++                    pending.append(child)
++
++            for requirement in data.pins:
++                base = self.catalogue.pin_project(requirement)
++                name = candidate.package
++                label = candidate.label
++                text = f"{name}=={label} requires {requirement}"
++                declarations.setdefault(base, []).append((requirement, text))
++                pending.extend(sorted(waiting.pop(base, ())))
++
++        if expanded != set(selected):
++            message = "cannot explain yanked admission: selection is not rooted"
++            raise ResolutionInvariantError(message)
++
++        return sources
++
++    def check_context(self, context: _Context[CandidateType]) -> None:
++        """Check for known conflicts after the requesting solver unwinds."""
++        provider = _KnownFacts(
++            self.catalogue,
++            self.constraints,
++            context,
++            exact_dependencies=self.exact_dependencies,
++            extend_exact_listings=self.extend_exact_listings,
++        )
++        solver: Resolver[str, int] = Resolver(
++            provider, range_type=CandidateTokenRange, max_iterations=self.remaining
++        )
++        refuted = False
++        try:
++            roots = {
++                name: provider.encode(name, allowed)
++                for name, allowed in self.roots.items()
++            }
++            solver.resolve(roots)
++        except UnavailableMetadataError:
++            # An unfinished file domain cannot refute this selected context.
++            pass
++        except ResolutionTerminatedError:
++            raise
++        except ResolutionError as exc:
++            if exc.incompatibility is None:
++                message = "live admission analysis is incomplete: context check stopped"
++                raise IncompleteAdmissionError(message) from exc
++
++            refuted = True
++        finally:
++            self.record_solver_stats(solver.stats)
++            self.spend(solver.stats.rounds)
++
++        if refuted:
++            self.refuted.add(context)
++        else:
++            self.possible[context] = len(self.catalogue.facts)
++
++
++def encode_dependencies(
++    candidate: CandidateType,
++    dependencies: Mapping[str, RangeType],
++    exact_dependencies: Callable[[CandidateType], Sequence[CandidateType]] | None,
++    encode_range: Callable[[str, RangeType], Range[int]],
++    encode_candidate: Callable[[CandidateType, RangeType], Range[int]],
++) -> dict[str, Range[int]]:
++    """Refine prepared dependency edges with conjunctive candidate identities."""
++    exact: dict[str, Range[int]] = {}
++    if exact_dependencies is not None:
++        for child in exact_dependencies(candidate):
++            package = child.package
++            if package not in dependencies:
++                message = f"Exact candidate {child!r} has no prepared dependency edge"
++                raise ResolutionInvariantError(message)
++
++            # Different identities are simultaneous requirements, even at one version.
++            encoded = encode_candidate(child, dependencies[package])
++            exact[package] = exact.get(package, Range[int].full()) & encoded
++
++    return {
++        package: exact[package] if package in exact else encode_range(package, allowed)
++        for package, allowed in dependencies.items()
++    }
++
++
++class _KnownFacts(
++    BaseProvider[str, int], Generic[CandidateType, RangeType, PinnedRequirementType]
++):
++    """Keep selected candidates fixed and leave unread dependencies unconstrained."""
++
++    def __init__(
++        self,
++        catalogue: AdmissionCatalogue[CandidateType, RangeType, PinnedRequirementType],
++        constraints: Mapping[str, RangeType],
++        context: _Context[CandidateType],
++        *,
++        exact_dependencies: Callable[[CandidateType], Sequence[CandidateType]]
++        | None = None,
++        extend_exact_listings: bool = False,
++    ) -> None:
++        self.catalogue = catalogue
++        self.constraints = constraints
++        self.exact_dependencies = exact_dependencies
++        self.extend_exact_listings = extend_exact_listings
++
++        scope, selected = context
++        self.fixed = {value.package: value for value in scope.fixed}
++        self.fixed.update((value.package, value) for value in selected)
++        self.live = scope.live
++
++        # Unread metadata stays unconstrained throughout this proof snapshot.
++        self.facts = dict(catalogue.facts)
++
++        self.items: dict[int, CandidateType] = {}
++        self.identities: dict[CandidateType, int] = {}
++        self._exact_cells: dict[RangeProtocol[int], int] = {}
++        self._ordinary_packages: set[str] = set()
++        self._exact_files: dict[str, dict[CandidateType, None]] = {}
++
++    def identify(self, candidate: CandidateType) -> int:
++        token = self.identities.get(candidate)
++        if token is None:
++            token = len(self.items) + 1
++            self.items[token] = candidate
++            self.identities[candidate] = token
++            if self.exact_dependencies is not None:
++                self._exact_cells[CandidateTokenRange.singleton(token)] = token
++        return token
++
++    def choices(self, package: str, allowed: RangeType) -> list[CandidateType]:
++        candidates = self.catalogue.ordered(
++            package,
++            self.catalogue.intersect_ranges(
++                allowed, self.constraints.get(package, self.catalogue.full_range())
++            ),
++        )
++
++        if package in self.catalogue.missing_listings:
++            raise UnavailableMetadataError(package)
++
++        return [candidate for candidate in candidates if self.eligible(candidate)]
++
++    def eligible(self, candidate: CandidateType) -> bool:
++        """Keep frozen choices, live restrictions and known metadata rejections."""
++        package = candidate.package
++        return (
++            self.fixed.get(package, candidate) == candidate
++            and not (candidate.yanked and candidate.base in self.live)
++            and (candidate not in self.facts or self.facts[candidate] is not None)
++        )
++
++    def encode_candidate(
++        self, candidate: CandidateType, allowed: RangeType
++    ) -> Range[int]:
++        """Encode one known identity while retaining frozen proof restrictions."""
++        package = candidate.package
++        allowed = self.catalogue.intersect_ranges(
++            allowed, self.constraints.get(package, self.catalogue.full_range())
++        )
++        if not self.eligible(candidate) or not self.catalogue.range_contains(
++            candidate, allowed
++        ):
++            return Range[int].empty()
++
++        if self.extend_exact_listings and package not in self.fixed:
++            exact = self._exact_files.setdefault(package, {})
++            if candidate not in exact:
++                if package in self._ordinary_packages:
++                    # Earlier bounds could not encode this file. The complete
++                    # query can expand its catalogue and search again.
++                    raise UnavailableMetadataError(package)
++
++                exact[candidate] = None
++
++        token = self.identify(candidate)
++        cell = CandidateTokenRange.singleton(token)
++        if self.exact_dependencies is None:
++            # An extra can name its base file without an exact-edge callback.
++            self._exact_cells[cell] = token
++
++        return cell
++
++    def singleton_token(self, package: str, allowed: RangeProtocol[int]) -> int | None:
++        """Recognize a registered exact domain without consulting the catalogue."""
++        token = self._exact_cells.get(allowed)
++        return (
++            token
++            if token is not None and self.items[token].package == package
++            else None
++        )
++
++    def encode(self, package: str, allowed: RangeType) -> Range[int]:
++        if self.extend_exact_listings:
++            fixed = self.fixed.get(package)
++            if fixed is not None:
++                return self.encode_candidate(fixed, allowed)
++
++            # Leave unread sources unconstrained, just like unread dependencies.
++            self._ordinary_packages.add(package)
++            domain = CandidateTokenRange.singleton(UNLISTED_FILE_TOKEN)
++            for candidate in self._exact_files.get(package, ()):
++                domain |= self.encode_candidate(candidate, allowed)
++            return domain
++
++        return CandidateTokenRange.from_versions(
++            self.identify(candidate) for candidate in self.choices(package, allowed)
++        )
++
++    def prioritize(
++        self,
++        package: str,
++        version_range: RangeProtocol[int],
++        conflict_counts: Mapping[str, int],
++        culprit_counts: Mapping[str, int] | None = None,
++    ) -> int:
++        del conflict_counts, culprit_counts
++        if (
++            self.extend_exact_listings and UNLISTED_FILE_TOKEN in version_range
++        ) or self.singleton_token(package, version_range) is not None:
++            return 1
++
++        return len(self.catalogue.choices(package))
++
++    def choose_version(
++        self, package: str, version_range: RangeProtocol[int]
++    ) -> int | None:
++        if self.extend_exact_listings and UNLISTED_FILE_TOKEN in version_range:
++            return UNLISTED_FILE_TOKEN
++
++        token = self.singleton_token(package, version_range)
++        if token is not None:
++            # Registration already applied this frozen proof's restrictions.
++            return token
++
++        return next(
++            (
++                self.identify(value)
++                for value in self.choices(package, self.catalogue.full_range())
++                if self.identify(value) in version_range
++            ),
++            None,
++        )
++
++    def has_satisfying_version(
++        self, package: str, version_range: RangeProtocol[int]
++    ) -> bool:
++        return self.choose_version(package, version_range) is not None
++
++    def widen_decision(self, package: str, version: int) -> None:
++        del package, version
++
++    def get_dependencies(self, package: str, version: int) -> dict[str, Range[int]]:
++        if version == UNLISTED_FILE_TOKEN:
++            return {}
++
++        candidate = self.items[version]
++        data = self.facts.get(candidate)
++        result = (
++            {}
++            if data is None
++            else encode_dependencies(
++                candidate,
++                data.dependencies,
++                self.exact_dependencies,
++                self.encode,
++                self.encode_candidate,
++            )
++        )
++
++        # Extra metadata belongs to exactly the same base artifact.
++        base = self.catalogue.base_name(package)
++        if base != package:
++            underlying = self.catalogue.base_candidate(candidate)
++            result[base] = result.get(base, Range[int].full()) & self.encode_candidate(
++                underlying, self.catalogue.full_range()
++            )
++        return result
+diff --git a/src/pip/_vendor/nab_provider/catalogue/candidate_tokens.py b/src/pip/_vendor/nab_provider/catalogue/candidate_tokens.py
+new file mode 100644
+--- /dev/null
++++ b/src/pip/_vendor/nab_provider/catalogue/candidate_tokens.py
+@@ -0,0 +1,46 @@
++"""Range constructors for a solver query whose only versions are integer tokens."""
++
++from __future__ import annotations
++
++from typing import TYPE_CHECKING
++
++from nab_resolver.ranges import Range
++
++from ._compat import override
++
++if TYPE_CHECKING:
++    from collections.abc import Iterable
++
++
++class CandidateTokenRange(Range[int]):
++    """Represent token n by [n, n+1) throughout a private query.
++
++    Touching cells coalesce under the resolver's ordinary range operations.
++    Neither a later token nor an omitted token lies between consecutive IDs.
++    """
++
++    @classmethod
++    @override
++    def singleton(cls, version: int) -> Range[int]:
++        """Return the cell for one token, including a decision on the trail."""
++        return Range.between(version, version + 1)
++
++    @classmethod
++    @override
++    def from_versions(cls, versions: Iterable[int]) -> Range[int]:
++        """Build one half-open interval for each run of consecutive tokens."""
++        ordered = iter(sorted(set(versions)))
++        start = next(ordered, None)
++        if start is None:
++            return Range.empty()
++
++        runs = []
++        end = start
++        for value in ordered:
++            if value != end + 1:
++                runs.append((start, True, end + 1, False))
++                start = value
++            end = value
++
++        runs.append((start, True, end + 1, False))
++        return Range(tuple(runs))
+diff --git a/src/pip/_vendor/nab_provider/catalogue/file_search.py b/src/pip/_vendor/nab_provider/catalogue/file_search.py
+new file mode 100644
+--- /dev/null
++++ b/src/pip/_vendor/nab_provider/catalogue/file_search.py
+@@ -0,0 +1,1440 @@
++"""Enforce grounded candidate admission using shared PubGrub proxy packages."""
++
++from __future__ import annotations
++
++from collections import defaultdict, deque
++from collections.abc import Hashable
++from functools import partial
++from itertools import chain
++from typing import TYPE_CHECKING, Final, Generic, Protocol, TypeVar, cast
++
++from nab_resolver.errors import (
++    ResolutionError,
++    ResolutionInvariantError,
++    ResolutionTerminatedError,
++)
++from nab_resolver.priority import compute_tier
++from nab_resolver.proofs import external_clauses
++from nab_resolver.ranges import Range
++from nab_resolver.resolver import BaseProvider, Resolver
++from nab_resolver.root import ROOT
++from nab_resolver.types import Incompatibility, IncompatibilityCause, Term
++
++from ._compat import override
++from .admission import (
++    UNLISTED_FILE_TOKEN,
++    AdmissionCatalogue,
++    AdmissionScope,
++    AdmissionStatus,
++    CandidateType,
++    DependencyMetadata,
++    IncompleteAdmissionError,
++    PinnedRequirementType,
++    RangeType,
++    YankAdmissionSearch,
++    dependency_names,
++    encode_dependencies,
++)
++from .candidate_tokens import CandidateTokenRange
++from .records import HashableRecord
++
++if TYPE_CHECKING:
++    from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
++    from collections.abc import Set as AbstractSet
++
++    from nab_resolver.resolver import ResolverProvider
++    from nab_resolver.root import RootPackage
++    from nab_resolver.types import RangeProtocol
++
++__all__ = [
++    "CandidateCatalogue",
++    "CandidateTokens",
++    "CatalogueAdmission",
++    "CatalogueExpandedError",
++    "FileMetadataKey",
++    "FileSearchKey",
++    "FileSearchProvider",
++    "YankAdmissionKey",
++]
++
++ClausePackageType = TypeVar("ClausePackageType", bound=Hashable)
++_FORCED_CHOICE_COUNT_LIMIT = 2
++
++
++class CatalogueExpandedError(Exception):
++    """An ordinary version bound needs a fresh domain for exact files."""
++
++
++class CandidateCatalogue(
++    AdmissionCatalogue[CandidateType, RangeType, PinnedRequirementType],
++    Protocol[CandidateType, RangeType, PinnedRequirementType],
++):
++    """An admission catalogue that can prepare a selected candidate's metadata."""
++
++    @property
++    def unavailable(self) -> AbstractSet[CandidateType]:
++        """Candidate metadata whose absence has not been established."""
++        ...
++
++    @property
++    def unavailable_reason(self) -> str:
++        """Describe the latest listing or metadata uncertainty."""
++        ...
++
++    def cached_choices(self, package: str) -> Sequence[CandidateType] | None:
++        """Return a listing if known without asking the installer to read it."""
++        ...
++
++    def prepare(
++        self, candidate: CandidateType
++    ) -> DependencyMetadata[RangeType, PinnedRequirementType] | None:
++        """Prepare metadata only after the provider has established admission."""
++        ...
++
++    def allows_metadata_lookahead(self, candidate: CandidateType) -> bool:
++        """Whether release lookahead may prepare metadata before a decision."""
++        ...
++
++    def range_is_empty(self, allowed: RangeType, /) -> bool:
++        """Whether these bounds could match any version, listed or unlisted."""
++        ...
++
++
++class CatalogueAdmission(
++    YankAdmissionSearch[CandidateType, RangeType, PinnedRequirementType]
++):
++    """Check non-yanked alternatives using the same catalogue for each query."""
++
++    def __init__(
++        self,
++        catalogue: CandidateCatalogue[CandidateType, RangeType, PinnedRequirementType],
++        roots: Mapping[str, RangeType],
++        input_pins: Sequence[PinnedRequirementType],
++        constraints: Mapping[str, RangeType],
++        *,
++        max_steps: int = 100_000,
++        refresh_incomplete: bool = False,
++        extend_exact_listings: bool | None = False,
++        exact_dependencies: Callable[[CandidateType], Sequence[CandidateType]]
++        | None = None,
++    ) -> None:
++        """Share the catalogue and the solver round limit across queries."""
++        super().__init__(
++            roots,
++            input_pins,
++            constraints,
++            max_steps=max_steps,
++            refresh_incomplete=refresh_incomplete,
++            exact_dependencies=exact_dependencies,
++            extend_exact_listings=extend_exact_listings is not False,
++            discover_unseen=extend_exact_listings is True,
++        )
++        self._catalogue = catalogue
++
++    @property
++    @override
++    def catalogue(
++        self,
++    ) -> CandidateCatalogue[CandidateType, RangeType, PinnedRequirementType]:
++        """Return the catalogue whose immutable facts the search shares."""
++        return self._catalogue
++
++
++class YankAdmissionKey(HashableRecord):
++    """Choose selected parents that permit a yanked candidate."""
++
++    __slots__ = __match_args__ = ("candidate",)
++
++    candidate: Final[int]
++
++    def __init__(self, candidate: int) -> None:
++        """Retain the selected candidate identifier."""
++        self.candidate = candidate
++
++    @override
++    def _comparison_values(self) -> tuple[object, ...]:
++        """Return fixed identity fields, honoring subclass comparison declarations."""
++        if type(self) is not YankAdmissionKey:
++            return super()._comparison_values()
++
++        return (self.candidate,)
++
++
++class FileMetadataKey(HashableRecord):
++    """Expose a candidate's dependencies after establishing permission."""
++
++    __slots__ = ("_hash", "candidate")
++    __match_args__ = ("candidate",)
++
++    candidate: Final[int]
++    _hash: Final[int]
++
++    def __init__(self, candidate: int) -> None:
++        """Retain the selected candidate identifier."""
++        self.candidate = candidate
++        # Propagation repeatedly hashes the same metadata key.
++        self._hash = hash((candidate,))
++
++    @override
++    def __hash__(self) -> int:
++        """Hash the candidate tuple, retaining subclass comparison overrides."""
++        if type(self) is not FileMetadataKey:
++            return super().__hash__()
++
++        return self._hash
++
++    @override
++    def _comparison_values(self) -> tuple[object, ...]:
++        """Return fixed identity fields, honoring subclass comparison declarations."""
++        if type(self) is not FileMetadataKey:
++            return super()._comparison_values()
++
++        return (self.candidate,)
++
++
++FileSearchKey = str | YankAdmissionKey | FileMetadataKey
++Support = frozenset[int]
++
++
++def _incomplete_query(detail: str) -> IncompleteAdmissionError:
++    """Keep the reason a query stopped without a usable proof."""
++    message = "yanked dependency resolution is incomplete"
++    if detail:
++        message += f": {detail}"
++    return IncompleteAdmissionError(message)
++
++
++class CandidateTokens(Generic[CandidateType]):
++    """Index the file identities shared by queries over one catalogue."""
++
++    def __init__(self) -> None:
++        """Start the indexes before any file has an assigned token."""
++        self.files: dict[int, CandidateType] = {}
++        self.ids: dict[CandidateType, int] = {}
++        self.by_package: dict[str, list[int]] = {}
++
++    def identify(self, candidate: CandidateType) -> int:
++        """Return the existing token or add one to all three indexes."""
++        token = self.ids.get(candidate)
++        if token is None:
++            token = len(self.files) + 1
++            self.ids[candidate] = token
++            self.files[token] = candidate
++            self.by_package.setdefault(candidate.package, []).append(token)
++
++        return token
++
++
++class FileSearchProvider(
++    BaseProvider[FileSearchKey, int],
++    Generic[CandidateType, RangeType, PinnedRequirementType],
++):
++    """Choose compatible candidates and check the pins that permit yanked files."""
++
++    _full_integer_range: Range[int] = Range.full()
++    _metadata_version: Range[int] = Range.singleton(0)
++
++    def __init__(
++        self,
++        admission: CatalogueAdmission[CandidateType, RangeType, PinnedRequirementType],
++        *,
++        scope: AdmissionScope[CandidateType] | None = None,
++        metadata_is_admitted: Callable[
++            [CandidateType, Mapping[str, CandidateType]], bool
++        ]
++        | None = None,
++        query_is_complete: Callable[[AdmissionScope[CandidateType]], bool]
++        | None = None,
++        resolver_factory: Callable[
++            [ResolverProvider[FileSearchKey, int], int], Resolver[FileSearchKey, int]
++        ]
++        | None = None,
++        preferred_candidate: Callable[[str], CandidateType | None] | None = None,
++        on_candidate_considered: Callable[[CandidateType], None] | None = None,
++    ) -> None:
++        """Configure the metadata checks and candidate preferences for this query."""
++        self._admission = admission
++        self.extend_exact_listings = admission.extend_exact_listings
++        self._bound_catalogue = admission.catalogue
++        self._token_ranges: type[Range[int]] = Range
++        self.roots = admission.roots
++        self.constraints = admission.constraints
++        self.input_pins = admission.input_pins
++
++        self.scope: AdmissionScope[CandidateType] = (
++            AdmissionScope() if scope is None else scope
++        )
++        self.fixed: dict[str, CandidateType] = {
++            candidate.package: candidate for candidate in self.scope.fixed
++        }
++
++        self.tokens = CandidateTokens[CandidateType]()
++        self._metadata_dependencies: dict[int, dict[FileSearchKey, Range[int]]] = {}
++        self._ordinary_listings: dict[str, Sequence[CandidateType]] = {}
++        self._ordinary_domains: dict[
++            str, dict[FileMetadataKey | None, tuple[RangeType, Range[int]]]
++        ] = {}
++        self._exact_owners: dict[int, set[tuple[FileSearchKey, int]]] = {}
++        self._exact_cells: dict[Range[int], int] | None = None
++        self._order_prefixes: dict[
++            tuple[str, bool], tuple[tuple[CandidateType, ...], int, int, int]
++        ] = {}
++        self._dependency_ranges: dict[str, dict[int, RangeType]] = {}
++        self.proofs: dict[YankAdmissionKey, dict[Support, int]] = {}
++        self.supports: dict[int, Support] = {}
++        self._grounded_choices: dict[str, int] | None = None
++        self._grounded_revision: int | None = None
++        self.decisions: Mapping[FileSearchKey, int] = {}
++        self.positive: Mapping[FileSearchKey, RangeProtocol[int]] = {}
++        self.pending: list[Incompatibility[FileSearchKey, int]] = []
++        self.incomplete = False
++        self._filtered_domains = False
++        self.stats = admission.stats
++
++        self.metadata_is_admitted = metadata_is_admitted
++        self._query_is_complete = query_is_complete
++        self.resolver_factory = resolver_factory
++        self.preferred_candidate = preferred_candidate
++        self.on_candidate_considered = on_candidate_considered
++
++    @property
++    def admission(
++        self,
++    ) -> CatalogueAdmission[CandidateType, RangeType, PinnedRequirementType]:
++        """The search retaining outcomes and the round budget for this query."""
++        return self._admission
++
++    @property
++    def catalogue(
++        self,
++    ) -> CandidateCatalogue[CandidateType, RangeType, PinnedRequirementType]:
++        """The candidate and metadata snapshot shared by this query."""
++        return self._bound_catalogue
++
++    def prepared_data(
++        self, token: int
++    ) -> DependencyMetadata[RangeType, PinnedRequirementType]:
++        """Return the prepared facts required by a selected metadata proxy."""
++        candidate = self.tokens.files[token]
++        data = self.catalogue.facts.get(candidate)
++        if data is None:
++            msg = f"Selected candidate {candidate!r} has no prepared metadata"
++            raise ResolutionInvariantError(msg)
++
++        return data
++
++    def empty_requirements(
++        self, clause: Incompatibility[FileSearchKey, int]
++    ) -> Iterator[tuple[str, RangeType]]:
++        """Recover declared requirements whose encoded candidate domains are empty."""
++        if clause.cause not in {
++            IncompatibilityCause.ROOT,
++            IncompatibilityCause.DEPENDENCY,
++        }:
++            return
++
++        parent = clause.terms[0].package
++        for term in clause.terms[1:]:
++            if not isinstance(term.package, str) or not term.constraint.is_empty:
++                continue
++
++            if isinstance(parent, FileMetadataKey):
++                data = self.prepared_data(parent.candidate)
++                allowed = data.dependencies[term.package]
++            elif parent is ROOT:
++                allowed = self.roots[term.package]
++            else:
++                # Implicit base bindings retain their file identities in the proof.
++                continue
++
++            yield (
++                term.package,
++                self.catalogue.intersect_ranges(
++                    allowed,
++                    self.constraints.get(term.package, self.catalogue.full_range()),
++                ),
++            )
++
++    def project_requirements(
++        self,
++        derivation: Incompatibility[ClausePackageType, int] | None,
++        *,
++        left_first: bool = True,
++    ) -> list[Incompatibility[str | RootPackage, int]]:
++        """Recover package requirements from a conflict, retaining file identities."""
++        projected: list[Incompatibility[str | RootPackage, int]] = []
++        for clause in external_clauses(derivation, left_first=left_first):
++            if clause.cause not in {
++                IncompatibilityCause.ROOT,
++                IncompatibilityCause.DEPENDENCY,
++            }:
++                continue
++
++            terms: list[Term[str | RootPackage, int]] = []
++            for term in clause.terms:
++                package = term.package
++                allowed: RangeProtocol[int]
++                if isinstance(package, FileMetadataKey):
++                    named: str | RootPackage = self.tokens.files[
++                        package.candidate
++                    ].package
++                    allowed = self._token_ranges.singleton(package.candidate)
++                elif isinstance(package, str):
++                    named = package
++                    allowed = term.constraint
++                elif package is ROOT:
++                    named = cast("RootPackage", ROOT)
++                    allowed = term.constraint
++                else:
++                    break
++                terms.append(Term(named, allowed, positive=term.is_positive()))
++            else:
++                if terms:
++                    projected.append(Incompatibility(terms, cause=clause.cause))
++        return projected
++
++    def matching_candidates(
++        self, package: str, allowed: RangeProtocol[int]
++    ) -> Iterator[CandidateType]:
++        """Recover registered files represented by a projected package range."""
++        token = self._exact_token(package, allowed)
++        if token is not None:
++            yield self.tokens.files[token]
++            return
++
++        for token in self.tokens.by_package.get(package, ()):
++            if token in allowed:
++                yield self.tokens.files[token]
++
++    def identify(self, candidate: CandidateType) -> int:
++        """Assign a stable token for a file in this catalogue."""
++        return self.tokens.identify(candidate)
++
++    def encode_range(self, package: str, allowed: RangeType) -> Range[int]:
++        """Translate a version constraint into distinct candidate choices."""
++        listed = self.catalogue.choices(package)
++        if package in self.catalogue.missing_listings:
++            self.incomplete = True
++        allowed = self.catalogue.intersect_ranges(
++            allowed, self.constraints.get(package, self.catalogue.full_range())
++        )
++        versions = self._token_ranges.from_versions(
++            self.identify(candidate)
++            for candidate in self.catalogue.ordered(package, allowed)
++            if self.eligible(candidate)
++        )
++        if not self.extend_exact_listings:
++            if listed and not self._filtered_domains:
++                # An ordered subset can change as more metadata becomes known.
++                self._filtered_domains = versions.count_sorted_members(
++                    self.tokens.by_package.get(package, ()), limit=len(listed)
++                ) != len(listed)
++            return versions
++
++        self._ordinary_listings[package] = listed
++        exact = Range[int].from_versions(
++            self.identify(candidate)
++            for candidate in self.admission.exact_files.get(package, ())
++            if candidate not in listed
++            and self.catalogue.range_contains(candidate, allowed)
++            and self.eligible(candidate)
++        )
++        if (versions.is_empty or package in self.admission.open_file_domains) and (
++            not self.catalogue.range_is_empty(allowed)
++        ):
++            # Let other selected packages reveal an exact file for this bound.
++            return versions | exact | Range[int].singleton(UNLISTED_FILE_TOKEN)
++
++        return versions | exact
++
++    def encode_roots(self) -> dict[FileSearchKey, Range[int]]:
++        """Keep the original root domains apart from later solver decisions."""
++        roots: dict[FileSearchKey, Range[int]] = {}
++        for package, allowed in self.roots.items():
++            domain = self.encode_range(package, allowed)
++            roots[package] = domain
++            if self.extend_exact_listings:
++                self._ordinary_domains[package] = {None: (allowed, domain)}
++        return roots
++
++    def _encode_ordinary_dependency(
++        self, owner: FileMetadataKey, package: str, allowed: RangeType
++    ) -> Range[int]:
++        domain = self.encode_range(package, allowed)
++        active = self._ordinary_domains.setdefault(package, {})
++        if package not in self.admission.open_file_domains and active:
++            self._check_domain_overlap(package, allowed, domain, active)
++
++        active[owner] = allowed, domain
++        return domain
++
++    def _check_domain_overlap(
++        self,
++        package: str,
++        allowed: RangeType,
++        domain: Range[int],
++        encoded: Mapping[FileMetadataKey | None, tuple[RangeType, Range[int]]],
++    ) -> None:
++        overlap = domain
++        active = []
++        for owner, (bounds, tokens) in encoded.items():
++            if owner is None or owner in self.decisions:
++                overlap &= tokens
++                active.append(bounds)
++        if not overlap.is_empty:
++            return
++
++        intersect = self.catalogue.intersect_ranges
++        allowed = intersect(
++            allowed, self.constraints.get(package, self.catalogue.full_range())
++        )
++        for bounds in active:
++            allowed = intersect(allowed, bounds)
++        if self.catalogue.range_is_empty(allowed):
++            return
++
++        # The version bounds intersect even though no listed identity fits.
++        self.admission.open_file_domains.add(package)
++        raise CatalogueExpandedError
++
++    def _register_exact(
++        self, owner: tuple[FileSearchKey, int], candidate: CandidateType, token: int
++    ) -> None:
++        """Retain the active edge and rebuild an ordinary domain when it grows."""
++        if not self.extend_exact_listings:
++            return
++
++        self._exact_owners.setdefault(token, set()).add(owner)
++        package = candidate.package
++        known = self.admission.exact_files.setdefault(package, {})
++        if candidate in known:
++            return
++
++        known[candidate] = None
++        listed = self._ordinary_listings.get(package)
++        if listed is not None and candidate not in listed:
++            raise CatalogueExpandedError
++
++    def _encode_exact_dependency(
++        self,
++        owner: tuple[FileSearchKey, int],
++        candidate: CandidateType,
++        allowed: RangeType,
++    ) -> Range[int]:
++        domain = self.encode_candidate(candidate, allowed)
++        if not domain.is_empty:
++            self._register_exact(owner, candidate, self.tokens.ids[candidate])
++        return domain
++
++    def encode_candidate(
++        self, candidate: CandidateType, allowed: RangeType
++    ) -> Range[int]:
++        """Encode a known exact identity while retaining scope and input bounds."""
++        package = candidate.package
++        allowed = self.catalogue.intersect_ranges(
++            allowed, self.constraints.get(package, self.catalogue.full_range())
++        )
++        if not self.eligible(candidate) or not self.catalogue.range_contains(
++            candidate, allowed
++        ):
++            return Range[int].empty()
++
++        token = self.identify(candidate)
++        domain = self._token_ranges.singleton(token)
++        if self._exact_cells is not None:
++            # An exact dependency can name a file outside the ordinary listing.
++            self._exact_cells[domain] = token
++
++        return domain
++
++    def receive_decision_scan_hint(
++        self,
++        positive_ranges: Mapping[FileSearchKey, RangeProtocol[int]],
++        decisions: Mapping[FileSearchKey, int],
++    ) -> None:
++        """Refresh permission and readiness after propagation or backtracking."""
++        self.decisions = decisions
++        self.positive = positive_ranges
++        choices = {
++            name: token for name, token in decisions.items() if isinstance(name, str)
++        }
++        revision = len(self.catalogue.facts)
++        if choices == self._grounded_choices and revision == self._grounded_revision:
++            return
++
++        if any(self.tokens.files[token].yanked for token in choices.values()):
++            self.supports = self.ground()
++            for token, support in self.supports.items():
++                if self.tokens.files[token].yanked:
++                    proofs = self.proofs.setdefault(YankAdmissionKey(token), {})
++                    proofs.setdefault(support, len(proofs) + 1)
++        else:
++            self.supports = self._ground_live()
++
++        self._grounded_choices = choices
++        self._grounded_revision = revision
++
++    def ground(self) -> dict[int, Support]:
++        """Derive permission from input pins and already-permitted parents."""
++        demand: dict[str, Support] = {name: frozenset() for name in self.roots}
++        pins: list[tuple[PinnedRequirementType, Support]] = [
++            (req, frozenset()) for req in self.input_pins
++        ]
++        admitted: dict[int, Support] = {}
++        expanded: set[int] = set()
++        while True:
++            changed = False
++            for package, demand_support in tuple(demand.items()):
++                token = self.decisions.get(package)
++                if token is None:
++                    continue
++
++                candidate = self.tokens.files[token]
++                if token not in admitted:
++                    support = self.admission_support(candidate, demand_support, pins)
++                    if support is None:
++                        continue
++
++                    admitted[token] = support
++                    changed = True
++
++                data = self.catalogue.facts.get(candidate)
++                if token in expanded or data is None:
++                    continue
++
++                expanded.add(token)
++                support = admitted[token] | {token}
++
++                base = candidate.base
++                for child in dependency_names(package, base, data.dependencies):
++                    if child not in demand:
++                        demand[child] = support
++                        changed = True
++                pins.extend((req, support) for req in data.pins)
++                changed |= bool(data.pins)
++
++            if not changed:
++                return admitted
++
++    def _ground_live(self) -> dict[int, Support]:
++        """Mark reachable live files ready without building yank proofs."""
++        demanded = set(self.roots)
++        pending = deque(self.roots)
++        admitted: dict[int, Support] = {}
++        support: Support = frozenset()
++        while pending:
++            package = pending.popleft()
++            token = self.decisions.get(package)
++            if token is None:
++                continue
++
++            admitted[token] = support
++            candidate = self.tokens.files[token]
++            data = self.catalogue.facts.get(candidate)
++            if data is None:
++                continue
++
++            for child in dependency_names(package, candidate.base, data.dependencies):
++                if child not in demanded:
++                    demanded.add(child)
++                    pending.append(child)
++
++        return admitted
++
++    def admission_support(
++        self,
++        candidate: CandidateType,
++        demand: Support,
++        pins: Sequence[tuple[PinnedRequirementType, Support]],
++    ) -> Support | None:
++        """Combine the parents requiring a candidate with those supplying its pin."""
++        if not candidate.yanked:
++            return demand
++
++        for requirement, support in pins:
++            if self.catalogue.pin_allows(requirement, candidate):
++                return demand | support
++        return None
++
++    @override
++    def begin_decision_scan(self) -> Callable[[FileSearchKey], bool]:
++        """Permission readiness can change when another package is decided."""
++        return lambda _package: True
++
++    @override
++    def is_ready(self, package: FileSearchKey) -> bool:
++        """Wait for an exact-pin reason before preparing yanked metadata."""
++        if isinstance(package, FileMetadataKey):
++            return package.candidate in self.supports
++        if isinstance(package, YankAdmissionKey):
++            allowed = self.positive.get(package, self._full_integer_range)
++            return any(v in allowed for v in self.proofs.get(package, {}).values())
++
++        return True
++
++    def prioritize(
++        self,
++        package: FileSearchKey,
++        version_range: RangeProtocol[int],
++        conflict_counts: Mapping[FileSearchKey, int],
++        culprit_counts: Mapping[FileSearchKey, int] | None = None,
++    ) -> tuple[int, ...]:
++        """Propagate live metadata, then rank forced and preferred package choices."""
++        if isinstance(package, str):
++            # Restarts must revise real-package order while permission stays lazy.
++            tier = compute_tier(
++                package,
++                conflict_counts.get(package, 0),
++                0 if culprit_counts is None else culprit_counts.get(package, 0),
++                culprit_counts,
++            )
++            token = self._preferred_token(package)
++            preferred_rank = int(token is None or token not in version_range)
++            return (
++                0,
++                tier,
++                self._matching_count(package, version_range),
++                preferred_rank,
++            )
++        if isinstance(package, FileMetadataKey):
++            return (-1, 0, 0, 0)
++
++        return (2, 0, 0, 0)
++
++    def _matching_count(self, package: str, allowed: RangeProtocol[int]) -> int:
++        """Count up to two identities; priority only distinguishes forced domains."""
++        tokens = self.tokens.by_package.get(package, ())
++        if isinstance(allowed, Range) and type(allowed) is Range:
++            return allowed.count_sorted_members(
++                tokens, limit=_FORCED_CHOICE_COUNT_LIMIT
++            )
++
++        count = 0
++        for token in tokens:
++            if token in allowed:
++                count += 1
++                if count == _FORCED_CHOICE_COUNT_LIMIT:
++                    break
++
++        return count
++
++    def _preferred_token(self, package: str) -> int | None:
++        """Look up the preferred candidate's token without reading its metadata."""
++        preferred = (
++            None
++            if self.preferred_candidate is None
++            else self.preferred_candidate(package)
++        )
++        return None if preferred is None else self.tokens.ids.get(preferred)
++
++    def block_context(self, package: FileSearchKey) -> None:
++        """Reject selected choices without excluding a candidate globally."""
++        terms: list[Term[FileSearchKey, int]] = [
++            Term(package, self._full_integer_range, positive=True)
++        ]
++        terms.extend(
++            Term(name, self._token_ranges.singleton(value), positive=True)
++            for name, value in self.decisions.items()
++            if isinstance(name, str)
++        )
++        self.pending.append(
++            Incompatibility(terms, cause=IncompatibilityCause.NO_VERSIONS)
++        )
++
++    @override
++    def consume_pending_clauses(self) -> list[Incompatibility[FileSearchKey, int]]:
++        """Return incompatibilities that depend on the selected candidates."""
++        pending = self.pending
++        self.pending = []
++        return pending
++
++    def eligible(self, candidate: CandidateType) -> bool:
++        """Apply this check's parent versions and non-yanked restrictions."""
++        if candidate.base in self.scope.live and candidate.yanked:
++            return False
++
++        return self.fixed.get(candidate.package, candidate) == candidate
++
++    def choose_version(
++        self, package: FileSearchKey, version_range: RangeProtocol[int]
++    ) -> int | None:
++        """Choose a candidate or explain why its current context cannot proceed."""
++        if not self.is_ready(package):
++            self.block_context(package)
++            return None
++        if isinstance(package, str):
++            # Cached dependencies need incompatibilities before excluding candidates.
++            token = self.candidate_token(package, version_range)
++            # Choice probes can repeat before metadata is prepared.
++            if token is not None and self.on_candidate_considered is not None:
++                self.on_candidate_considered(self.tokens.files[token])
++            return token
++        if isinstance(package, YankAdmissionKey):
++            return next(
++                (
++                    v
++                    for v in self.proofs.get(package, {}).values()
++                    if v in version_range
++                ),
++                None,
++            )
++
++        return self.prepare_candidate(package, version_range)
++
++    def _exact_token(self, package: str, allowed: RangeProtocol[int]) -> int | None:
++        """Find a registered token when the query permits only that identity."""
++        tokens = self.tokens.by_package.get(package, ())
++        if isinstance(allowed, Range) and type(allowed) is Range:
++            token = (
++                allowed.single_version()
++                if self._exact_cells is None
++                else self._exact_cells.get(allowed)
++            )
++            if token is None or type(token) is int:
++                candidate = self.tokens.files.get(token) if token is not None else None
++                return (
++                    token
++                    if candidate is not None and candidate.package == package
++                    else None
++                )
++
++        # An alternative range can define equality with the solver's point ranges.
++        return next(
++            (token for token in tokens if allowed == Range.singleton(token)), None
++        )
++
++    def candidate_token(
++        self, package: str, version_range: RangeProtocol[int]
++    ) -> int | None:
++        """Choose an identity without listing an already registered exact domain."""
++        allowed = self.constraints.get(package, self.catalogue.full_range())
++        token = self._exact_token(package, version_range)
++        if token is not None:
++            candidate = self.tokens.files[token]
++            listed = self._ordinary_listings.get(package)
++            if (
++                listed is not None
++                and candidate in self.admission.exact_files.get(package, ())
++                and candidate not in listed
++                and not any(
++                    self.decisions.get(key) == version
++                    for key, version in self._exact_owners.get(token, ())
++                )
++            ):
++                return None
++
++            if self._file_rejected(candidate):
++                self._reject_candidates(package, [token])
++                return None
++
++            return (
++                token
++                if self.eligible(candidate)
++                and self.catalogue.range_contains(candidate, allowed)
++                else None
++            )
++
++        rejected: list[int] = []
++        chosen: int | None = None
++        for candidate in self._ordered_candidates(package, allowed, version_range):
++            if not self.eligible(candidate):
++                continue
++
++            token = self.identify(candidate)
++            if token not in version_range:
++                continue
++            if self._file_rejected(candidate):
++                rejected.append(token)
++                continue
++
++            chosen = token
++            break
++        if rejected:
++            self._reject_candidates(package, rejected)
++        return chosen
++
++    def _file_rejected(self, candidate: CandidateType) -> bool:
++        """Check for a definitive metadata refusal."""
++        catalogue = self.catalogue
++        if catalogue.facts.get(candidate, candidate) is None:
++            return True
++
++        return candidate.base != candidate.package and self._base_rejected(
++            catalogue.base_candidate(candidate)
++        )
++
++    def _base_rejected(self, base: CandidateType) -> bool:
++        """Reuse a definitive refusal of the extra's exact base."""
++        return self.catalogue.facts.get(base, base) is None
++
++    def _ordered_candidates(
++        self,
++        package: str,
++        constraint: RangeType,
++        version_range: RangeProtocol[int],
++    ) -> Iterator[CandidateType]:
++        """Rank eligible identities using the requirements active on this trail."""
++        catalogue = self.catalogue
++        required = constraint
++        root = self.roots.get(package)
++        if root is not None:
++            required = catalogue.intersect_ranges(required, root)
++
++        for token, allowed in self._dependency_ranges.get(package, {}).items():
++            if FileMetadataKey(token) in self.decisions:
++                required = catalogue.intersect_ranges(required, allowed)
++
++        # The token range owns eligibility. These ranges only rank its choices.
++        if required != constraint:
++            yield from self.scan_order(package, required, version_range, primary=True)
++        yield from self.scan_order(package, constraint, version_range, primary=False)
++
++    def scan_order(
++        self,
++        package: str,
++        allowed: RangeType,
++        version_range: RangeProtocol[int],
++        *,
++        primary: bool,
++    ) -> Iterator[CandidateType]:
++        """Reuse a stable order's prefix while its identities remain excluded."""
++        ordered = self.catalogue.ordered(package, allowed)
++        if (
++            type(ordered) is not tuple
++            or len(ordered) <= 1
++            or not isinstance(version_range, Range)
++            or type(version_range) is not Range
++        ):
++            yield from ordered
++            return
++
++        key = package, primary
++        cached = self._order_prefixes.get(key)
++        offset = 0
++        lower = upper = None
++        if cached is not None and cached[0] is ordered:
++            _, end, first, last = cached
++            # Checking the span can conservatively restart the scan after a
++            # backtrack or when another requirement changes the token domain.
++            if version_range.is_disjoint(Range.between(first, last + 1)):
++                offset, lower, upper = end, first, last
++
++        start = offset
++        while offset < len(ordered):
++            candidate = ordered[offset]
++            token = self.tokens.ids.get(candidate)
++            # Even an excluded yanked file can trigger an admission check.
++            if (
++                candidate.yanked
++                or token is None
++                or not version_range.is_disjoint(Range.singleton(token))
++            ):
++                break
++
++            lower = token if lower is None else min(lower, token)
++            upper = token if upper is None else max(upper, token)
++            offset += 1
++
++        if offset != start and lower is not None and upper is not None:
++            self._order_prefixes[key] = ordered, offset, lower, upper
++        if offset == 0:
++            yield from ordered
++        else:
++            for index in range(offset, len(ordered)):
++                yield ordered[index]
++
++    def _reject_candidates(self, package: str, tokens: Sequence[int]) -> None:
++        """Publish final catalogue rejections before skipping their identities."""
++        rejected = self._token_ranges.from_versions(tokens)
++        self.pending.append(
++            Incompatibility(
++                [Term(package, rejected, positive=True)],
++                cause=IncompatibilityCause.NO_VERSIONS,
++            )
++        )
++
++    def prepare_candidate(
++        self, package: FileMetadataKey, version_range: RangeProtocol[int]
++    ) -> int | None:
++        """Read permitted metadata, then validate the current selection."""
++        token = package.candidate
++        candidate = self.tokens.files[token]
++        if candidate.yanked:
++            selected = {
++                name: self.tokens.files[value]
++                for name, value in self.decisions.items()
++                if isinstance(name, str)
++            }
++            status = self.admission.check(
++                candidate,
++                selected,
++                self.scope,
++                known_live_source=self._can_discover_live_source
++                if self.extend_exact_listings
++                else None,
++            )
++            if status is not AdmissionStatus.ALLOWED:
++                self.incomplete |= status is AdmissionStatus.INCOMPLETE
++                if (
++                    status is not AdmissionStatus.INCOMPLETE
++                    or not self.admission.refresh_incomplete
++                ):
++                    self.block_context(package)
++                return None
++
++        data = self.catalogue.prepare(candidate)
++        if data is None:
++            if candidate in self.catalogue.unavailable:
++                self.incomplete = True
++            else:
++                rejected_versions = Range[int].full()
++                self.pending.append(
++                    Incompatibility(
++                        [Term(package, rejected_versions, positive=True)],
++                        cause=IncompatibilityCause.NO_VERSIONS,
++                    )
++                )
++            return None
++
++        if self.metadata_is_admitted is not None:
++            selected = {
++                name: self.tokens.files[value]
++                for name, value in self.decisions.items()
++                if isinstance(name, str)
++            }
++            if not self.metadata_is_admitted(candidate, selected):
++                # Let the solver record a declared edge that already rules out
++                # this selection. Other policy refusals need a context clause.
++                dependency_conflicts = any(
++                    (choice := selected.get(child)) is not None
++                    and not self.catalogue.range_contains(choice, allowed)
++                    for child, allowed in data.dependencies.items()
++                )
++                if not dependency_conflicts:
++                    self.block_context(package)
++                    return None
++
++        return 0 if 0 in version_range else None
++
++    def has_satisfying_version(
++        self, package: FileSearchKey, version_range: RangeProtocol[int]
++    ) -> bool:
++        """Probe the same domain used by candidate selection."""
++        return self.choose_version(package, version_range) is not None
++
++    def get_dependencies(
++        self, package: FileSearchKey, version: int
++    ) -> dict[FileSearchKey, Range[int]]:
++        """Return dependencies for a candidate or selected permission reason."""
++        if isinstance(package, str):
++            candidate = self.tokens.files[version]
++            catalogue = self.catalogue
++            result: dict[FileSearchKey, Range[int]] = {
++                FileMetadataKey(version): self._metadata_version,
++            }
++            if candidate.yanked:
++                result[YankAdmissionKey(version)] = self._full_integer_range
++            base = candidate.base
++            if base != package:
++                # The extra must bind to the same version text and yanked files.
++                underlying = catalogue.base_candidate(candidate)
++                result[base] = self._encode_exact_dependency(
++                    (package, version), underlying, catalogue.full_range()
++                )
++            return result
++        if isinstance(package, YankAdmissionKey):
++            support = next(s for s, v in self.proofs[package].items() if v == version)
++            return {
++                self.tokens.files[i].package: self._token_ranges.singleton(i)
++                for i in support
++            }
++
++        token = package.candidate
++        cached = self._metadata_dependencies.get(token)
++        if cached is not None:
++            return cached.copy()
++
++        data = self.prepared_data(token)
++        dependencies = encode_dependencies(
++            self.tokens.files[token],
++            data.dependencies,
++            self.admission.exact_dependencies,
++            partial(self._encode_ordinary_dependency, package)
++            if self.extend_exact_listings
++            else self.encode_range,
++            partial(self._encode_exact_dependency, (package, version))
++            if self.extend_exact_listings
++            else self.encode_candidate,
++        )
++        # Metadata and registered identities keep their meaning within this query.
++        encoded: dict[FileSearchKey, Range[int]] = dict(dependencies.items())
++        self._metadata_dependencies[token] = encoded
++        for child, allowed in data.dependencies.items():
++            self._dependency_ranges.setdefault(child, {})[token] = allowed
++        return encoded.copy()
++
++    def widen_decision(self, package: FileSearchKey, version: int) -> None:
++        """Keep incompatibilities specific to a candidate or permission reason."""
++        del package, version
++
++    def select(self) -> dict[str, CandidateType]:
++        """Resolve the catalogue with all admission proofs and one shared budget."""
++        return self.admission.run(self.run_query)
++
++    def new_query(
++        self, scope: AdmissionScope[CandidateType]
++    ) -> FileSearchProvider[CandidateType, RangeType, PinnedRequirementType]:
++        """Reuse the candidates and selection rules for a new set of restrictions."""
++        query = FileSearchProvider(
++            self.admission,
++            scope=scope,
++            metadata_is_admitted=self.metadata_is_admitted,
++            query_is_complete=self._query_is_complete,
++            resolver_factory=self.resolver_factory,
++            preferred_candidate=self.preferred_candidate,
++            on_candidate_considered=self.on_candidate_considered,
++        )
++
++        # Scopes use one candidate snapshot and retain each choice's token identity.
++        query.tokens = self.tokens
++
++        return query
++
++    def run_query(
++        self, scope: AdmissionScope[CandidateType]
++    ) -> dict[str, CandidateType]:
++        """Resolve under one set of restrictions with the shared work budget."""
++        while True:
++            try:
++                return self.new_query(scope).solve_query()
++            except CatalogueExpandedError:  # noqa: PERF203 - Rebuild the solver trail.
++                continue
++
++    def can_reuse_live_failure(
++        self,
++        live_query: FileSearchProvider[CandidateType, RangeType, PinnedRequirementType],
++    ) -> bool:
++        """Check whether the live proof covers the ordinary query's file domains."""
++        if (
++            self.extend_exact_listings
++            or self._query_is_complete is not None
++            or self.resolver_factory is not None
++            or live_query.incomplete
++            or live_query._filtered_domains
++        ):
++            return False
++
++        # Every encoded edge registers its choices. A remaining unread edge could
++        # introduce a file, even when its parent's metadata is already cached.
++        facts = self.catalogue.facts
++        return all(
++            token in live_query._metadata_dependencies or facts.get(file, file) is None
++            for token, file in live_query.tokens.files.items()
++        )
++
++    def new_resolver(self, limit: int) -> Resolver[FileSearchKey, int]:
++        """Refresh deferred queries when this snapshot gains a real fact."""
++        if not self.extend_exact_listings:
++            # Use the same intervals for decisions and exclusions so
++            # consecutive file tokens stay together as choices are removed.
++            self._token_ranges = CandidateTokenRange
++            self._metadata_version = CandidateTokenRange.singleton(0)
++            self._exact_cells = {}
++
++        return Resolver(
++            self,
++            max_iterations=limit,
++            range_type=self._token_ranges,
++            availability_generation=lambda: len(self.catalogue.facts),
++            availability_support=(
++                self._availability_support
++                if self.extend_exact_listings and self.metadata_is_admitted is None
++                else None
++            ),
++        )
++
++    def _availability_support(
++        self, package: FileSearchKey, decisions: Mapping[FileSearchKey, int]
++    ) -> Iterable[FileSearchKey]:
++        """Keep decisions that could change which files the query discovers."""
++        if not isinstance(package, str) or UNLISTED_FILE_TOKEN not in self.positive.get(
++            package, self._full_integer_range
++        ):
++            return decisions
++
++        # When the listing and metadata close a branch to further sources, its
++        # real and metadata choices cannot contribute to this absence proof.
++        possible_sources = self._possible_source_branches(
++            name for name in decisions if isinstance(name, str)
++        )
++        independent = {
++            token
++            for name, token in decisions.items()
++            if isinstance(name, str) and name not in possible_sources
++        }
++        return [
++            name
++            for name, token in decisions.items()
++            if (token if isinstance(name, str) else name.candidate) not in independent
++        ]
++
++    def _possible_source_branches(self, packages: Iterable[str]) -> set[str]:
++        """Find decisions that could reach an exact source or unread metadata."""
++        parents: dict[str, set[str]] = defaultdict(set)
++        pending = set(packages)
++        visited: set[str] = set()
++        possible: set[str] = set()
++
++        while pending:
++            package = pending.pop()
++            visited.add(package)
++            dependencies = self._closed_branch_dependencies(package)
++            if dependencies is None:
++                possible.add(package)
++                continue
++
++            for child in dependencies:
++                parents[child].add(package)
++                if child not in visited:
++                    pending.add(child)
++
++        # A chosen parent can change which sources its dependency selects.
++        sources = list(possible)
++        while sources:
++            newly_reachable = parents[sources.pop()] - possible
++            possible.update(newly_reachable)
++            sources.extend(newly_reachable)
++        return possible
++
++    def _closed_branch_dependencies(self, package: str) -> set[str] | None:
++        """Find ordinary dependencies when all of a listing's files are known."""
++        catalogue = self.catalogue
++        listing = catalogue.cached_choices(package)
++        if (
++            listing is None
++            or package in catalogue.missing_listings
++            or self.admission.exact_files.get(package)
++        ):
++            return None
++
++        facts = catalogue.facts
++        exact_dependencies = self.admission.exact_dependencies
++        allowed = self._bounded_range(package, catalogue.full_range())
++        children: set[str] = set()
++        for candidate in listing:
++            if not catalogue.range_contains(candidate, allowed):
++                continue
++
++            if candidate.base != package or candidate.yanked or candidate not in facts:
++                return None
++
++            data = facts[candidate]
++            if data is None:
++                continue
++            if data.pins or (
++                exact_dependencies is not None and exact_dependencies(candidate)
++            ):
++                return None
++
++            children.update(data.dependencies)
++
++        return children
++
++    def _open_failed_domains(self, proof: Incompatibility[FileSearchKey, int]) -> bool:
++        """Retry a conflict whose version bounds could admit an unseen exact file."""
++        domains = {
++            term.package
++            for clause in proof.walk()
++            for term in clause.terms
++            if isinstance(term.package, str)
++            and term.package in self._ordinary_domains
++            and term.package not in self.admission.open_file_domains
++        }
++        if not domains or not self._can_discover_files(domains):
++            return False
++
++        self.admission.open_file_domains.update(domains)
++        return True
++
++    def _can_discover_live_source(self, package: str) -> bool:
++        return self._can_discover_files({package}, live_only=True)
++
++    def _can_discover_files(
++        self, domains: set[str], *, live_only: bool = False
++    ) -> bool:
++        """Check whether an open trail could reach an unlisted file."""
++        catalogue = self.catalogue
++        full = catalogue.full_range()
++        facts = catalogue.facts
++        exact_dependencies = self.admission.exact_dependencies
++        pending: deque[tuple[str, RangeType, CandidateType | None]] = deque(
++            (name, allowed, None) for name, allowed in self.roots.items()
++        )
++        visited: set[CandidateType] = set()
++        while pending:
++            name, allowed, fixed_file = pending.popleft()
++            allowed = self._bounded_range(name, allowed)
++            if catalogue.range_is_empty(allowed):
++                continue
++
++            files = self._discovery_files(name, fixed_file)
++            if files is None:
++                return True
++
++            for file, base in self._reachable_files(files, allowed, visited):
++                if any(
++                    (not live_only or not source.yanked)
++                    and self._unlisted_source(source, domains)
++                    for source in (file, base)
++                ):
++                    return True
++
++                if file not in facts and self.admission.discover_unseen:
++                    return True
++
++                # The extra's identity determines its base before metadata is read.
++                if file.base != name:
++                    pending.append((file.base, full, base))
++
++                data = facts.get(file)
++                if data is None:
++                    continue
++
++                pending.extend(
++                    (child, required, None)
++                    for child, required in data.dependencies.items()
++                )
++                if exact_dependencies is not None:
++                    pending.extend(
++                        (child.package, data.dependencies[child.package], child)
++                        for child in exact_dependencies(file)
++                        if child.package in data.dependencies
++                    )
++
++        return False
++
++    def _discovery_files(
++        self, package: str, fixed_file: CandidateType | None
++    ) -> Iterable[CandidateType] | None:
++        """Return known identities or report a listing that may reveal more sources."""
++        if fixed_file is not None:
++            return (fixed_file,)
++
++        listed = self.catalogue.cached_choices(package)
++        if listed is None and self.admission.discover_unseen:
++            return None
++
++        return chain(listed or (), self.admission.exact_files.get(package, ()))
++
++    def _reachable_files(
++        self,
++        files: Iterable[CandidateType],
++        allowed: RangeType,
++        visited: set[CandidateType],
++    ) -> Iterator[tuple[CandidateType, CandidateType]]:
++        """Visit an identity once, even when multiple requirements reach it."""
++        for file in files:
++            if file in visited or not self.catalogue.range_contains(file, allowed):
++                continue
++
++            visited.add(file)
++            base = self.catalogue.base_candidate(file)
++            if self._can_select_file(file, base):
++                yield file, base
++
++    def _can_select_file(self, file: CandidateType, base: CandidateType) -> bool:
++        """Apply restrictions fixed for the whole discovery check."""
++        catalogue = self.catalogue
++        if not self.eligible(file) or not self.eligible(base):
++            return False
++
++        facts = catalogue.facts
++        if (file in facts and facts[file] is None) or (
++            base in facts and facts[base] is None
++        ):
++            return False
++
++        allowed = self._bounded_range(base.package, catalogue.full_range())
++        return catalogue.range_contains(base, allowed)
++
++    def _bounded_range(self, package: str, allowed: RangeType) -> RangeType:
++        catalogue = self.catalogue
++        root = self.roots.get(package)
++        if root is not None:
++            allowed = catalogue.intersect_ranges(allowed, root)
++
++        constraint = self.constraints.get(package)
++        if constraint is not None:
++            allowed = catalogue.intersect_ranges(allowed, constraint)
++
++        return allowed
++
++    def _unlisted_source(self, file: CandidateType, domains: set[str]) -> bool:
++        package = file.package
++        return (
++            package in domains
++            and file not in (self.catalogue.cached_choices(package) or ())
++            and file not in self.admission.exact_files.get(package, ())
++            and self.eligible(file)
++            and self.catalogue.range_contains(
++                file, self._bounded_range(package, self.catalogue.full_range())
++            )
++        )
++
++    def solve_query(self) -> dict[str, CandidateType]:
++        """Resolve this scope and charge the rounds before returning its choices."""
++        self.admission.require_remaining_rounds()
++        factory = self.resolver_factory
++        limit = self.admission.remaining
++        if factory is not None:
++            solver = factory(self, limit)
++        elif self.extend_exact_listings or self.admission.refresh_incomplete:
++            solver = self.new_resolver(limit)
++        else:
++            solver = Resolver(self, range_type=self._token_ranges, max_iterations=limit)
++
++        try:
++            roots = self.encode_roots()
++        except ResolutionTerminatedError:
++            raise
++        except ResolutionError as exc:
++            # A failure to read root candidates leaves the search inconclusive.
++            raise _incomplete_query(str(exc)) from exc
++
++        try:
++            selected = solver.resolve(roots)
++        except ResolutionTerminatedError:
++            raise
++        except ResolutionError as exc:
++            # A known source can still give a complete plan when other files
++            # or listings could not be read.
++            if (
++                self.extend_exact_listings
++                and exc.incompatibility is not None
++                and self._open_failed_domains(exc.incompatibility)
++            ):
++                raise CatalogueExpandedError from exc
++
++            if (
++                self.incomplete
++                or exc.incompatibility is None
++                or (
++                    self._query_is_complete is not None
++                    and not self._query_is_complete(self.scope)
++                )
++            ):
++                detail = (
++                    self.catalogue.unavailable_reason if self.incomplete else str(exc)
++                )
++                raise _incomplete_query(detail) from exc
++
++            raise
++        finally:
++            self.admission.record_solver_stats(solver.stats)
++            self.admission.spend(solver.stats.rounds)
++
++        return {
++            name: self.tokens.files[token]
++            for name, token in selected.items()
++            if isinstance(name, str)
++        }
+diff --git a/src/pip/_vendor/nab_provider/catalogue/lookahead.py b/src/pip/_vendor/nab_provider/catalogue/lookahead.py
+new file mode 100644
+--- /dev/null
++++ b/src/pip/_vendor/nab_provider/catalogue/lookahead.py
+@@ -0,0 +1,176 @@
++"""Check whether a release's dependencies fit the current package choices."""
++
++from __future__ import annotations
++
++from enum import Enum, auto
++from typing import TYPE_CHECKING, NamedTuple, TypeVar
++
++from packaging.ranges import VersionRange
++
++if TYPE_CHECKING:
++    from collections.abc import Callable, Iterable, Mapping
++    from typing import Protocol
++
++    from packaging.version import Version
++
++    _Value_co = TypeVar("_Value_co", covariant=True)
++
++    class _PackageLookup(Protocol[_Value_co]):
++        """Look up a package in a snapshot that may also contain metadata keys."""
++
++        def get(self, package: str, /) -> _Value_co | None: ...
++
++    _Choice_contra = TypeVar("_Choice_contra", contravariant=True)
++
++    class _ReleaseProbe(Protocol[_Choice_contra]):
++        def __call__(
++            self, package: str, candidate: _Choice_contra, /, *, check_decisions: bool
++        ) -> bool | ReleaseProbeOutcome | None: ...
++
++    class _ScanStats(Protocol):
++        look_ahead_rejections: int
++
++
++__all__ = [
++    "LOOKAHEAD_ABORT_THRESHOLD",
++    "MAX_FORCE_BACKTRACKS_PER_PACKAGE",
++    "DecisionConflict",
++    "RangeConflict",
++    "ReleaseProbeOutcome",
++    "find_dependency_conflict",
++    "queue_blocker",
++    "scan_release_batch",
++]
++
++# Reconsider a blocker only when every rejection in a scan points to its
++# same decision. Repeated backtracks help on long histories but can oscillate.
++LOOKAHEAD_ABORT_THRESHOLD = 4
++MAX_FORCE_BACKTRACKS_PER_PACKAGE = 3
++_Choice = TypeVar("_Choice")
++
++
++class ReleaseProbeOutcome(Enum):
++    """Request reconsideration without inspecting the next release."""
++
++    RECONSIDER = auto()
++
++
++class DecisionConflict(NamedTuple):
++    """A selected version outside a release's declared dependency range."""
++
++    package: str
++    required: VersionRange
++    version: Version
++
++
++class RangeConflict(NamedTuple):
++    """A root or derived bound disjoint from the release's dependency."""
++
++    package: str
++    required: VersionRange
++    allowed: VersionRange
++    root: bool
++
++
++def find_dependency_conflict(
++    dependencies: Mapping[str, VersionRange],
++    roots: Mapping[str, VersionRange],
++    decisions: _PackageLookup[Version] | None,
++    ranges: _PackageLookup[VersionRange],
++    *,
++    candidate: tuple[str, Version] | None = None,
++) -> DecisionConflict | RangeConflict | None:
++    """Return the first conflicted declaration, checking root bounds first.
++
++    The caller supplies dependency names as solver keys. Check a self-dependency
++    against the candidate itself. For other packages, a concrete decision takes
++    precedence over its wider search range. Passing no decisions skips the
++    partial solution checks.
++    """
++    for package, required in dependencies.items():
++        if candidate is not None and package == candidate[0]:
++            candidate_version = candidate[1]
++            if candidate_version not in required:
++                return RangeConflict(
++                    package,
++                    required,
++                    VersionRange.singleton(candidate_version),
++                    root=False,
++                )
++
++            continue
++
++        root = roots.get(package)
++        if root is not None and required.is_disjoint(root):
++            return RangeConflict(package, required, root, root=True)
++
++        if decisions is None:
++            continue
++
++        version = decisions.get(package)
++        if version is not None:
++            if version not in required:
++                return DecisionConflict(package, required, version)
++
++            continue
++
++        allowed = ranges.get(package)
++        if allowed is not None and required.is_disjoint(allowed):
++            return RangeConflict(package, required, allowed, root=False)
++
++    return None
++
++
++def queue_blocker(
++    package: str,
++    counts: dict[str, int],
++    pending: list[str],
++    *,
++    limit: int = MAX_FORCE_BACKTRACKS_PER_PACKAGE,
++) -> None:
++    """Queue a repeated blocker for reconsideration within its resolution budget."""
++    count = counts.get(package, 0)
++    if package not in pending and count < limit:
++        pending.append(package)
++        counts[package] = count + 1
++
++
++def scan_release_batch(
++    package: str,
++    choices: Iterable[_Choice],
++    probe: _ReleaseProbe[_Choice],
++    *,
++    decision_rejections: int = 0,
++    decision_limit: int | None = None,
++    reconsider_after: int = LOOKAHEAD_ABORT_THRESHOLD,
++    reconsider: Callable[[str], bool] | None = None,
++    stats: _ScanStats | None = None,
++) -> tuple[_Choice, int, bool] | tuple[None, int, bool]:
++    """Return a choice, the decision-rejection count, and whether to reconsider.
++
++    A probe can return None for a rejection that supplies no evidence about the
++    current decisions, or ``RECONSIDER`` to stop before it reads more metadata.
++    The caller owns the prepared facts and clauses.
++    """
++    for choice in choices:
++        check_decisions = decision_limit is None or decision_rejections < decision_limit
++        compatible = probe(package, choice, check_decisions=check_decisions)
++        if compatible is True:
++            return choice, decision_rejections, False
++        if compatible is ReleaseProbeOutcome.RECONSIDER:
++            return None, decision_rejections, True
++
++        if stats is not None:
++            stats.look_ahead_rejections += 1
++        if compatible is None or not check_decisions:
++            continue
++
++        decision_rejections += 1
++        if (
++            reconsider is not None
++            and decision_rejections >= reconsider_after
++            and reconsider(package)
++        ):
++            return None, decision_rejections, True
++
++    return None, decision_rejections, False
+diff --git a/src/pip/_vendor/nab_provider/catalogue/records.py b/src/pip/_vendor/nab_provider/catalogue/records.py
+new file mode 100644
+--- /dev/null
++++ b/src/pip/_vendor/nab_provider/catalogue/records.py
+@@ -0,0 +1,131 @@
++"""Field-based equality and hashing for candidate identities and metadata records."""
++
++from __future__ import annotations
++
++from collections.abc import Hashable
++from reprlib import recursive_repr
++from typing import ClassVar, Protocol, TypeVar
++
++from ._compat import override
++
++__all__ = [
++    "CandidateIdentity",
++    "HashableRecord",
++    "Record",
++    "record_fields",
++    "replace_record",
++]
++
++
++class CandidateIdentity(Hashable, Protocol):
++    """A hashable file choice with a stable project key and release label."""
++
++    __slots__ = ()
++
++    @property
++    def package(self) -> str:
++        """Return the solver key, including any selected extras."""
++        ...
++
++    @property
++    def base(self) -> str:
++        """Return the project identifier without its extras."""
++        ...
++
++    @property
++    def label(self) -> str:
++        """Return the release text used in diagnostics."""
++        ...
++
++    @property
++    def yanked(self) -> bool:
++        """Return whether the file requires permission from an exact pin."""
++        ...
++
++
++class Record:  # noqa: PLW1641 - Mutable records are intentionally unhashable.
++    """A value whose constructor and field names are written by its owner."""
++
++    __slots__ = ()
++    __record_fields__: ClassVar[tuple[str, ...] | None] = None
++    __match_args__: ClassVar[tuple[str, ...]] = ()
++    __record_compare_fields__: ClassVar[tuple[str, ...] | None] = None
++    __record_repr_fields__: ClassVar[tuple[str, ...] | None] = None
++    __record_init_fields__: ClassVar[tuple[str, ...] | None] = None
++
++    def _comparison_values(self) -> tuple[object, ...]:
++        """Read the fields participating in equality and hashing."""
++        names = self.__record_compare_fields__
++        if names is None:
++            names = self.__record_fields__
++            if names is None:
++                names = self.__match_args__
++
++        return tuple([getattr(self, name) for name in names])
++
++    @override
++    def __eq__(self, other: object) -> bool:
++        """Compare same-type records by their selected fields."""
++        if not isinstance(other, Record) or type(other) is not type(self):
++            return NotImplemented
++
++        return self._comparison_values() == other._comparison_values()
++
++    @override
++    @recursive_repr()
++    def __repr__(self) -> str:
++        """Render the record's visible fields."""
++        names = self.__record_repr_fields__
++        if names is None:
++            names = record_fields(self)
++        values = ", ".join(f"{name}={getattr(self, name)!r}" for name in names)
++        return f"{type(self).__qualname__}({values})"
++
++
++class HashableRecord(Record):
++    """A record whose comparison fields support hashing.
++
++    Owners declare fixed fields with ``Final``; no runtime write guard is installed.
++    """
++
++    __slots__ = ()
++
++    @override
++    def __hash__(self) -> int:
++        """Hash the fields used by equality."""
++        return hash(self._comparison_values())
++
++
++def record_fields(value: Record | type[Record]) -> tuple[str, ...]:
++    """Return the fields a record exposes for inspection."""
++    return (
++        value.__match_args__
++        if value.__record_fields__ is None
++        else value.__record_fields__
++    )
++
++
++_RecordType = TypeVar("_RecordType", bound=Record)
++
++
++def replace_record(value: _RecordType, /, **changes: object) -> _RecordType:
++    """Reconstruct a record with changes to its declared constructor arguments."""
++    fields = record_fields(value)
++    init_fields = value.__record_init_fields__
++    if init_fields is None:
++        init_fields = fields
++    else:
++        for name in changes:
++            if name not in init_fields and name in fields:
++                msg = (
++                    f"field {name} is declared with init=False, "
++                    "it cannot be specified with replace()"
++                )
++                raise ValueError(msg)
++
++    # Constructors can take inputs that equality and repr intentionally omit.
++    for name in init_fields:
++        if name not in changes:
++            changes[name] = getattr(value, name)
++
++    return type(value)(**changes)
+diff --git a/src/pip/_vendor/nab_provider/catalogue/release_search.py b/src/pip/_vendor/nab_provider/catalogue/release_search.py
+new file mode 100644
+--- /dev/null
++++ b/src/pip/_vendor/nab_provider/catalogue/release_search.py
+@@ -0,0 +1,709 @@
++"""Search ordinary release versions before resolving individual file identities."""
++
++from __future__ import annotations
++
++from collections import defaultdict
++from collections.abc import Mapping
++from itertools import chain
++from typing import TYPE_CHECKING, Generic, TypeVar, cast
++
++from packaging.ranges import VersionRange
++from packaging.requirements import Requirement
++from packaging.version import Version
++
++from nab_resolver.errors import (
++    ResolutionError,
++    ResolutionInvariantError,
++    ResolutionTerminatedError,
++)
++from nab_resolver.priority import compute_tier
++from nab_resolver.resolver import BaseProvider, Resolver
++from nab_resolver.types import Incompatibility, IncompatibilityCause, Term
++
++from ._compat import override
++from .lookahead import (
++    DecisionConflict,
++    RangeConflict,
++    ReleaseProbeOutcome,
++    find_dependency_conflict,
++    queue_blocker,
++    scan_release_batch,
++)
++from .resolution import CandidateResolution
++from .versions import VersionCandidate
++
++if TYPE_CHECKING:
++    from collections.abc import Callable, Iterable, Iterator
++
++    from nab_resolver.types import RangeProtocol
++
++    from .admission import DependencyMetadata
++
++__all__ = ["PythonFileResolution"]
++
++_Choice = TypeVar("_Choice", bound=VersionCandidate)
++# A tuple asks for extra-specific metadata once the exact base file is selected.
++_Package = str | tuple[str, Version]
++_METADATA_VERSION = Version("0")
++_METADATA_RANGE = VersionRange.singleton(_METADATA_VERSION)
++# Reserve a file decision, metadata decision and conflict round per artifact
++# for both the live and admission searches before abandoning the release scan.
++_FILE_HANDOFF_ROUNDS_PER_CHOICE = 6
++
++
++class _NamedRanges(Mapping[_Package, VersionRange]):
++    """Expose host package ranges to a resolver with extra metadata keys."""
++
++    def __init__(self, named: Mapping[str, VersionRange]) -> None:
++        self.named = named
++
++    @override
++    def __getitem__(self, package: _Package) -> VersionRange:
++        if isinstance(package, str):
++            allowed = self.named.get(package)
++            if allowed is not None:
++                return allowed
++        raise KeyError(package)
++
++    @override
++    def __iter__(self) -> Iterator[_Package]:
++        return iter(self.named)
++
++    @override
++    def __len__(self) -> int:
++        return len(self.named)
++
++
++class _NeedsFileSearchError(Exception):
++    """A release number cannot represent the choice or its admission policy."""
++
++
++class PythonFileResolution(CandidateResolution[_Choice, VersionRange, Requirement]):
++    """Try PEP 440 version ranges before the catalogue's exact-file live search."""
++
++    @override
++    def try_live_candidates(self) -> dict[str, _Choice] | None:
++        """Try release ranges, falling back when a file identity matters."""
++        selected = self.try_live_releases()
++        if selected is not None:
++            return selected
++
++        return super().try_live_candidates()
++
++    def try_live_releases(self) -> dict[str, _Choice] | None:
++        """Try live files using their release versions as solver choices."""
++        self.provider.admission.require_remaining_rounds()
++
++        # A nonempty model needs a decision and a completion round. Preserve
++        # the file query's failure path when the release trial cannot finish.
++        if not self.provider.roots or self.remaining_rounds == 1:
++            return None
++
++        query = _ReleaseProvider(self)
++        resolver: Resolver[_Package, Version] = Resolver(
++            query,
++            max_iterations=self.remaining_rounds,
++            range_type=VersionRange,
++            root_version=_METADATA_VERSION,
++        )
++        # Native constraints can answer extra names that the user never wrote.
++        roots = _NamedRanges(self.provider.roots)
++        constraints = _NamedRanges(self.provider.constraints)
++        try:
++            pins = resolver.resolve(roots, constraints)
++        except ResolutionTerminatedError:
++            raise
++        except (_NeedsFileSearchError, ResolutionError):
++            # A release-level failure can still have a solution using another file.
++            pass
++        else:
++            selected = {
++                name: query.files[name, version]
++                for name, version in pins.items()
++                if isinstance(name, str)
++            }
++            if query.accepts_files(selected) and self.admits_selection(selected):
++                return selected
++        finally:
++            self.provider.admission.record_solver_stats(resolver.stats)
++            self.provider.admission.spend(resolver.stats.rounds)
++
++        return None
++
++
++class _ReleaseProvider(BaseProvider[_Package, Version], Generic[_Choice]):
++    """Use one file per release for a disposable search over PEP 440 ranges."""
++
++    def __init__(self, session: PythonFileResolution[_Choice]) -> None:
++        self.catalogue = session.provider.catalogue
++        self.roots = session.provider.roots
++        self.constraints = session.provider.constraints
++        self.root_order = {name: index for index, name in enumerate(self.roots)}
++        self.file_trial_budget = session.remaining_rounds
++        self.preferred = session.preferred_candidate
++        self.considered = session.provider.on_candidate_considered
++        self.exact_dependencies = session.provider.admission.exact_dependencies
++        self.closed_listings = not session.provider.extend_exact_listings
++
++        self.files: dict[tuple[str, Version], _Choice] = {}
++        self.empty_listings: set[str] = set()
++        self.prepared_sources: dict[str, Mapping[str, VersionRange]] = {}
++        self.source_input_conflicts: set[str] = set()
++        self.files_by_version: dict[str, dict[Version, list[_Choice]]] = {}
++        self.skipped_yanked: set[_Choice] = set()
++        self.pins: dict[str, set[Requirement]] = {}
++        for pin in session.provider.input_pins:
++            self.pins.setdefault(self.catalogue.pin_project(pin), set()).add(pin)
++
++        self.decisions: Mapping[_Package, Version] = {}
++        self.ranges: Mapping[_Package, VersionRange] = {}
++        self.clauses: list[Incompatibility[_Package, Version]] = []
++        self.backtracks: list[str] = []
++        self.backtrack_counts: dict[str, int] = {}
++
++    def receive_decision_scan_hint(
++        self,
++        positive_ranges: Mapping[_Package, RangeProtocol[Version]],
++        decisions: Mapping[_Package, Version],
++    ) -> None:
++        # The owning resolver constructs every bound with VersionRange.
++        self.ranges = cast("Mapping[_Package, VersionRange]", positive_ranges)
++        self.decisions = decisions
++
++    @override
++    def begin_decision_scan(self) -> Callable[[_Package], bool]:
++        return lambda package: isinstance(package, tuple)
++
++    @override
++    def is_ready(self, package: _Package) -> bool:
++        if isinstance(package, str):
++            return True
++
++        name, version = package
++        return self.decisions.get(self.catalogue.base_name(name)) == version
++
++    def prioritize(
++        self,
++        package: _Package,
++        version_range: RangeProtocol[Version],
++        conflict_counts: Mapping[_Package, int],
++        culprit_counts: Mapping[_Package, int] | None = None,
++    ) -> tuple[int, ...]:
++        if not isinstance(package, str):
++            return (-1,)
++
++        allowed = self._version_range(version_range)
++        base = self.catalogue.base_name(package)
++        tier = compute_tier(
++            package,
++            conflict_counts.get(package, 0),
++            0 if culprit_counts is None else culprit_counts.get(package, 0),
++            culprit_counts,
++            force_backtracked=package in self.backtrack_counts,
++        )
++        matches = len(self.catalogue.ordered(package, allowed))
++        preferred = None if self.preferred is None else self.preferred(package)
++
++        # Empty and single-file domains come first. For wider domains keep the
++        # incumbent and input order ahead of the remaining file count.
++        return (
++            0,
++            tier,
++            min(matches, 2),
++            int(preferred is None or preferred.version not in allowed),
++            self.root_order.get(package, len(self.roots)),
++            matches,
++            int(base == package),
++        )
++
++    @staticmethod
++    def _version_range(value: RangeProtocol[Version]) -> VersionRange:
++        # PythonFileResolution constructs its resolver with this backend.
++        return cast("VersionRange", value)
++
++    def _prepare(
++        self, choice: _Choice
++    ) -> DependencyMetadata[VersionRange, Requirement] | None:
++        data = self.catalogue.prepare(choice)
++        if data is None:
++            return None
++
++        if (
++            self.empty_listings
++            and not self.empty_listings.isdisjoint(data.dependencies)
++            and self.file_trial_budget
++            >= _FILE_HANDOFF_ROUNDS_PER_CHOICE
++            * len(self.catalogue.choices(choice.package))
++        ):
++            # Repeat the absence check over compact file domains.
++            raise _NeedsFileSearchError
++
++        # Even a release rejected by lookahead may declare an admitting pin.
++        for pin in data.pins:
++            self.pins.setdefault(self.catalogue.pin_project(pin), set()).add(pin)
++
++        return data
++
++    def _exclude_rejected_release(self, package: str, choice: _Choice) -> None:
++        """Exclude a release only when every file has a definitive rejection."""
++        if not self._file_rejected(choice):
++            raise _NeedsFileSearchError
++
++        # Listings are stable for the query. Index siblings only after a rejection.
++        groups = self.files_by_version.get(package)
++        if groups is None:
++            groups = defaultdict(list)
++            for candidate in self.catalogue.choices(package):
++                groups[candidate.version].append(candidate)
++            self.files_by_version[package] = groups
++
++        if any(not self._file_rejected(sibling) for sibling in groups[choice.version]):
++            raise _NeedsFileSearchError
++
++        term: Term[_Package, Version] = Term(
++            package, VersionRange.singleton(choice.version), positive=True
++        )
++        self.clauses.append(
++            Incompatibility([term], cause=IncompatibilityCause.NO_VERSIONS)
++        )
++
++    def choose_version(
++        self, package: _Package, version_range: RangeProtocol[Version]
++    ) -> Version | None:
++        if not isinstance(package, str):
++            return (
++                _METADATA_VERSION
++                if self.has_satisfying_version(package, version_range)
++                else None
++            )
++
++        allowed = self._version_range(version_range)
++        base = self.catalogue.base_name(package)
++        if base != package and (base_range := self.ranges.get(base)) is not None:
++            narrowed = allowed & base_range
++            if narrowed.is_empty and not allowed.is_empty and not base_range.is_empty:
++                # Every extra requires its base at the same release. The
++                # base range is a condition, since backtracking can change it.
++                extra_term: Term[_Package, Version] = Term(
++                    package, allowed, positive=True
++                )
++                base_term: Term[_Package, Version] = Term(
++                    base, base_range, positive=True
++                )
++                self.clauses.append(
++                    Incompatibility(
++                        [extra_term, base_term], cause=IncompatibilityCause.DEPENDENCY
++                    )
++                )
++                return None
++            if narrowed != allowed:
++                matching = next(self._live_files(package, narrowed), None)
++                if matching is not None:
++                    return matching.version
++
++        choices = self._live_files(package, allowed)
++        first = next(choices, None)
++        if first is None:
++            listed = self.catalogue.cached_choices(package)
++            if self.closed_listings and listed is not None and not listed:
++                self.empty_listings.add(package)
++            return None
++        if first.base != package:
++            # Extra metadata is scheduled after the matching base choice.
++            return first.version
++
++        return self._scan_dependencies(package, first, choices)
++
++    def _live_files(self, package: str, allowed: VersionRange) -> Iterator[_Choice]:
++        """Keep a stable file identity for each version in this search."""
++        for choice in self.catalogue.ordered(package, allowed):
++            if choice.yanked:
++                if self._matches_pin(choice):
++                    raise _NeedsFileSearchError
++
++                self.skipped_yanked.add(choice)
++                continue
++
++            if not VersionRange.singleton(choice.version).is_subset(allowed):
++                # A release decision cannot represent a bound on one equal label.
++                raise _NeedsFileSearchError
++
++            known = self.files.setdefault((package, choice.version), choice)
++            if known is not choice and known != choice:
++                if self._file_rejected(choice):
++                    continue
++
++                raise _NeedsFileSearchError
++
++            if self.considered is not None:
++                self.considered(choice)
++            yield choice
++
++    def _matches_pin(self, choice: _Choice) -> bool:
++        base = choice.base
++        return any(
++            self.catalogue.pin_allows(pin, choice) for pin in self.pins.get(base, ())
++        )
++
++    def _file_rejected(self, choice: _Choice) -> bool:
++        facts = self.catalogue.facts
++        if choice in facts and facts[choice] is None:
++            return True
++
++        # An extra always requires this particular base file.
++        if choice.base != choice.package:
++            base = self.catalogue.base_candidate(choice)
++            return base in facts and facts[base] is None
++
++        return False
++
++    def accepts_files(self, selected: Mapping[str, _Choice]) -> bool:
++        """Check the concrete labels and any alternatives hidden by release search."""
++        # A pin can be discovered after the release scan skipped the yanked file.
++        # The exact search still has to prove that a selected parent permits it.
++        if any(self._matches_pin(file) for file in self.skipped_yanked):
++            return False
++
++        discarded: dict[str, dict[Version, _Choice]] = {}
++        for (package, version), choice in self.files.items():
++            if selected.get(package) is choice:
++                # Root and constraint ranges filtered the choice. A dependency
++                # added later can distinguish equal versions by their label.
++                data = self.catalogue.facts[choice]
++                if data is None or any(
++                    selected[child].version not in required
++                    for child, required in data.dependencies.items()
++                ):
++                    return False
++
++                continue
++
++            # An extra can lose on its required base version before its file's
++            # metadata contributes any dependency to the search.
++            if choice in self.catalogue.facts:
++                discarded.setdefault(package, {})[version] = choice
++
++        # A downstream conflict can eliminate the entire release without asking
++        # for its next file. Only the file search can discard an untried sibling.
++        for package, releases in discarded.items():
++            for file in self.catalogue.choices(package):
++                tried = releases.get(file.version)
++                if tried is None or file == tried or self._file_rejected(file):
++                    continue
++
++                # A pin can permit a yanked file at this release. The file search
++                # checks whether the inputs or a selected parent supplied it.
++                if not file.yanked or self._matches_pin(file):
++                    return False
++        return True
++
++    def _blocking_decision(
++        self, conflict: DecisionConflict | RangeConflict
++    ) -> str | None:
++        """Find a choice whose dependency conflict can be reconsidered."""
++        child = conflict.package
++        required = conflict.required
++        root = self.roots.get(child)
++        if root is not None:
++            required &= root
++        constraint = self.constraints.get(child)
++        if constraint is not None:
++            required &= constraint
++        if required.is_empty:
++            return None
++
++        reconsider_root = isinstance(conflict, DecisionConflict) and root is not None
++        allowed = required
++        for name, version in self.decisions.items():
++            if not isinstance(name, str):
++                continue
++
++            # Each release decision has already registered its exact file.
++            data = self.catalogue.facts.get(self.files[name, version])
++            imposed = data.dependencies.get(child) if data is not None else None
++            if imposed is None:
++                continue
++            if imposed.is_disjoint(required):
++                return name
++            if reconsider_root:
++                allowed &= imposed
++
++        # A selected root can change to a known live release that still fits
++        # the prepared requirements in this decision context.
++        if reconsider_root and any(
++            not choice.yanked for choice in self.catalogue.ordered(child, allowed)
++        ):
++            return child
++
++        return None
++
++    def _defer_preparation(
++        self,
++        choice: _Choice,
++        conflict: DecisionConflict | RangeConflict | None,
++        rejected: list[Incompatibility[_Package, Version]],
++    ) -> bool | ReleaseProbeOutcome | None:
++        """Decide or reconsider before preparing build-backed metadata."""
++        if choice in self.catalogue.facts or self.catalogue.allows_metadata_lookahead(
++            choice
++        ):
++            return None
++
++        if conflict is None:
++            self._reconsider_prepared_source(choice.package)
++            return True
++
++        blocker = self._blocking_decision(conflict)
++        if blocker is None:
++            return True
++
++        queue_blocker(blocker, self.backtrack_counts, self.backtracks)
++
++        # Keep the dependency clause even if the parent cannot be revisited
++        # directly. The solver can use it during ordinary conflict resolution.
++        self.clauses.extend(rejected)
++        return ReleaseProbeOutcome.RECONSIDER
++
++    def _reconsider_prepared_source(self, package: str) -> None:
++        """Reuse the result of a deferred read before building the next file."""
++        dependencies = self.prepared_sources.pop(package, None)
++        if dependencies is None:
++            return
++
++        # The solver already has these dependencies. Only reconsider a choice
++        # if the conflict still applies to the current decisions and ranges.
++        conflict = find_dependency_conflict(
++            dependencies, self.roots, self.decisions, self.ranges
++        )
++        if conflict is None or conflict.package == package:
++            return
++
++        blocker = self._blocking_decision(conflict)
++        if blocker is None:
++            return
++
++        allowed = self.roots.get(blocker, VersionRange.full())
++        constraint = self.constraints.get(blocker)
++        if constraint is not None:
++            allowed &= constraint
++
++        selected = self.decisions[blocker]
++        if any(
++            not choice.yanked
++            and choice.version != selected
++            and not self._file_rejected(choice)
++            for choice in self.catalogue.ordered(blocker, allowed)
++        ):
++            queue_blocker(blocker, self.backtrack_counts, self.backtracks)
++
++    def _record_prepared_source(
++        self, package: str, dependencies: Mapping[str, VersionRange]
++    ) -> None:
++        """Hand off repeated source conflicts to the stable file order."""
++        self.prepared_sources[package] = dependencies
++        if not self._conflicts_with_input(dependencies):
++            self.source_input_conflicts.discard(package)
++            return
++
++        if package in self.source_input_conflicts and self.file_trial_budget >= (
++            _FILE_HANDOFF_ROUNDS_PER_CHOICE * len(self.catalogue.choices(package))
++        ):
++            # Input bounds reject successive source releases. File search can
++            # keep scanning without reordering the listing after each conflict.
++            raise _NeedsFileSearchError
++
++        self.source_input_conflicts.add(package)
++
++    def _conflicts_with_input(self, dependencies: Mapping[str, VersionRange]) -> bool:
++        """Recognize conflicts that changing another selected file cannot resolve."""
++        for child, required in dependencies.items():
++            root = self.roots.get(child)
++            constraint = self.constraints.get(child)
++            allowed = constraint if root is None else root
++            if root is not None and constraint is not None:
++                allowed = root & constraint
++
++            if allowed is not None and required.is_disjoint(allowed):
++                return True
++
++        return False
++
++    def _dependency_conflict(
++        self, dependencies: Mapping[str, VersionRange], *, check_decisions: bool
++    ) -> DecisionConflict | RangeConflict | None:
++        conflict = find_dependency_conflict(
++            dependencies,
++            self.roots,
++            self.decisions if check_decisions else None,
++            self.ranges,
++        )
++
++        # A literal can reject "1" while admitting "1.0". A clause about their
++        # shared numeric version would leave the same decision available.
++        if isinstance(conflict, DecisionConflict) and not conflict.required.is_disjoint(
++            VersionRange.singleton(conflict.version)
++        ):
++            raise _NeedsFileSearchError
++
++        return conflict
++
++    def _scan_dependencies(
++        self, package: str, first: _Choice, rest: Iterable[_Choice]
++    ) -> Version | None:
++        """Keep the dependency clauses for releases skipped during this scan."""
++        rejected: list[Incompatibility[_Package, Version]] = []
++        first_rejection: tuple[_Choice | None, DecisionConflict | RangeConflict | None]
++        first_rejection = (None, None)
++        first_contextual_rejection: _Choice | None = None
++        common_blocker: DecisionConflict | None = None
++
++        def probe(
++            name: str, choice: _Choice, *, check_decisions: bool
++        ) -> bool | ReleaseProbeOutcome | None:
++            nonlocal first_rejection, first_contextual_rejection, common_blocker
++            deferred = self._defer_preparation(choice, first_rejection[1], rejected)
++            if deferred is not None:
++                return deferred
++
++            data = self._prepare(choice)
++            if data is None:
++                self._exclude_rejected_release(name, choice)
++                return None
++
++            conflict = self._dependency_conflict(
++                data.dependencies, check_decisions=check_decisions
++            )
++            if conflict is None or conflict.package == name:
++                return True
++
++            first_rejection = (
++                (choice, conflict) if first_rejection[1] is None else first_rejection
++            )
++            root_conflict = isinstance(conflict, RangeConflict) and conflict.root
++            if first_contextual_rejection is None and not root_conflict:
++                first_contextual_rejection = choice
++                common_blocker = (
++                    conflict if isinstance(conflict, DecisionConflict) else None
++                )
++            elif (
++                common_blocker is not None
++                and not root_conflict
++                and conflict.package != common_blocker.package
++            ):
++                # Another dependency can fail first. Reconsider the original decision
++                # only if this release independently rules out that same version.
++                required = data.dependencies.get(common_blocker.package)
++                common_blocker = (
++                    common_blocker
++                    if required is not None and common_blocker.version not in required
++                    else None
++                )
++
++            parent: Term[_Package, Version] = Term(
++                name, VersionRange.singleton(choice.version), positive=True
++            )
++            child: Term[_Package, Version] = Term(
++                conflict.package, conflict.required, positive=False
++            )
++            rejected.append(
++                Incompatibility([parent, child], cause=IncompatibilityCause.DEPENDENCY)
++            )
++            # A root bound rules out this release in every decision context.
++            return None if root_conflict else False
++
++        def reconsider(_name: str) -> bool:
++            nonlocal first_rejection
++            if common_blocker is None:
++                return False
++
++            # Let the first blocked release's dependency drive the backjump.
++            first_rejection = first_contextual_rejection, common_blocker
++            queue_blocker(
++                common_blocker.package, self.backtrack_counts, self.backtracks
++            )
++            return True
++
++        selected, _, reconsidered = scan_release_batch(
++            package, chain((first,), rest), probe, reconsider=reconsider
++        )
++        if reconsidered:
++            selected = first_rejection[0]
++        else:
++            self.clauses.extend(rejected)
++        return None if selected is None else selected.version
++
++    @override
++    def consume_pending_clauses(self) -> list[Incompatibility[_Package, Version]]:
++        pending = self.clauses
++        self.clauses = []
++        return pending
++
++    @override
++    def consume_force_backtrack_targets(self) -> list[_Package]:
++        targets: list[_Package] = [*self.backtracks]
++        self.backtracks.clear()
++        return targets
++
++    def has_satisfying_version(
++        self, package: _Package, version_range: RangeProtocol[Version]
++    ) -> bool:
++        if not isinstance(package, str):
++            return _METADATA_VERSION in version_range
++
++        return any(
++            not choice.yanked
++            for choice in self.catalogue.ordered(
++                package, self._version_range(version_range)
++            )
++        )
++
++    def get_dependencies(
++        self, package: _Package, version: Version
++    ) -> dict[_Package, RangeProtocol[Version]]:
++        if isinstance(package, str):
++            choice = self.files[package, version]
++            base = choice.base
++            if base != package:
++                return {
++                    base: VersionRange.singleton(version),
++                    (package, version): _METADATA_RANGE,
++                }
++        else:
++            choice = self.files[package]
++            base = choice.base
++            base_file = self.files.get((base, choice.version))
++            if not self.is_ready(package) or base_file != self.catalogue.base_candidate(
++                choice
++            ):
++                raise _NeedsFileSearchError
++
++        deferred = isinstance(package, str) and choice not in self.catalogue.facts
++        data = self._prepare(choice)
++        if data is None:
++            raise _NeedsFileSearchError
++
++        if deferred:
++            self._record_prepared_source(choice.package, data.dependencies)
++
++        dependencies: dict[_Package, RangeProtocol[Version]] = dict(
++            data.dependencies.items()
++        )
++        if self.exact_dependencies is not None:
++            for child in self.exact_dependencies(choice):
++                name = child.package
++                if name not in dependencies:
++                    msg = f"Exact candidate {child!r} has no prepared dependency edge"
++                    raise ResolutionInvariantError(msg)
++
++                # A release choice can bind a known file (including its own base).
++                # An unseen exact file belongs to the file search, before another
++                # artifact's listing or metadata is requested for that requirement.
++                if self.files.get((name, child.version)) != child:
++                    raise _NeedsFileSearchError
++
++                dependencies[name] &= VersionRange.singleton(child.version)
++        return dependencies
++
++    def widen_decision(self, package: _Package, version: Version) -> None:
++        # Dependency facts belong to the actual selected file at this release.
++        del package, version
+diff --git a/src/pip/_vendor/nab_provider/catalogue/resolution.py b/src/pip/_vendor/nab_provider/catalogue/resolution.py
+new file mode 100644
+--- /dev/null
++++ b/src/pip/_vendor/nab_provider/catalogue/resolution.py
+@@ -0,0 +1,528 @@
++"""Resolve prepared catalogues and return their selected dependency graph."""
++
++from __future__ import annotations
++
++from collections.abc import Hashable, Mapping
++from itertools import islice
++from typing import TYPE_CHECKING, Generic
++
++from nab_resolver.errors import (
++    ResolutionError,
++    ResolutionInvariantError,
++    ResolutionTerminatedError,
++)
++from nab_resolver.ranges import Range
++from nab_resolver.resolver import Resolver
++from nab_resolver.result import IncompleteSelectionError, walk_selected
++
++from ._compat import override
++from .admission import (
++    UNLISTED_FILE_TOKEN,
++    CandidateType,
++    PinnedRequirementType,
++    RangeType,
++    dependency_names,
++)
++from .file_search import (
++    CatalogueAdmission,
++    CatalogueExpandedError,
++    FileMetadataKey,
++    FileSearchKey,
++    FileSearchProvider,
++)
++
++if TYPE_CHECKING:
++    from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
++
++    from nab_resolver.resolver import ResolverStats
++    from nab_resolver.types import RangeProtocol
++
++    from .file_search import CandidateCatalogue
++
++__all__ = ["CandidateResolution", "CandidateSelection"]
++
++
++class CandidateSelection(Generic[CandidateType]):
++    """Selected candidate identities, dependency edges and admission reasons."""
++
++    __slots__ = ("admission_sources", "candidates", "edges", "roots")
++
++    def __init__(
++        self,
++        candidates: dict[str, CandidateType],
++        edges: tuple[tuple[str, str], ...],
++        roots: tuple[str, ...],
++        admission_sources: dict[str, tuple[str, ...]],
++    ) -> None:
++        """Store the candidates, roots, dependency edges and reasons for yanks."""
++        self.candidates = candidates
++        self.edges = edges
++        self.roots = roots
++        self.admission_sources = admission_sources
++
++
++class CandidateResolution(Generic[CandidateType, RangeType, PinnedRequirementType]):
++    """Share cached metadata and a solver round limit across selection attempts."""
++
++    def __init__(
++        self,
++        provider: FileSearchProvider[CandidateType, RangeType, PinnedRequirementType],
++        *,
++        preferred_candidate: Callable[[str], CandidateType | None] | None = None,
++        try_live: bool = False,
++    ) -> None:
++        """Configure candidate selection using the provider's cached metadata."""
++        self.provider = provider
++        self.preferred_candidate = preferred_candidate
++        self.try_live = try_live
++        if preferred_candidate is not None:
++            provider.preferred_candidate = preferred_candidate
++
++    @classmethod
++    def from_catalogue(  # noqa: PLR0913 - preserve independent catalogue callbacks
++        cls,
++        catalogue: CandidateCatalogue[CandidateType, RangeType, PinnedRequirementType],
++        roots: Mapping[str, RangeType],
++        input_pins: Sequence[PinnedRequirementType],
++        constraints: Mapping[str, RangeType],
++        *,
++        refresh_incomplete: bool = False,
++        extend_exact_listings: bool | None = None,
++        selection_policy: Callable[[Mapping[str, CandidateType]], bool] | None = None,
++        preferred_candidate: Callable[[str], CandidateType | None] | None = None,
++        on_candidate_considered: Callable[[CandidateType], None] | None = None,
++        exact_dependencies: Callable[[CandidateType], Sequence[CandidateType]]
++        | None = None,
++        max_rounds: int | None = None,
++        try_live: bool = False,
++    ) -> CandidateResolution[CandidateType, RangeType, PinnedRequirementType]:
++        """Resolve files using the supplied catalogue and selection rules.
++
++        ``try_live`` first excludes yanked choices, returning to admission
++        proofs when a matching exact pin could permit one.
++        The default expands listings when prepared exact edges or known
++        extra files identify an unlisted artifact. Set
++        ``extend_exact_listings=True`` if reading other candidates can
++        introduce sources needed to recover from a version conflict. Set it
++        to ``False`` when the host supplies a fresh listing after discovery.
++        """
++        admission = (
++            None
++            if selection_policy is None
++            else _SelectedAdmission(catalogue, roots, selection_policy)
++        )
++        search = CatalogueAdmission(
++            catalogue,
++            roots,
++            input_pins,
++            constraints,
++            refresh_incomplete=refresh_incomplete,
++            extend_exact_listings=extend_exact_listings,
++            exact_dependencies=exact_dependencies,
++        )
++        if max_rounds is not None:
++            search.remaining = max_rounds
++
++        provider = FileSearchProvider(
++            search,
++            metadata_is_admitted=admission,
++            on_candidate_considered=on_candidate_considered,
++        )
++
++        return cls(
++            provider,
++            preferred_candidate=preferred_candidate,
++            try_live=try_live,
++        )
++
++    @property
++    def stats(self) -> ResolverStats[Hashable]:
++        """Return cumulative work across preferred and ordinary queries."""
++        return self.provider.stats
++
++    @property
++    def remaining_rounds(self) -> int:
++        """Return the solver rounds remaining across this session's queries."""
++        return self.provider.admission.remaining
++
++    def _try_preferred(self) -> dict[str, CandidateType] | None:
++        """Validate a disposable incumbent-only view without proving global absence."""
++        preferred = self.preferred_candidate
++        if preferred is None or not self.provider.roots:
++            return None
++
++        trial = _PreferredProvider(
++            self.provider.admission,
++            preferred,
++            metadata_is_admitted=self.provider.metadata_is_admitted,
++            on_candidate_considered=self.provider.on_candidate_considered,
++        )
++        roots: dict[FileSearchKey, RangeProtocol[int]] = {}
++        for package, allowed in self.provider.roots.items():
++            encoded = trial.encode_range(package, allowed)
++            if encoded.is_empty:
++                return None
++
++            roots[package] = encoded
++
++        resolver = Resolver(trial, max_iterations=self.provider.admission.remaining)
++        try:
++            selected = resolver.try_resolve_preferred(roots, _PreferredTokens(trial))
++        except ResolutionTerminatedError:
++            raise
++        except ResolutionError:
++            return None
++        finally:
++            self.provider.admission.record_solver_stats(resolver.stats)
++            self.provider.admission.spend(resolver.stats.rounds)
++
++        if selected is None:
++            return None
++
++        return {
++            package: trial.tokens.files[token]
++            for package, token in selected.items()
++            if isinstance(package, str)
++        }
++
++    def try_live_candidates(self) -> dict[str, CandidateType] | None:
++        """Try live choices, yielding to admission proofs when an exact pin matters."""
++        self.provider.admission.require_remaining_rounds()
++        trial = _LiveProvider(
++            self.provider.admission,
++            preferred_candidate=self.preferred_candidate,
++            on_candidate_considered=self.provider.on_candidate_considered,
++        )
++        trial.tokens = self.provider.tokens
++        resolver = trial.new_resolver(self.remaining_rounds)
++        try:
++            roots = trial.encode_roots()
++            # Discovering a missing root file requires the complete search.
++            if trial.extend_exact_listings and any(
++                allowed.single_version() == UNLISTED_FILE_TOKEN
++                for allowed in roots.values()
++            ):
++                return None
++
++            pins = resolver.resolve(roots)
++        except (_NeedsYankAdmissionError, CatalogueExpandedError):
++            return None
++        except ResolutionTerminatedError:
++            raise
++        except ResolutionError as error:
++            if (
++                error.incompatibility is not None
++                and not trial.skipped_yanked
++                and self.provider.can_reuse_live_failure(trial)
++            ):
++                raise
++
++            return None
++        finally:
++            self.provider.admission.record_solver_stats(resolver.stats)
++            self.provider.admission.spend(resolver.stats.rounds)
++
++        selected = {
++            name: trial.tokens.files[token]
++            for name, token in pins.items()
++            if isinstance(name, str)
++        }
++        if trial.incomplete:
++            return None
++
++        return selected if self.admits_selection(selected) else None
++
++    def admits_selection(self, selected: Mapping[str, CandidateType]) -> bool:
++        """Apply the host's metadata policy to a complete model."""
++        admission = self.provider.metadata_is_admitted
++        if admission is None:
++            return True
++
++        subjects: Iterable[CandidateType] = selected.values()
++        if isinstance(admission, _SelectedAdmission):
++            # One requested root validates the whole reachable model.
++            subjects = (selected[name] for name in islice(self.provider.roots, 1))
++        return all(admission(candidate, selected) for candidate in subjects)
++
++    def select(self) -> dict[str, CandidateType]:
++        """Select exact candidates within the shared query budget."""
++        self.provider.admission.require_remaining_rounds()
++        try:
++            selected = self._try_preferred()
++            if selected is None and self.try_live:
++                selected = self.try_live_candidates()
++            if selected is None:
++                selected = self.provider.select()
++        except ResolutionTerminatedError:
++            raise
++        except Exception:
++            self.provider.admission.require_remaining_rounds()
++            raise
++        return selected
++
++    def solve(self) -> CandidateSelection[CandidateType]:
++        """Return the selected candidates and their prepared dependency graph."""
++        selected = self.select()
++        edges: list[tuple[str, str]] = []
++        for package, candidate in selected.items():
++            data = self.provider.catalogue.facts.get(candidate)
++            if data is None:
++                message = f"Selected candidate {candidate!r} has no prepared metadata"
++                raise ResolutionInvariantError(message)
++
++            base = candidate.base
++            edges.extend(
++                (package, child)
++                for child in dependency_names(package, base, data.dependencies)
++            )
++
++        return CandidateSelection(
++            selected,
++            tuple(edges),
++            tuple(self.provider.roots),
++            self.provider.admission.explain(selected),
++        )
++
++
++class _NeedsYankAdmissionError(Exception):
++    """An observed exact declaration can permit a yanked candidate."""
++
++
++class _LiveProvider(
++    FileSearchProvider[CandidateType, RangeType, PinnedRequirementType]
++):
++    """Keep metadata sequencing while trying live choices before admission proofs."""
++
++    def __init__(
++        self,
++        admission: CatalogueAdmission[CandidateType, RangeType, PinnedRequirementType],
++        *,
++        preferred_candidate: Callable[[str], CandidateType | None] | None,
++        on_candidate_considered: Callable[[CandidateType], None] | None,
++    ) -> None:
++        super().__init__(
++            admission,
++            preferred_candidate=preferred_candidate,
++            on_candidate_considered=on_candidate_considered,
++        )
++        self.pins: Sequence[PinnedRequirementType] = self.input_pins
++        self.skipped_yanked = False
++
++    @override
++    def receive_decision_scan_hint(
++        self,
++        positive_ranges: Mapping[FileSearchKey, RangeProtocol[int]],
++        decisions: Mapping[FileSearchKey, int],
++    ) -> None:
++        self.positive = positive_ranges
++        self.decisions = decisions
++
++    @override
++    def is_ready(self, package: FileSearchKey) -> bool:
++        """Live metadata needs no yank admission check."""
++        del package
++        return True
++
++    @override
++    def eligible(self, candidate: CandidateType) -> bool:
++        if candidate.yanked:
++            self.skipped_yanked = True
++            if any(self.catalogue.pin_allows(pin, candidate) for pin in self.pins):
++                raise _NeedsYankAdmissionError
++
++            return False
++
++        return super().eligible(candidate)
++
++    @override
++    def _base_rejected(self, base: CandidateType) -> bool:
++        """Check an extra's live base using the catalogue's lookahead policy."""
++        catalogue = self.catalogue
++        # An extra can introduce its base before the solver has a base decision.
++        # A refused base rules out this extra without adding it to the trail.
++        if (
++            not base.yanked
++            and base not in catalogue.facts
++            and base.package not in self.positive
++            and catalogue.allows_metadata_lookahead(base)
++        ):
++            constraint = self.constraints.get(base.package, catalogue.full_range())
++            if catalogue.range_contains(base, constraint):
++                if self.on_candidate_considered is not None:
++                    self.on_candidate_considered(base)
++                catalogue.prepare(base)
++
++        return super()._base_rejected(base)
++
++    @override
++    def get_dependencies(
++        self, package: FileSearchKey, version: int
++    ) -> dict[FileSearchKey, Range[int]]:
++        if not isinstance(package, FileMetadataKey):
++            return super().get_dependencies(package, version)
++
++        data = self.prepared_data(package.candidate)
++        self.pins = (*self.input_pins, *data.pins)
++        try:
++            return super().get_dependencies(package, version)
++        finally:
++            self.pins = self.input_pins
++
++
++class _SelectedAdmission(Generic[CandidateType, RangeType, PinnedRequirementType]):
++    """Apply the selection policy once all reachable dependencies are known."""
++
++    def __init__(
++        self,
++        catalogue: CandidateCatalogue[CandidateType, RangeType, PinnedRequirementType],
++        roots: Mapping[str, RangeType],
++        selection_is_admitted: Callable[[Mapping[str, CandidateType]], bool],
++    ) -> None:
++        self.catalogue = catalogue
++        self.roots = roots
++        self.selection_is_admitted = selection_is_admitted
++
++    def _dependency_names(
++        self, package: str, candidate: CandidateType
++    ) -> Collection[str] | None:
++        data = self.catalogue.facts.get(candidate)
++        if data is None:
++            return None
++
++        base = candidate.base
++        return dependency_names(package, base, data.dependencies)
++
++    def __call__(
++        self, candidate: CandidateType, selected: Mapping[str, CandidateType]
++    ) -> bool:
++        try:
++            reachable = {
++                name: choice
++                for name, choice, _ in walk_selected(
++                    self.roots, selected, self._dependency_names, depth_first=True
++                )
++            }
++        except IncompleteSelectionError:
++            return True
++
++        return candidate not in reachable.values() or self.selection_is_admitted(
++            reachable
++        )
++
++
++class _PreferredProvider(
++    FileSearchProvider[CandidateType, RangeType, PinnedRequirementType]
++):
++    """Offer one eligible incumbent per package only for a disposable SAT trial."""
++
++    def __init__(
++        self,
++        admission: CatalogueAdmission[CandidateType, RangeType, PinnedRequirementType],
++        preferred: Callable[[str], CandidateType | None],
++        *,
++        metadata_is_admitted: Callable[
++            [CandidateType, Mapping[str, CandidateType]], bool
++        ]
++        | None,
++        on_candidate_considered: Callable[[CandidateType], None] | None = None,
++    ) -> None:
++        super().__init__(
++            admission,
++            metadata_is_admitted=metadata_is_admitted,
++            on_candidate_considered=on_candidate_considered,
++        )
++        # Only the ordinary search can consider files beyond the incumbent plan.
++        self.extend_exact_listings = False
++        self.read_preferred = preferred
++        self.preferred_choices: dict[str, CandidateType | None] = {}
++
++    def preferred(self, package: str) -> CandidateType | None:
++        if package not in self.preferred_choices:
++            candidate = self.read_preferred(package)
++            if candidate is not None:
++                # An extra can require its base file without calling encode_range.
++                constraint = self.constraints.get(package)
++                if candidate.yanked or (
++                    constraint is not None
++                    and not self.catalogue.range_contains(candidate, constraint)
++                ):
++                    candidate = None
++            self.preferred_choices[package] = candidate
++        return self.preferred_choices[package]
++
++    @override
++    def receive_partial_solution_hint(
++        self,
++        positive_ranges: Mapping[FileSearchKey, RangeProtocol[int]],
++        decisions: Mapping[FileSearchKey, int],
++    ) -> None:
++        """Preferred validation queries directly instead of running a package scan."""
++        self.receive_decision_scan_hint(positive_ranges, decisions)
++
++    @override
++    def encode_range(self, package: str, allowed: RangeType) -> Range[int]:
++        candidate = self.preferred(package)
++        if candidate is None or not self.catalogue.range_contains(candidate, allowed):
++            return Range[int].empty()
++
++        return Range[int].singleton(self.identify(candidate))
++
++    @override
++    def choose_version(
++        self, package: FileSearchKey, version_range: RangeProtocol[int]
++    ) -> int | None:
++        if not isinstance(package, str):
++            return super().choose_version(package, version_range)
++
++        candidate = self.preferred(package)
++        if candidate is None:
++            return None
++
++        token = self.identify(candidate)
++        if token not in version_range:
++            return None
++
++        # A refused trial still considered its real candidate choices.
++        if self.on_candidate_considered is not None:
++            self.on_candidate_considered(candidate)
++        return token
++
++
++class _PreferredTokens(
++    Mapping[FileSearchKey, int],
++    Generic[CandidateType, RangeType, PinnedRequirementType],
++):
++    """Discover expected tokens lazily as the incumbent model grows."""
++
++    def __init__(
++        self,
++        provider: _PreferredProvider[CandidateType, RangeType, PinnedRequirementType],
++    ) -> None:
++        self.provider = provider
++
++    @override
++    def __getitem__(self, package: FileSearchKey) -> int:
++        if (
++            isinstance(package, FileMetadataKey)
++            and package.candidate in self.provider.tokens.files
++        ):
++            return 0
++        if isinstance(package, str):
++            candidate = self.provider.preferred(package)
++            if candidate is not None:
++                return self.provider.identify(candidate)
++        raise KeyError(package)
++
++    @override
++    def __iter__(self) -> Iterator[FileSearchKey]:
++        for package, candidate in self.provider.preferred_choices.items():
++            if candidate is not None:
++                yield package
++                yield FileMetadataKey(self.provider.identify(candidate))
++
++    @override
++    def __len__(self) -> int:
++        return 2 * sum(
++            candidate is not None
++            for candidate in self.provider.preferred_choices.values()
++        )
+diff --git a/src/pip/_vendor/nab_provider/catalogue/versions.py b/src/pip/_vendor/nab_provider/catalogue/versions.py
+new file mode 100644
+--- /dev/null
++++ b/src/pip/_vendor/nab_provider/catalogue/versions.py
+@@ -0,0 +1,310 @@
++"""PEP 440 candidate identities and exact-pin rules for prepared catalogues."""
++
++from __future__ import annotations
++
++from abc import ABC, abstractmethod
++from typing import TYPE_CHECKING, ClassVar, Final, Generic, TypeVar
++
++from packaging.ranges import VersionRange
++from packaging.utils import canonicalize_name
++
++from nab_resolver.errors import ResolutionInvariantError
++
++from ._compat import override
++from .records import CandidateIdentity, HashableRecord, Record, replace_record
++
++if TYPE_CHECKING:
++    from collections.abc import Hashable, Sequence
++
++    from packaging.requirements import Requirement
++    from packaging.version import Version
++
++    from .admission import DependencyMetadata
++
++__all__ = [
++    "VersionCandidate",
++    "VersionCandidateCatalogue",
++    "VersionCandidateMetadata",
++    "is_pin",
++]
++
++
++class VersionCandidate(HashableRecord, CandidateIdentity):
++    """A package choice identified by its name, version label and yanked status.
++
++    Subclasses with additional constructor inputs declare their names in
++    ``__record_init_fields__`` to preserve them when dropping extras.
++    """
++
++    __record_fields__: ClassVar[tuple[str, ...] | None]
++    __slots__ = __record_fields__ = ("package", "version", "yanked", "label")
++    __record_init_fields__: ClassVar[tuple[str, ...] | None] = (
++        "package",
++        "version",
++        "yanked",
++    )
++    __match_args__ = ("package", "version", "yanked")
++
++    package: Final[str]
++    version: Final[Version]
++    yanked: Final[bool]
++    label: Final[str]
++
++    def __init__(self, package: str, version: Version, *, yanked: bool) -> None:
++        """Retain the text distinguishing numerically equal artifact versions."""
++        # Pyright flags Final assignments implementing inherited read-only properties.
++        self.package = package  # pyright: ignore[reportIncompatibleMethodOverride]
++        self.version = version
++        self.yanked = yanked  # pyright: ignore[reportIncompatibleMethodOverride]
++        self.label = str(version)  # pyright: ignore[reportIncompatibleMethodOverride]
++
++    @override
++    def _comparison_values(self) -> tuple[object, ...]:
++        """Use the round-trippable release label for the default identity."""
++        if (
++            self.__record_compare_fields__ is None
++            and self.__record_fields__ is VersionCandidate.__record_fields__
++        ):
++            return self.package, self.label, self.yanked
++
++        return super()._comparison_values()
++
++    @property
++    @override
++    def base(self) -> str:
++        """Strip a bracketed extra from the solver key."""
++        return self.package.partition("[")[0]
++
++
++class VersionCandidateMetadata(Record):
++    """Prepared dependency ranges and their original exact-pin declarations."""
++
++    __slots__ = __match_args__ = ("dependencies", "pins")
++
++    dependencies: dict[str, VersionRange]
++    pins: tuple[Requirement, ...]
++
++    def __init__(
++        self, dependencies: dict[str, VersionRange], pins: tuple[Requirement, ...]
++    ) -> None:
++        """Retain dependencies and their original admission declarations."""
++        self.dependencies = dependencies
++        self.pins = pins
++
++
++def is_pin(requirement: Requirement) -> bool:
++    """Recognize original exact equality syntax, including redundant conjuncts."""
++    return any(
++        item.operator == "==="
++        or (item.operator == "==" and not item.version.endswith(".*"))
++        for item in requirement.specifier
++    )
++
++
++CandidateType = TypeVar("CandidateType", bound=VersionCandidate)
++
++
++CandidateDataType = TypeVar(
++    "CandidateDataType", bound="DependencyMetadata[VersionRange, Requirement]"
++)
++_FULL_VERSION_RANGE = VersionRange.full()
++
++
++class VersionCandidateCatalogue(ABC, Generic[CandidateType, CandidateDataType]):
++    """Keep candidate metadata and apply PEP 440 selection rules for one search."""
++
++    def __init__(self, *, unavailable_reason: str) -> None:
++        """Start one empty snapshot and its unavailable-read explanation."""
++        self.candidates: dict[str, tuple[CandidateType, ...]] = {}
++        self._orders: dict[
++            tuple[str, bool],
++            tuple[
++                tuple[CandidateType, ...],
++                VersionRange,
++                bool | None,
++                Hashable,
++                tuple[CandidateType, ...],
++            ],
++        ] = {}
++        self.facts: dict[CandidateType, CandidateDataType | None] = {}
++        self.unavailable: set[CandidateType] = set()
++        self.missing_listings: set[str] = set()
++        self.unavailable_reason = unavailable_reason
++
++    @staticmethod
++    def full_range() -> VersionRange:
++        """Return a range that allows every version."""
++        return VersionRange.full()
++
++    @staticmethod
++    def intersect_ranges(left: VersionRange, right: VersionRange) -> VersionRange:
++        """Return the versions allowed by both ranges."""
++        return left & right
++
++    @staticmethod
++    def range_contains(candidate: CandidateType, allowed: VersionRange) -> bool:
++        """Return whether the range includes the candidate's version."""
++        return candidate.version in allowed
++
++    @staticmethod
++    def range_is_empty(allowed: VersionRange, /) -> bool:
++        """Return whether a version could satisfy the supplied bounds."""
++        return allowed.is_empty
++
++    @classmethod
++    def pin_allows(cls, pin: Requirement, candidate: CandidateType) -> bool:
++        """Check whether the pin matches the candidate's project and version."""
++        return cls.pin_project(pin) == candidate.base and pin.specifier.contains(
++            candidate.version, prereleases=True
++        )
++
++    @staticmethod
++    def pin_project(pin: Requirement) -> str:
++        """Return the normalized project name from the original requirement."""
++        return canonicalize_name(pin.name)
++
++    @staticmethod
++    def base_name(package: str) -> str:
++        """Return the project key before any bracketed extras."""
++        return package.partition("[")[0]
++
++    @staticmethod
++    def base_candidate(candidate: CandidateType) -> CandidateType:
++        """Return the candidate for the same artifact without extras."""
++        base = candidate.base
++        if base == candidate.package:
++            return candidate
++
++        # Keep the direct constructor for candidates with only the default fields.
++        if candidate.__record_init_fields__ is VersionCandidate.__record_init_fields__:
++            return type(candidate)(base, candidate.version, yanked=candidate.yanked)
++
++        return replace_record(candidate, package=base)
++
++    def candidate_prereleases(self, package: str) -> bool | None:
++        """Return the listing prerelease policy, or None for automatic selection."""
++        del package
++        return None
++
++    def allows_metadata_lookahead(self, candidate: CandidateType) -> bool:
++        """Whether lookahead may prepare metadata before a decision."""
++        del candidate
++        return True
++
++    def order_candidate_batch(
++        self, package: str, candidates: Sequence[CandidateType]
++    ) -> list[CandidateType]:
++        """Order a release batch, retaining equal-version file order."""
++        del package
++        return sorted(candidates, key=lambda candidate: candidate.version, reverse=True)
++
++    def candidate_order_revision(self, package: str) -> Hashable:
++        """Return a different value when host ordering preferences change."""
++        del package
++        return None
++
++    def order_candidates(
++        self,
++        package: str,
++        allowed: VersionRange,
++        choices: Sequence[CandidateType],
++    ) -> list[CandidateType]:
++        """Apply prerelease rules to each group, trying non-yanked files first."""
++        prereleases = self.candidate_prereleases(package)
++        result: list[CandidateType] = []
++        for yanked in (False, True):
++            remaining = [
++                candidate for candidate in choices if candidate.yanked == yanked
++            ]
++            while remaining:
++                accepted = list(
++                    allowed.filter(
++                        remaining,
++                        key=lambda candidate: candidate.version,
++                        prereleases=prereleases,
++                    )
++                )
++                if not accepted:
++                    break
++
++                # Automatic prerelease fallback is reconsidered after each batch.
++                result.extend(self.order_candidate_batch(package, accepted))
++                if len(accepted) == len(remaining):
++                    break
++
++                exhausted = set(accepted)
++                remaining = [
++                    candidate for candidate in remaining if candidate not in exhausted
++                ]
++        return result
++
++    def choices(self, package: str) -> tuple[CandidateType, ...]:
++        """Read the list once per package and reuse it throughout this resolution."""
++        cached = self.candidates.get(package)
++        if cached is None:
++            cached = tuple(dict.fromkeys(self.read_choices(package)))
++            for candidate in cached:
++                self._check_base(candidate)
++            self.candidates[package] = cached
++        return cached
++
++    def cached_choices(self, package: str) -> tuple[CandidateType, ...] | None:
++        """Return an existing listing without requesting any new files."""
++        return self.candidates.get(package)
++
++    def ordered(
++        self, package: str, allowed: VersionRange, /
++    ) -> Sequence[CandidateType]:
++        """Order the cached listing using the catalogue's release preferences."""
++        choices = self.choices(package)
++        prereleases = self.candidate_prereleases(package)
++        revision = self.candidate_order_revision(package)
++        # Backtracking replaces a narrowed range without evicting the usual order.
++        key = package, allowed == _FULL_VERSION_RANGE
++        cached = self._orders.get(key)
++        if (
++            cached is not None
++            and cached[0] is choices
++            and cached[1] == allowed
++            and cached[2] is prereleases
++            and cached[3] == revision
++        ):
++            return cached[4]
++
++        result = tuple(self.order_candidates(package, allowed, choices))
++        self._orders[key] = choices, allowed, prereleases, revision, result
++        return result
++
++    @abstractmethod
++    def read_choices(self, package: str) -> Sequence[CandidateType]:
++        """Read stable candidate identities without preparing their metadata."""
++        ...
++
++    def prepare(self, candidate: CandidateType) -> CandidateDataType | None:
++        """Cache final metadata outcomes while keeping unavailable reads unresolved."""
++        if candidate in self.facts:
++            return self.facts[candidate]
++        if candidate in self.unavailable:
++            return None
++
++        self._check_base(candidate)
++        data = self.read_candidate(candidate)
++        # An unavailable read cannot certify that this candidate is rejected.
++        if candidate not in self.unavailable:
++            self.facts[candidate] = data
++        return data
++
++    def _check_base(self, candidate: CandidateType) -> None:
++        """Validate the shared identifier before using a listing or direct file."""
++        expected = self.base_name(candidate.package)
++        if candidate.base != expected:
++            message = (
++                f"Candidate {candidate.package!r} has base {candidate.base!r}, "
++                f"but the catalogue reports {expected!r}"
++            )
++            raise ResolutionInvariantError(message)
++
++    @abstractmethod
++    def read_candidate(self, candidate: CandidateType) -> CandidateDataType | None:
++        """Prepare metadata or record why a read remains unavailable."""
++        ...

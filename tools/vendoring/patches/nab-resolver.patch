@@ -1,0 +1,1380 @@
+diff --git a/src/pip/_vendor/nab_resolver/__init__.py b/src/pip/_vendor/nab_resolver/__init__.py
+--- a/src/pip/_vendor/nab_resolver/__init__.py
++++ b/src/pip/_vendor/nab_resolver/__init__.py
+@@ -10,9 +10,12 @@
+                             ResolutionStalledError, ResolutionTerminatedError
+     nab_resolver.priority   compute_tier
+     nab_resolver.ranges     IntegerRangeMembership, Range
++    nab_resolver.proofs     DependencyCause, dependency_terms, external_clauses,
++                            select_dependency_causes
+     nab_resolver.resolver   BaseProvider, DEFAULT_MAX_ITERATIONS, Resolver,
+                             ResolverObserver, ResolverProvider, Solution
+-    nab_resolver.root       ROOT
++    nab_resolver.result     IncompleteSelectionError, walk_selected
++    nab_resolver.root       ROOT, RootPackage
+     nab_resolver.testing    ProviderConformanceError, ProviderScenario, check_provider,
+                             check_provider_scenarios
+     nab_resolver.types      Incompatibility, IncompatibilityCause,
+diff --git a/src/pip/_vendor/nab_resolver/conflict.py b/src/pip/_vendor/nab_resolver/conflict.py
+--- a/src/pip/_vendor/nab_resolver/conflict.py
++++ b/src/pip/_vendor/nab_resolver/conflict.py
+@@ -13,7 +13,6 @@
+     "nab_resolver.errors",
+     "nab_resolver.incompat_index",
+     "nab_resolver.partial_solution",
+-    "nab_resolver.report",
+     "nab_resolver.root",
+     "nab_resolver.types",
+ )
+@@ -23,7 +22,6 @@
+ from .errors import ResolutionInvariantError, ResolutionStalledError
+ from .incompat_index import add_incompatibility
+ from .partial_solution import PartialSolution
+-from .report import explain_failure
+ from .root import ROOT
+ from .types import Incompatibility, IncompatibilityCause
+ 
+@@ -93,11 +91,7 @@
+ 
+     for _ in range(step_budget):
+         if is_terminal_incompatibility(current_incompatibility):
+-            raise explain_failure(
+-                current_incompatibility,
+-                resolver.provider.narrow_for_display,
+-                resolver.format_range,
+-            )
++            break
+ 
+         satisfier_result = find_most_recent_satisfier(
+             resolver.solution, current_incompatibility
+@@ -153,11 +147,7 @@
+             backjump_target = max(backjump_target, 0)
+ 
+             if backjump_target == 0:
+-                raise explain_failure(
+-                    current_incompatibility,
+-                    resolver.provider.narrow_for_display,
+-                    resolver.format_range,
+-                )
++                break
+ 
+             from_level = resolver.solution.decision_level
+             resolver.solution.backtrack(backjump_target)
+@@ -204,13 +194,21 @@
+             cause_right=cause,
+         )
+ 
+-    stalled_message = (
+-        f"Conflict resolution made no progress in {step_budget} steps; this is "
+-        "a resolver bug rather than an unsatisfiable requirement. Stalled on "
+-        f"{current_incompatibility!r}"
+-    )
+-    raise ResolutionStalledError(
+-        stalled_message, incompatibility=current_incompatibility
++    else:
++        stalled_message = (
++            f"Conflict resolution made no progress in {step_budget} steps. "
++            f"This is a resolver bug. Stalled on {current_incompatibility!r}"
++        )
++        raise ResolutionStalledError(
++            stalled_message, incompatibility=current_incompatibility
++        )
++
++    from .report import explain_failure  # noqa: PLC0415 - format only terminal proofs.
++
++    raise explain_failure(
++        current_incompatibility,
++        resolver.provider.narrow_for_display,
++        resolver.format_range,
+     )
+ 
+ 
+diff --git a/src/pip/_vendor/nab_resolver/decide.py b/src/pip/_vendor/nab_resolver/decide.py
+--- a/src/pip/_vendor/nab_resolver/decide.py
++++ b/src/pip/_vendor/nab_resolver/decide.py
+@@ -10,16 +10,21 @@
+ 
+ __lazy_modules__ = (
+     "nab_resolver.incompat_index",
++    "nab_resolver.ranges",
+     "nab_resolver.types",
+ )
+ 
+-from typing import TYPE_CHECKING, Any
++from typing import TYPE_CHECKING, Any, cast
+ 
+ from .incompat_index import add_incompatibility
++from .ranges import Range
++from .root import ROOT
+ from .types import Incompatibility, IncompatibilityCause, RangeProtocol, Term
+ 
+ if TYPE_CHECKING:
+-    from .resolver import Resolver
++    from collections.abc import Set as AbstractSet
++
++    from .resolver import Resolver, ResolverProvider
+     from .types import PackageType, VersionType
+ 
+ __all__ = [
+@@ -27,14 +32,17 @@
+     "absorb_redundant_requirement",
+     "choose_package_to_decide",
+     "choose_version",
++    "record_contextual_no_versions",
+     "record_no_versions",
++    "refresh_provider_hint",
+ ]
+ 
+ 
+ def choose_package_to_decide(
+     resolver: Resolver[PackageType, VersionType],
++    excluded: AbstractSet[PackageType] | None = None,
+ ) -> PackageType | None:
+-    """Choose the next undecided package, or None if all decided.
++    """Choose the next undecided package outside ``excluded``, or None.
+ 
+     Prefers ``is_ready`` packages so resolution keeps making progress while
+     other listings/metadata are still in flight.  ``begin_decision_scan`` marks
+@@ -44,12 +52,18 @@
+     across scans, so one that moves without the solution or ``priority_epoch``
+     moving is never read again.
+ 
++    Dynamic queries recompute eligible keys after availability refresh.
++
+     ``ROOT`` never turns up in the undecided set: it is decided at level 1, a
+     targeted backtrack never aims lower, and conflict resolution raises rather
+     than backjumping to level 0.
+     """
+     undecided = resolver.solution.undecided_packages()
++    if excluded is not None and excluded:
++        undecided = undecided - excluded
+     if not undecided:
++        if excluded is not None and resolver.solution.undecided_packages():
++            resolver.provider.begin_decision_scan()
+         return None
+ 
+     # Readiness can depend on decisions changed by propagation or backtracking.
+@@ -87,10 +101,15 @@
+             tiebreak_cache[package] = tiebreak
+         return (ready_penalty, priority, tiebreak)
+ 
++    if bool(excluded):
++        # The partial solution also holds ROOT, which is always decided.
++        return cast("PackageType", min(undecided, key=sort_key))
++
++    changed = resolver.solution.take_changed_packages()
+     return resolver.decision_queue.pick(
+         undecided,
+         sort_key,
+-        resolver.solution.take_changed_packages(),
++        changed,
+         resolver.priority_epoch,
+         key_inputs_arrived,
+         resolver.solution.last_required_package,
+@@ -98,13 +117,17 @@
+ 
+ 
+ def choose_version(
+-    resolver: Resolver[PackageType, VersionType], package: PackageType
++    resolver: Resolver[PackageType, VersionType],
++    package: PackageType,
++    *,
++    hinted_provider: ResolverProvider[PackageType, VersionType] | None = None,
+ ) -> VersionType | None:
+     """Ask the provider to pick a version within the allowed range.
+ 
+     A user constraint narrows the acceptable range here rather than acting
+     as an incompatibility: it restricts which version is picked but never
+-    forces the package into the solution.
++    forces the package into the solution. A provider already refreshed for
++    this decision phase needs no second hint.
+     """
+     current_range = resolver.solution.get(package, resolver.fold_identity)
+     constraint = resolver.constraints.get(package)
+@@ -112,15 +135,25 @@
+         current_range = current_range & constraint
+ 
+     provider = resolver.provider
+-    # The hint costs two snapshots of the solution, so it is skipped for the
+-    # provider whose hook is ``BaseProvider``'s discarding no-op.
++    if provider is not hinted_provider:
++        refresh_provider_hint(resolver)
++    return provider.choose_version(package, current_range)
++
++
++def refresh_provider_hint(
++    resolver: Resolver[PackageType, VersionType],
++) -> ResolverProvider[PackageType, VersionType]:
++    """Return the current provider, delivering snapshots unless its hint is a no-op."""
++    provider = resolver.provider
++
++    # The inherited no-op cannot read either snapshot.
+     if provider is not resolver._hint_ignoring_provider:  # noqa: SLF001
+         provider.receive_partial_solution_hint(
+             resolver.solution.positive_ranges(),
+             resolver.solution.decisions(),
+         )
+ 
+-    return provider.choose_version(package, current_range)
++    return provider
+ 
+ 
+ def _normalize_terms(
+@@ -149,6 +182,8 @@
+     the default ``NO_VERSIONS`` clause this turn.
+     """
+     clauses = list(resolver.provider.consume_pending_clauses())
++    if clauses and resolver.deferred is not None:
++        resolver.deferred.clear()
+     for incompatibility in clauses:
+         _normalize_terms(resolver, incompatibility)
+         index = add_incompatibility(resolver, incompatibility)
+@@ -173,6 +208,12 @@
+     """
+     positive = resolver.solution.positive_range(package)
+     if positive is None:
++        return
++
++    # Plain ranges carry only their version set. Redundant requirements leave
++    # that set unchanged.
++    plain_range_type: type[object] = Range
++    if type(positive) is plain_range_type and type(requirement) is plain_range_type:
+         return
+ 
+     # Intersect first: an unchanged range short-circuits before the costlier
+@@ -205,14 +246,18 @@
+     package: PackageType,
+     *,
+     had_pending: bool,
++    deferrable: bool = True,
+ ) -> None:
+-    """Add the default ``NO_VERSIONS`` clause for ``package``.
++    """Defer a failed query or record its default absence clause.
+ 
+     Skipped when the provider already supplied context-aware clauses;
+     otherwise the broad clause would persist past the backjump that lifts
+     the supporting decisions.
+     """
+     if had_pending:
++        return
++    if deferrable and resolver.deferred is not None:
++        resolver.deferred.packages[package] = None
+         return
+ 
+     current_range = resolver.solution.get(package, resolver.term_top)
+@@ -237,3 +282,38 @@
+             constraint_range=constraint_range,
+         ),
+     )
++
++
++def record_contextual_no_versions(
++    resolver: Resolver[PackageType, VersionType], package: PackageType
++) -> None:
++    """Guard an exhausted availability query by its supporting decisions."""
++    snapshot = resolver.solution.decisions()
++    support = resolver.availability_support
++    decisions = {
++        name: version for name, version in snapshot.items() if name is not ROOT
++    }
++    packages = decisions if support is None else support(package, decisions)
++    guards = [
++        Term(name, resolver.range_type.singleton(decisions[name]), positive=True)
++        for name in packages
++    ]
++    if not guards:
++        record_no_versions(resolver, package, had_pending=False, deferrable=False)
++        return
++
++    current_range = resolver.solution.get(package) or resolver.term_top
++    resolver.observer.on_no_versions(package, current_range)
++    constraint = resolver.constraints.get(package)
++    if constraint is None or not _constraint_hid_a_version(
++        resolver, package, current_range
++    ):
++        constraint = None
++    add_incompatibility(
++        resolver,
++        Incompatibility(
++            [Term(package, current_range, positive=True), *guards],
++            cause=IncompatibilityCause.CONTEXTUAL_NO_VERSIONS,
++            constraint_range=constraint,
++        ),
++    )
+diff --git a/src/pip/_vendor/nab_resolver/deferred.py b/src/pip/_vendor/nab_resolver/deferred.py
+new file mode 100644
+--- /dev/null
++++ b/src/pip/_vendor/nab_resolver/deferred.py
+@@ -0,0 +1,39 @@
++"""Track a stable sweep of queries whose candidates may be discovered later."""
++
++from __future__ import annotations
++
++from typing import TYPE_CHECKING, Generic
++
++if TYPE_CHECKING:
++    from collections.abc import Callable
++
++from .types import PackageType
++
++
++class DeferredChoices(Generic[PackageType]):
++    """Remember unavailable packages until resolution or availability progresses."""
++
++    def __init__(self, generation: Callable[[], int]) -> None:
++        """Start with no deferred queries at the provider's current generation."""
++        self.read_generation = generation
++        self.packages: dict[PackageType, None] = {}
++        self.generation = generation()
++        self.derivations = 0
++        self.decisions = 0
++
++    def clear(self) -> None:
++        """Start another sweep after a decision, backjump or queued clause."""
++        self.packages.clear()
++
++    def refresh(self, derivations: int, decisions: int) -> None:
++        """Invalidate failed queries when their allowed ranges or candidates change."""
++        generation = self.read_generation()
++        if (
++            generation != self.generation
++            or derivations != self.derivations
++            or decisions != self.decisions
++        ):
++            self.packages.clear()
++        self.generation = generation
++        self.derivations = derivations
++        self.decisions = decisions
+diff --git a/src/pip/_vendor/nab_resolver/partial_solution.py b/src/pip/_vendor/nab_resolver/partial_solution.py
+--- a/src/pip/_vendor/nab_resolver/partial_solution.py
++++ b/src/pip/_vendor/nab_resolver/partial_solution.py
+@@ -36,7 +36,7 @@
+ from .types import PackageType, RangeFactory, RangeProtocol, VersionType
+ 
+ if TYPE_CHECKING:
+-    from collections.abc import Callable, Iterator, Sequence
++    from collections.abc import Callable, ItemsView, Iterator, Sequence
+     from collections.abc import Set as AbstractSet
+     from typing import Literal, TypeAlias
+ 
+@@ -100,14 +100,18 @@
+         Backtracking rewrites most of the map at once, where one copy beats
+         recording each package on its way out.
+         """
+-        frozen = dict(self._live)
++        self._live = self._frozen_map()
++        self._shadow = {}
++
++    def _frozen_map(self) -> dict[PackageType, _ValueType]:
++        """Copy the original entries in insertion order."""
++        frozen = self._live.copy()
+         for package, value in self._shadow.items():
+             if value is _ABSENT:
+                 frozen.pop(package, None)
+             else:
+                 frozen[package] = value
+-        self._live = frozen
+-        self._shadow = {}
++        return frozen
+ 
+     @override
+     def __getitem__(self, package: PackageType) -> _ValueType:
+@@ -155,6 +159,11 @@
+         # New keys are appended until backtracking detaches the map. Copy its
+         # original prefix so the iterator can outlive the next assignment.
+         return iter(tuple(islice(self._live, self._size)))
++
++    @override
++    def items(self) -> ItemsView[PackageType, _ValueType]:
++        """Keep the entries stable while an iterator is suspended between decisions."""
++        return self._frozen_map().items()
+ 
+     @override
+     def __len__(self) -> int:
+diff --git a/src/pip/_vendor/nab_resolver/proofs.py b/src/pip/_vendor/nab_resolver/proofs.py
+new file mode 100644
+--- /dev/null
++++ b/src/pip/_vendor/nab_resolver/proofs.py
+@@ -0,0 +1,191 @@
++"""Recover original dependency requests from a PubGrub failure proof."""
++
++from __future__ import annotations
++
++from collections import Counter
++from typing import TYPE_CHECKING, Generic
++
++from .root import ROOT
++from .types import (
++    Incompatibility,
++    IncompatibilityCause,
++    PackageType,
++    RangeProtocol,
++    Term,
++    VersionType,
++)
++
++if TYPE_CHECKING:
++    from collections.abc import Sequence
++
++__all__ = [
++    "DependencyCause",
++    "dependency_terms",
++    "external_clauses",
++    "select_dependency_causes",
++]
++
++
++class DependencyCause(Generic[PackageType, VersionType]):
++    """An original request and the parent versions responsible for it."""
++
++    parent: PackageType | None
++    package: PackageType
++    parent_range: RangeProtocol[VersionType] | None
++    constraint: RangeProtocol[VersionType]
++
++    __slots__ = ("constraint", "package", "parent", "parent_range")
++
++    def __init__(
++        self,
++        parent: PackageType | None,
++        package: PackageType,
++        parent_range: RangeProtocol[VersionType] | None,
++        constraint: RangeProtocol[VersionType],
++    ) -> None:
++        """Retain one original request without changing its ranges."""
++        self.parent = parent
++        self.package = package
++        self.parent_range = parent_range
++        self.constraint = constraint
++
++
++_DEPENDENCY_TERMS = 2
++
++
++def external_clauses(
++    derivation: Incompatibility[PackageType, VersionType] | None,
++    *,
++    left_first: bool = True,
++) -> list[Incompatibility[PackageType, VersionType]]:
++    """Return original facts once in the caller's chosen proof order."""
++    if derivation is None:
++        return []
++
++    return [
++        clause
++        for clause in derivation.walk(left_first=left_first)
++        if clause.cause is not IncompatibilityCause.DERIVED
++    ]
++
++
++def dependency_terms(
++    clause: Incompatibility[PackageType, VersionType],
++    terms: Sequence[Term[PackageType, VersionType]] | None = None,
++) -> tuple[Term[PackageType, VersionType], Term[PackageType, VersionType]] | None:
++    """Recover dependency sides, including merged self-dependency terms."""
++    if clause.cause is not IncompatibilityCause.DEPENDENCY:
++        return None
++
++    terms = clause.terms if terms is None else terms
++    if len(terms) == _DEPENDENCY_TERMS:
++        return terms[0], terms[1]
++
++    if len(terms) != 1 or clause.dependency_range is None:
++        return None
++
++    parent = terms[0]
++    return parent, Term(parent.package, clause.dependency_range, positive=False)
++
++
++def _requested_cause(
++    clause: Incompatibility[PackageType, VersionType],
++) -> DependencyCause[PackageType, VersionType] | None:
++    """Read a root or dependency clause without treating guards as requests."""
++    positive = [term for term in clause.terms if term.is_positive()]
++    negative = [term for term in clause.terms if not term.is_positive()]
++
++    # A merged self-dependency keeps its requested range on the clause.
++    if len(positive) == 1 and clause.dependency_range is not None:
++        parent = positive[0]
++        return DependencyCause(
++            parent.package, parent.package, parent.constraint, clause.dependency_range
++        )
++
++    if len(positive) != 1 or len(negative) != 1:
++        return None
++
++    parent, requested = positive[0], negative[0]
++    return DependencyCause(
++        None if parent.package is ROOT else parent.package,
++        requested.package,
++        None if parent.package is ROOT else parent.constraint,
++        requested.constraint,
++    )
++
++
++def _unavailable_ranges(
++    clauses: Sequence[Incompatibility[PackageType, VersionType]],
++) -> tuple[set[PackageType], dict[PackageType, RangeProtocol[VersionType]]]:
++    """Collect blamed packages and proven absence domains."""
++    unavailable: dict[PackageType, RangeProtocol[VersionType]] = {}
++    blamed: set[PackageType] = set()
++    for clause in clauses:
++        # Contextual absence names its unavailable package before its guards.
++        if clause.cause is IncompatibilityCause.CONTEXTUAL_NO_VERSIONS:
++            package = clause.terms[0].package
++        else:
++            positive = [term for term in clause.terms if term.is_positive()]
++            if len(positive) != 1:
++                continue
++
++            package = positive[0].package
++
++        if clause.cause is IncompatibilityCause.CONSTRAINT:
++            blamed.add(package)
++        elif clause.cause in {
++            IncompatibilityCause.NO_VERSIONS,
++            IncompatibilityCause.CONTEXTUAL_NO_VERSIONS,
++        }:
++            bounds = clause.terms[0].constraint
++            previous = unavailable.get(package)
++            unavailable[package] = bounds if previous is None else previous | bounds
++
++    return blamed, unavailable
++
++
++def select_dependency_causes(
++    clauses: Sequence[Incompatibility[PackageType, VersionType]],
++) -> list[DependencyCause[PackageType, VersionType]]:
++    """Attribute absence and contradictory requests to original dependency edges."""
++    blamed, unavailable = _unavailable_ranges(clauses)
++    requested: list[DependencyCause[PackageType, VersionType]] = []
++    impossible: set[
++        tuple[PackageType | None, PackageType, RangeProtocol[VersionType] | None]
++    ] = set()
++
++    for clause in clauses:
++        if clause.cause not in {
++            IncompatibilityCause.ROOT,
++            IncompatibilityCause.DEPENDENCY,
++        }:
++            continue
++
++        cause = _requested_cause(clause)
++        if cause is None:
++            continue
++
++        requested.append(cause)
++        if clause.cause is IncompatibilityCause.DEPENDENCY and any(
++            not term.is_positive() and term.constraint.is_empty for term in clause.terms
++        ):
++            impossible.add((cause.parent, cause.package, cause.parent_range))
++
++        absent = unavailable.get(cause.package)
++        if absent is not None and cause.constraint.is_subset(absent):
++            blamed.add(cause.package)
++
++    # An impossible dependency already explains why its parent cannot be selected.
++    upstream = {parent for parent, package, _ in impossible if parent != package}
++    selected = [
++        cause
++        for cause in requested
++        if (cause.parent, cause.package, cause.parent_range) in impossible
++        or (cause.package in blamed and cause.package not in upstream)
++    ]
++    if selected or not requested:
++        return selected
++
++    counts = Counter(cause.package for cause in requested)
++    most_requested = max(counts.values())
++    return [cause for cause in requested if counts[cause.package] == most_requested]
+diff --git a/src/pip/_vendor/nab_resolver/propagate.py b/src/pip/_vendor/nab_resolver/propagate.py
+--- a/src/pip/_vendor/nab_resolver/propagate.py
++++ b/src/pip/_vendor/nab_resolver/propagate.py
+@@ -13,7 +13,7 @@
+ __lazy_modules__ = ("collections",)
+ 
+ from collections import deque
+-from typing import TYPE_CHECKING, Any
++from typing import TYPE_CHECKING
+ 
+ from .types import IncompatibilityState, SetRelation, Term
+ 
+@@ -55,8 +55,9 @@
+ 
+ 
+ def unit_propagation(
+-    resolver: Resolver[Any, Any], changed_package: Any
+-) -> Incompatibility[Any, Any] | None:
++    resolver: Resolver[PackageType, VersionType],
++    changed_package: object,
++) -> Incompatibility[PackageType, VersionType] | None:
+     """Propagate constraints from incompatibilities.
+ 
+     When an incompatibility has all but one term satisfied, the
+@@ -68,18 +69,21 @@
+     narrows.  Ranges only narrow until a backtrack, and a backtrack removes a
+     suffix of the trail, so each clause records the trail entry that was its
+     contradicting package's latest when the contradiction was read, and is
+-    skipped while that entry survives.  An emptied range reads as both subset
+-    and disjoint, so the contradiction epoch it advances voids every stamp.
++    skipped while that entry survives and its package has a nonempty range.
++    An emptied range reads as both subset and disjoint. The contradiction
++    epoch tells us when to recheck the range of the package that settled
++    each clause.
+ 
+     Reference: https://github.com/dart-lang/pub/blob/master/doc/solver.md#unit-propagation
+     """
+-    propagation_queue: deque[Any] = deque()
+-    in_queue: set[Any] = set()
++    propagation_queue: deque[PackageType] = deque()
++    in_queue: set[PackageType] = set()
+ 
+     solution = resolver.solution
+     stamps = resolver.clause_contradicted_by
+     trail = solution._assignments  # noqa: SLF001 - same package
+     by_package = solution._assignments_by_package  # noqa: SLF001
++    effective_ranges = solution._effective_range_cache  # noqa: SLF001
+     epoch = solution.contradiction_epoch
+     incompatibilities = resolver.incompatibilities
+ 
+@@ -88,13 +92,19 @@
+     )
+     while True:
+         for incompatibility_index in related_indices:
+-            # (entry, its trail index, epoch): skip while the entry stands.
++            # A surviving stamp still holds after an unrelated range empties.
+             stamp = stamps[incompatibility_index]
+             if (
+                 stamp is not None
+-                and stamp[2] == epoch
+                 and stamp[1] < len(trail)
+                 and trail[stamp[1]] is stamp[0]
++                and (
++                    stamp[2] == epoch
++                    or (
++                        (current := effective_ranges.get(stamp[0].package)) is not None
++                        and not current.is_empty
++                    )
++                )
+             ):
+                 continue
+ 
+@@ -132,19 +142,17 @@
+             return None
+ 
+ 
+-_UNIT = object()
+-
+-
+ def _evaluate(
+-    resolver: Resolver[Any, Any], incompatibility: Incompatibility[Any, Any]
+-) -> tuple[Any, Term[Any, Any] | None]:
++    resolver: Resolver[PackageType, VersionType],
++    incompatibility: Incompatibility[PackageType, VersionType],
++) -> tuple[IncompatibilityState | None, Term[PackageType, VersionType] | None]:
+     """Evaluate a clause and return the term that decided it.
+ 
+-    ``(CONTRADICTED, term)`` names the contradicted term, ``(_UNIT, term)``
++    ``(CONTRADICTED, term)`` names the contradicted term, ``(None, term)``
+     the single undetermined term, ``(CONFLICT, None)`` a satisfied clause and
+     ``(None, None)`` two or more undetermined terms.
+     """
+-    undetermined_term: Term[Any, Any] | None = None
++    undetermined_term: Term[PackageType, VersionType] | None = None
+ 
+     for term in incompatibility.terms:
+         relation = term_relation(resolver, term)
+@@ -157,7 +165,8 @@
+         undetermined_term = term
+ 
+     if undetermined_term is not None:
+-        return _UNIT, undetermined_term
++        return None, undetermined_term
++
+     return _CONFLICT_STATE, None
+ 
+ 
+@@ -181,8 +190,9 @@
+ 
+ 
+ def evaluate_incompatibility(
+-    resolver: Resolver[Any, Any], incompatibility: Incompatibility[Any, Any]
+-) -> IncompatibilityState | Term[Any, Any] | None:
++    resolver: Resolver[PackageType, VersionType],
++    incompatibility: Incompatibility[PackageType, VersionType],
++) -> IncompatibilityState | Term[PackageType, VersionType] | None:
+     """Evaluate an incompatibility against the current partial solution.
+ 
+     Returns:
+@@ -192,10 +202,12 @@
+       ``None``: two or more undetermined terms (nothing to do yet)
+     """
+     state, term = _evaluate(resolver, incompatibility)
+-    return term if state is _UNIT else state
+-
+-
+-def _intern_range(resolver: Resolver[Any, Any], range_: RangeProtocol[Any]) -> int:
++    return term if state is None else state
++
++
++def _intern_range(
++    resolver: Resolver[PackageType, VersionType], range_: RangeProtocol[VersionType]
++) -> int:
+     """Return the token for ``range_``, minting one the first time it is seen.
+ 
+     Equal ranges share a token, so the relation cache keys on range value
+@@ -220,7 +232,7 @@
+     return token
+ 
+ 
+-def _resample_relation_gate(resolver: Resolver[Any, Any]) -> None:
++def _resample_relation_gate(resolver: Resolver[PackageType, VersionType]) -> None:
+     """Judge the window of probes that just ended and open the next one.
+ 
+     While the memo is on, the window counts hits, and too few switch the memo
+@@ -239,7 +251,9 @@
+     resolver.relation_gate_probes_left = window
+ 
+ 
+-def term_relation(resolver: Resolver[Any, Any], term: Term[Any, Any]) -> SetRelation:
++def term_relation(
++    resolver: Resolver[PackageType, VersionType], term: Term[PackageType, VersionType]
++) -> SetRelation:
+     """Check how the partial solution relates to this term.
+ 
+     A term can only be satisfied or contradicted when the package has a
+@@ -305,7 +319,7 @@
+ 
+ 
+ def classify_relation(
+-    term: Term[Any, Any],
++    term: Term[PackageType, VersionType],
+     *,
+     subset: bool,
+     disjoint: bool,
+diff --git a/src/pip/_vendor/nab_resolver/ranges.py b/src/pip/_vendor/nab_resolver/ranges.py
+--- a/src/pip/_vendor/nab_resolver/ranges.py
++++ b/src/pip/_vendor/nab_resolver/ranges.py
+@@ -15,14 +15,14 @@
+
+ __lazy_modules__ = ("bisect",)
+
+-from bisect import bisect_right
++from bisect import bisect_left, bisect_right
+ from typing import TYPE_CHECKING, Any, Generic, TypeAlias, cast
+
+ from ._compat import override
+ from .types import RangeRelation, VersionType
+
+ if TYPE_CHECKING:
+-    from collections.abc import Iterable
++    from collections.abc import Iterable, Sequence
+
+     from .types import RangeProtocol
+
+@@ -284,6 +284,15 @@
+             return cls(())
+         return cls(((lower, True, upper, False),))
+
++    def single_version(self) -> VersionType | None:
++        """Return the value of a closed point, or None for any other range."""
++        if len(self._intervals) == 1:
++            lower, include_lower, upper, include_upper = self._intervals[0]
++            if include_lower and include_upper and lower == upper:
++                # Infinite bounds are exclusive, so a closed point is a version.
++                return cast("VersionType", lower)
++        return None
++
+     @property
+     def is_empty(self) -> bool:
+         """``True`` if this range contains no versions."""
+@@ -302,6 +311,29 @@
+                 continue
+             return True
+         return False
++
++    def count_sorted_members(
++        self: Range[int], values: Sequence[int], *, limit: int
++    ) -> int:
++        """Count members of an ascending integer sequence, up to the given limit."""
++        if not values or limit <= 0:
++            return 0
++
++        count = 0
++        for lower, lower_inclusive, upper, upper_inclusive in self._intervals:
++            left = bisect_left if lower_inclusive else bisect_right
++            right = bisect_right if upper_inclusive else bisect_left
++            start = 0 if lower is NEGATIVE_INFINITY else left(values, lower)
++            end = (
++                len(values)
++                if upper is POSITIVE_INFINITY
++                else right(values, upper, start)
++            )
++            count += end - start
++            if count >= limit:
++                return limit
++
++        return count
+
+     def __and__(self, other: object) -> Range[VersionType]:
+         """Compute the intersection of two ranges (versions in both)."""
+@@ -746,6 +778,13 @@
+         return not self.is_empty
+
+ 
++def _lower_bound_key(interval: Interval) -> tuple[Any, ...]:
++    lower, lower_inclusive, _upper, _upper_inclusive = interval
++    if lower is NEGATIVE_INFINITY:
++        return (0,)
++    return (1, lower, 0 if lower_inclusive else 1)
++
++
+ def _normalize_intervals(intervals: list[Interval]) -> tuple[Interval, ...]:
+     """Sort intervals by lower bound and merge overlapping or adjacent ones.
+
+@@ -757,13 +796,7 @@
+     if not intervals:
+         return ()
+
+-    def sort_key(interval: Interval) -> tuple[Any, ...]:
+-        lower, lower_inclusive, _upper, _upper_inclusive = interval
+-        if lower is NEGATIVE_INFINITY:
+-            return (0,)
+-        return (1, lower, 0 if lower_inclusive else 1)
+-
+-    intervals.sort(key=sort_key)
++    intervals.sort(key=_lower_bound_key)
+
+     merged: list[Interval] = [intervals[0]]
+     for lower, lower_inclusive, upper, upper_inclusive in intervals[1:]:
+diff --git a/src/pip/_vendor/nab_resolver/report.py b/src/pip/_vendor/nab_resolver/report.py
+--- a/src/pip/_vendor/nab_resolver/report.py
++++ b/src/pip/_vendor/nab_resolver/report.py
+@@ -10,6 +10,7 @@
+ from typing import TYPE_CHECKING, TypeAlias
+ 
+ from .errors import ResolutionError
++from .proofs import dependency_terms
+ from .root import ROOT
+ from .types import IncompatibilityCause, SelfDependency, Term
+ 
+@@ -38,9 +39,9 @@
+     """Format a human-readable error from an incompatibility derivation tree.
+ 
+     ``narrow`` maps ``(package, constraint)`` to a display constraint and is
+-    applied to positive terms except on a ``NO_VERSIONS`` line, whose stored
+-    range keeps the sentence true. Negative terms are not narrowed. Rendering
+-    never mutates the derivation tree.
++    applied to positive terms except on lines describing unavailable versions,
++    where the stored range keeps the sentence true. Negative terms are not
++    narrowed. Rendering never mutates the derivation tree.
+ 
+     When narrowing leaves a line ruling out versions its causes do not account
+     for, the dropped range is stated once for that package.
+@@ -154,13 +155,17 @@
+     changed: set[PackageType],
+ ) -> dict[PackageType, Term[PackageType, VersionType]]:
+     """Index the displayed terms and record which packages were narrowed."""
++    if incompatibility.cause in (
++        IncompatibilityCause.NO_VERSIONS,
++        IncompatibilityCause.CONTEXTUAL_NO_VERSIONS,
++    ):
++        return {term.package: term for term in incompatibility.terms}
++
+     shown = {}
+     for term in incompatibility.terms:
+-        displayed = term
+-        if incompatibility.cause is not IncompatibilityCause.NO_VERSIONS:
+-            displayed = _narrow_positive(term, narrow)
+-            if displayed is not term:
+-                changed.add(term.package)
++        displayed = _narrow_positive(term, narrow)
++        if displayed is not term:
++            changed.add(term.package)
+         shown[term.package] = displayed
+     return shown
+ 
+@@ -280,32 +285,6 @@
+     return found
+ 
+ 
+-def _dependency_pair(
+-    incompatibility: Incompatibility[PackageType, VersionType],
+-    terms: Sequence[Term[PackageType, VersionType]],
+-) -> tuple[Term[PackageType, VersionType], Term[PackageType, VersionType]] | None:
+-    """Return the parent and dependency terms of a DEPENDENCY clause, else None.
+-
+-    ``terms`` are the clause's terms as the line renders them, which is not
+-    ``incompatibility.terms`` once narrowing has been applied.  A package
+-    depending on itself merges the two terms into one, so the dependency side
+-    is rebuilt from the range the clause carries.
+-    """
+-    if incompatibility.cause is not IncompatibilityCause.DEPENDENCY:
+-        return None
+-
+-    if len(terms) == _ATTRIBUTION_CLAUSE_TERMS:
+-        parent, dependency = terms
+-        return parent, dependency
+-
+-    dependency_range = incompatibility.dependency_range
+-    if len(terms) != 1 or dependency_range is None:
+-        return None
+-
+-    (parent,) = terms
+-    return parent, Term(parent.package, dependency_range, positive=False)
+-
+-
+ def _render_line(
+     incompatibility: Incompatibility[PackageType, VersionType],
+     narrow: _NarrowRange[PackageType, VersionType] | None,
+@@ -316,35 +295,19 @@
+     terms = incompatibility.terms
+     # An availability line renders its own range: narrowing it onto the listing
+     # is what let it stop covering the requirement it closes against.
+-    if narrow is not None and cause is not IncompatibilityCause.NO_VERSIONS:
++    if narrow is not None and cause not in {
++        IncompatibilityCause.NO_VERSIONS,
++        IncompatibilityCause.CONTEXTUAL_NO_VERSIONS,
++    }:
+         terms = [_narrow_positive(term, narrow) for term in terms]
+ 
+-    attributed = _dependency_pair(incompatibility, terms)
++    if cause is IncompatibilityCause.CONTEXTUAL_NO_VERSIONS:
++        return _render_contextual_no_versions(incompatibility, format_range)
++
++    attributed = dependency_terms(incompatibility, terms)
+     if attributed is not None:
+         parent, dep = attributed
+-        plural = _is_full(parent)
+-        # A negative dep term holds the parent's required range (negate to
+-        # show it); a positive dep term holds a version the parent forbids.
+-        if dep.is_positive():
+-            verb = "are" if plural else "is"
+-            return (
+-                f"because {format_term(parent, format_range)} {verb} "
+-                f"incompatible with {format_term(dep, format_range)}"
+-            )
+-        verb = "depend on" if plural else "depends on"
+-        requirement = _format_requirement(dep.negate(), format_range)
+-        subject = format_term(parent, format_range)
+-        if isinstance(incompatibility, SelfDependency):
+-            version = incompatibility.version
+-            observed = parent.constraint.singleton(version)
+-            if narrow is not None:
+-                observed = narrow(parent.package, observed)
+-            if plural or parent.constraint != observed:
+-                return (
+-                    f"because {parent.package} {version} depends on {requirement} "
+-                    f"(as do all selectable releases in {subject})"
+-                )
+-        return f"because {subject} {verb} {requirement}"
++        return _render_dependency(incompatibility, parent, dep, narrow, format_range)
+ 
+     if cause is IncompatibilityCause.ROOT and len(terms) == _ATTRIBUTION_CLAUSE_TERMS:
+         _, dep = terms
+@@ -368,6 +331,59 @@
+     return _render_prefix_line(cause, terms, format_range)
+ 
+ 
++def _render_dependency(
++    incompatibility: Incompatibility[PackageType, VersionType],
++    parent: Term[PackageType, VersionType],
++    dependency: Term[PackageType, VersionType],
++    narrow: _NarrowRange[PackageType, VersionType] | None,
++    format_range: _FormatRange[VersionType],
++) -> str:
++    """Render the relationship behind a dependency clause."""
++    subject = format_term(parent, format_range)
++    plural = _is_full(parent)
++
++    # A positive dependency term describes the releases the parent rules out.
++    if dependency.is_positive():
++        verb = "are" if plural else "is"
++        return (
++            f"because {subject} {verb} incompatible with "
++            f"{format_term(dependency, format_range)}"
++        )
++
++    requirement = _format_requirement(dependency.negate(), format_range)
++    if isinstance(incompatibility, SelfDependency):
++        version = incompatibility.version
++        observed = parent.constraint.singleton(version)
++        if narrow is not None:
++            observed = narrow(parent.package, observed)
++
++        if plural or parent.constraint != observed:
++            return (
++                f"because {parent.package} {version} depends on {requirement} "
++                f"(as do all selectable releases in {subject})"
++            )
++
++    verb = "depend on" if plural else "depends on"
++    return f"because {subject} {verb} {requirement}"
++
++
++def _render_contextual_no_versions(
++    incompatibility: Incompatibility[PackageType, VersionType],
++    format_range: _FormatRange[VersionType],
++) -> str:
++    """Render an absence with its supporting decisions."""
++    unavailable, *guards = incompatibility.terms
++    context = " and ".join(format_term(term, format_range) for term in guards)
++    if incompatibility.constraint_range is not None:
++        requirement = _with_range(
++            str(unavailable.package), format_range(incompatibility.constraint_range)
++        )
++        return f"because the user constrained {requirement} with {context} selected"
++
++    requirement = _format_requirement(unavailable, format_range)
++    return f"because no versions of {requirement} are available with {context} selected"
++
++
+ def _render_prefix_line(
+     cause: IncompatibilityCause,
+     terms: Sequence[Term[PackageType, VersionType]],
+diff --git a/src/pip/_vendor/nab_resolver/resolver.py b/src/pip/_vendor/nab_resolver/resolver.py
+--- a/src/pip/_vendor/nab_resolver/resolver.py
++++ b/src/pip/_vendor/nab_resolver/resolver.py
+@@ -11,7 +11,7 @@
+ holds shared state and delegates to those modules.  State attributes are
+ named without leading underscores so the phase modules can read and mutate
+ them directly; the supported public API is ``__init__``, ``resolve``,
+-``solve``, ``try_resolve_preferred``, and ``stats``.
++``solve``, ``try_resolve_preferred``, ``iter_rounds``, and ``stats``.
+ 
+ Specification: https://github.com/dart-lang/pub/blob/master/doc/solver.md
+ Original blog post: https://nex3.medium.com/pubgrub-2fb6470504f
+@@ -32,12 +32,13 @@
+ )
+ 
+ from collections import defaultdict, deque
+-from collections.abc import Callable, Mapping, Sequence
++from collections.abc import Callable, Iterable, Mapping, Sequence
+ from typing import Any, Final, Generic, Protocol
+ 
+ from . import conflict, decide, incompat_index, propagate
+ from ._compat import override
+ from .decision_queue import DecisionQueue
++from .deferred import DeferredChoices
+ from .errors import ResolutionError, ResolutionLimitError
+ from .partial_solution import PartialSolution
+ from .ranges import Range
+@@ -266,8 +267,8 @@
+     ) -> None:
+         """Accept a snapshot of positive ranges and decisions.
+ 
+-        Called before ``choose_version`` so providers can forward-check the
+-        candidate's dependencies against accumulated constraints.
++        Called before choosing a version. With deferred availability, the
++        provider receives the snapshot before its generation is read.
+         ``decisions`` is the subset with concrete versions (not derivations);
+         decision-based reasoning is safer because decisions cannot be undone
+         in isolation.  Default is a no-op.
+@@ -340,7 +341,7 @@
+ 
+ 
+ class BaseProvider(Generic[PackageType, VersionType]):
+-    """Defaults for the six provider methods a synchronous provider does not need.
++    """Defaults for optional provider behavior.
+ 
+     Supplies ``begin_decision_scan``, ``is_ready``,
+     ``receive_partial_solution_hint``, ``consume_pending_clauses``,
+@@ -637,6 +638,12 @@
+         range_type: type[RangeFactory[VersionType]] = Range,
+         root_version: Any = 1,
+         format_range: Callable[[RangeProtocol[VersionType]], str] = str,
++        *,
++        availability_generation: Callable[[], int] | None = None,
++        availability_support: Callable[
++            [PackageType, Mapping[PackageType, VersionType]], Iterable[PackageType]
++        ]
++        | None = None,
+     ) -> None:
+         """Create a resolver with the given provider and optional observer.
+ 
+@@ -647,6 +654,21 @@
+         :class:`packaging.ranges.VersionRange` requires a parseable
+         version string or :class:`~packaging.version.Version` here.
+ 
++        ``availability_generation`` defers failed queries when candidate
++        availability depends on current decisions.
++        Its monotonically increasing result invalidates deferred queries when
++        provider operations reveal candidates; reading it must not change
++        availability. Missing packages are retried
++        after other decisions, and an exhausted sweep records absence guarded
++        by all current decisions. The provider must ensure such an absence
++        remains true whenever those decisions and requirements hold, regardless
++        of later cache population. Availability must not change asynchronously
++        between the final generation check and clause recording. Omitting this
++        callback keeps the static candidate-universe contract.
++        With deferred availability, ``availability_support`` may return a
++        subset of the current decisions whose versions suffice to rule out
++        the unavailable package.
++
+         ``format_range`` renders a constraint in a failure report.  It travels
+         with ``range_type``: the default ``str`` reads well for
+         :class:`~nab_resolver.ranges.Range`, while a range type whose ``str``
+@@ -654,6 +676,12 @@
+         """
+         self.provider = provider
+         self.preferred_trial_consumed = False
++        self.availability_support = availability_support
++        self.deferred = (
++            None
++            if availability_generation is None
++            else DeferredChoices[PackageType](availability_generation)
++        )
+ 
+         # Recording the provider rather than a flag keeps the answer tied to
+         # the object it was asked about, so a provider swapped into
+@@ -807,7 +835,8 @@
+         ``~range_type.empty()``, which may be strictly narrower; see
+         :class:`~nab_resolver.types.RangeProtocol`.
+ 
+-        Raises ``ResolutionError`` if no solution exists.
++        Raises ``ResolutionError`` if resolution fails.
++        A limit does not prove unsatisfiability.
+         """
+         if self.preferred_trial_consumed:
+             message = (
+@@ -824,7 +853,7 @@
+ 
+         changed_package: Any = ROOT
+ 
+-        for _ in range(self.max_iterations):
++        for _ in self.iter_rounds():
+             self.stats.rounds += 1
+ 
+             # Phase 1: Unit propagation.
+@@ -843,16 +872,41 @@
+                 continue
+ 
+             # Phase 3: Decision making.
+-            next_package = decide.choose_package_to_decide(self)
++            deferred = self.deferred
++            hinted_provider = (
++                decide.refresh_provider_hint(self)
++                if deferred is not None and self.solution.undecided_packages()
++                else None
++            )
++
++            if deferred is not None:
++                deferred.refresh(self.stats.derivations, self.stats.decisions)
++            next_package = decide.choose_package_to_decide(
++                self, None if deferred is None else deferred.packages.keys()
++            )
+             if next_package is None:
+-                # All packages decided; the spec requires filtering out
+-                # any unreachable extras before returning.
++                if deferred is not None and deferred.packages:
++                    deferred.refresh(self.stats.derivations, self.stats.decisions)
++                    if not deferred.packages:
++                        continue
++
++                    changed_package = next(iter(deferred.packages))
++                    decide.record_contextual_no_versions(self, changed_package)
++                    deferred.clear()
++                    continue
++
+                 return self._build_result()
+ 
+-            changed_package = self._decide_next(next_package)
++            changed_package = self._decide_next(
++                next_package, hinted_provider=hinted_provider
++            )
+ 
+         exceeded_message = f"Resolution exceeded {self.max_iterations} iterations"
+         raise ResolutionLimitError(exceeded_message)
++
++    def iter_rounds(self) -> Iterable[int]:
++        """Yield at most ``max_iterations`` rounds for this solve."""
++        return range(self.max_iterations)
+ 
+     def try_resolve_preferred(
+         self,
+@@ -1065,6 +1119,8 @@
+         restarts_remaining: int,
+     ) -> tuple[Any, int, int]:
+         """Run conflict resolution, targeted backtrack, and restart phases."""
++        if self.deferred is not None:
++            self.deferred.clear()
+         self.stats.conflicts += 1
+         self.observer.on_conflict(conflicting_incompatibility)
+         learned = conflict.conflict_resolution(self, conflicting_incompatibility)
+@@ -1082,9 +1138,16 @@
+             changed_package = ROOT
+         return changed_package, restart_threshold, restarts_remaining
+ 
+-    def _decide_next(self, next_package: PackageType) -> PackageType:
++    def _decide_next(
++        self,
++        next_package: PackageType,
++        *,
++        hinted_provider: ResolverProvider[PackageType, VersionType] | None = None,
++    ) -> PackageType:
+         """Run the decision phase for ``next_package``. Return next changed package."""
+-        chosen_version = decide.choose_version(self, next_package)
++        chosen_version = decide.choose_version(
++            self, next_package, hinted_provider=hinted_provider
++        )
+         had_pending = decide.absorb_pending_clauses(self)
+ 
+         # Provider-driven force back-track. When the provider returns
+@@ -1095,6 +1158,8 @@
+             self.priority_epoch += 1
+             triggering = conflict.force_targeted_backtrack(self, force_targets)
+             if triggering is not None:
++                if self.deferred is not None:
++                    self.deferred.clear()
+                 return triggering
+ 
+         if chosen_version is None:
+@@ -1190,6 +1255,8 @@
+         constraints: Mapping[PackageType, RangeProtocol[VersionType]] | None,
+     ) -> None:
+         """Reset solver state for a new resolution."""
++        if self.deferred is not None:
++            self.deferred.clear()
+         self.incompatibilities.clear()
+         self.package_to_incompatibilities.clear()
+         self.clause_contradicted_by.clear()
+diff --git a/src/pip/_vendor/nab_resolver/result.py b/src/pip/_vendor/nab_resolver/result.py
+--- a/src/pip/_vendor/nab_resolver/result.py
++++ b/src/pip/_vendor/nab_resolver/result.py
+@@ -17,16 +17,61 @@
+ )
+ 
+ from collections import deque
+-from typing import TYPE_CHECKING, Any
++from typing import TYPE_CHECKING, Any, TypeVar
+ 
+ from .types import IncompatibilityCause, PackageType, VersionType
+ 
+ if TYPE_CHECKING:
+-    from collections.abc import Callable, Iterable, Mapping
++    from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
+ 
+     from .types import Incompatibility, RangeProtocol
+ 
+-__all__ = ["build_solution_data"]
++__all__ = ["IncompleteSelectionError", "build_solution_data", "walk_selected"]
++
++SelectedCandidateType = TypeVar("SelectedCandidateType")
++
++
++class IncompleteSelectionError(Exception):
++    """A reachable package lacks a selected candidate or readable dependencies."""
++
++    def __init__(self, package: object) -> None:
++        """Retain the first incomplete package in traversal order."""
++        self.package = package
++        super().__init__(f"Incomplete selected metadata for {package!r}")
++
++
++def walk_selected(
++    roots: Iterable[PackageType],
++    selected: Mapping[PackageType, SelectedCandidateType],
++    dependency_names: Callable[
++        [PackageType, SelectedCandidateType], Collection[PackageType] | None
++    ],
++    *,
++    depth_first: bool = False,
++) -> Iterator[tuple[PackageType, SelectedCandidateType, Collection[PackageType]]]:
++    """Visit the selected reachable graph once using the caller's metadata policy.
++
++    None from ``dependency_names`` means unread metadata; callback exceptions propagate.
++    """
++    seen: set[PackageType] = set()
++    pending: deque[PackageType] = deque(roots)
++    while pending:
++        package = pending.pop() if depth_first else pending.popleft()
++        if package in seen:
++            continue
++
++        candidate = selected.get(package)
++        if candidate is None:
++            raise IncompleteSelectionError(package)
++
++        dependencies = dependency_names(package, candidate)
++        if dependencies is None:
++            raise IncompleteSelectionError(package)
++
++        # Revisit suppression applies only after the caller has supplied metadata.
++        seen.add(package)
++        yield package, candidate, dependencies
++        pending.extend(child for child in dependencies if child not in seen)
+ 
+ 
+ def build_solution_data(
+diff --git a/src/pip/_vendor/nab_resolver/root.py b/src/pip/_vendor/nab_resolver/root.py
+--- a/src/pip/_vendor/nab_resolver/root.py
++++ b/src/pip/_vendor/nab_resolver/root.py
+@@ -13,10 +13,11 @@
+ 
+ __all__ = [
+     "ROOT",
++    "RootPackage",
+ ]
+ 
+ 
+-class _RootPackage:
++class RootPackage:
+     """Singleton sentinel for the virtual root package.
+ 
+     Uses object identity so it can never collide with user package names.
+@@ -34,7 +35,8 @@
+ 
+     @override
+     def __repr__(self) -> str:
++        """Label the virtual root in diagnostic output."""
+         return "<root>"
+ 
+ 
+-ROOT: Final[object] = _RootPackage()
++ROOT: Final[object] = RootPackage()
+diff --git a/src/pip/_vendor/nab_resolver/types.py b/src/pip/_vendor/nab_resolver/types.py
+--- a/src/pip/_vendor/nab_resolver/types.py
++++ b/src/pip/_vendor/nab_resolver/types.py
+@@ -438,6 +438,9 @@
+     """Derived from two other incompatibilities via resolution.
+     See: https://github.com/dart-lang/pub/blob/master/doc/solver.md#conflict-resolution
+     """
++
++    CONTEXTUAL_NO_VERSIONS = enum.auto()
++    """No version is available under the other positive terms in this clause."""
+ 
+ 
+ class Incompatibility(Generic[PackageType, VersionType]):
+@@ -496,8 +499,10 @@
+         self.origin = origin
+         self.dependency_range = dependency_range
+ 
+-    def walk(self) -> Iterator[Incompatibility[PackageType, VersionType]]:
+-        """Visit each derivation node once, with left causes before right causes."""
++    def walk(
++        self, *, left_first: bool = True
++    ) -> Iterator[Incompatibility[PackageType, VersionType]]:
++        """Visit each derivation node once in the chosen cause order."""
+         pending: list[Incompatibility[PackageType, VersionType]] = [self]
+         seen: set[int] = set()
+         while pending:
+@@ -507,10 +512,15 @@
+             seen.add(id(node))
+             yield node
+ 
+-            if node.cause_right is not None:
+-                pending.append(node.cause_right)
+-            if node.cause_left is not None:
+-                pending.append(node.cause_left)
++            first, second = (
++                (node.cause_left, node.cause_right)
++                if left_first
++                else (node.cause_right, node.cause_left)
++            )
++            if second is not None:
++                pending.append(second)
++            if first is not None:
++                pending.append(first)
+ 
+     @override
+     def __repr__(self) -> str:
