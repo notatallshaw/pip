@@ -47,6 +47,7 @@ from tests.lib.server import (
     package_page,
     server_running,
 )
+from tests.lib.venv import VirtualEnvironment
 from tests.lib.wheel import make_wheel
 
 
@@ -497,41 +498,50 @@ def test_install_preloads_traceback_dependencies(
     assert "Blocked import" not in result.stderr
 
 
-def test_debug_install_preloads_python_lexer(
+@pytest.mark.skipif(
+    sys.version_info >= (3, 12), reason="requires the standard library distutils"
+)
+def test_install_with_distutils_scheme(
+    script: PipTestEnvironment, virtualenv: VirtualEnvironment
+) -> None:
+    # Apply the distributor override before pip selects its installation scheme.
+    virtualenv.sitecustomize = "import sysconfig\nsysconfig._PIP_USE_SYSCONFIG = False"
+    wheel = make_wheel("example", "1.0").save_to_dir(script.scratch_path)
+
+    script.pip_install_local(wheel)
+
+    script.assert_installed(example="1.0")
+
+
+def test_debug_install_preloads_terminal_renderer(
     script: PipTestEnvironment, pip_src: Path
 ) -> None:
-    """Debug tracebacks must use the lexer loaded before its file is replaced."""
+    """Debug tracebacks use the renderer loaded before its file is replaced."""
     if script.zipapp:
-        pytest.skip("Zipapp loads the lexer from the archive")
+        pytest.skip("Zipapp loads the renderer from the archive")
 
-    # Use an installed copy so the wheel replaces the lexer pip will load.
+    # Use an installed copy so the wheel replaces the renderer pip will load.
     shutil.copytree(pip_src / "src" / "pip", script.site_packages_path / "pip")
     wheel_path = create_basic_wheel_for_package(
         script,
         "mypackage",
         "1.0",
         extra_files={
-            "pip/_vendor/pygments/lexers/python.py": (
-                'raise AssertionError("Replacement lexer executed")\n'
-            ),
-            "mypackage-1.0.data/purelib/bonus-NaN.dist-info/METADATA": (
-                "Metadata-Version: 2.1\nName: bonus\nVersion: 1.0\n"
+            "pip/_internal/cli/terminal.py": (
+                'raise AssertionError("Replacement renderer executed")\n'
             ),
         },
     )
+    runner = Path(__file__).parents[1] / "lib" / "install_with_traceback.py"
 
-    result = script.pip(
-        "--debug",
-        "install",
-        "--no-index",
-        "--no-compile",
-        wheel_path,
-        expect_error=True,
+    result = script.run(
+        "python", str(runner), str(wheel_path), "runtime", "cli", expect_error=True
     )
 
-    assert "InvalidVersion: Invalid version: 'NaN'" in result.stderr
-    assert "version = 'NaN'" in result.stderr
-    assert "Replacement lexer executed" not in result.stderr
+    result.did_update(script.site_packages / "pip/_internal/cli/terminal.py")
+    assert "RuntimeError: reporting failed" in result.stderr
+    assert "failure = 'runtime'" in result.stderr
+    assert "Replacement renderer executed" not in result.stderr
     assert "Error in sys.excepthook" not in result.stderr
 
 
@@ -600,29 +610,22 @@ def test_install_exception_reporting_lifetime(
         "command",
         "vendor",
         "resource",
-        "lexer",
-        "formatter",
-        "style",
-        "filter",
+        "progress",
         "importlib",
         "late_finder",
         "reload",
         "entrypoint",
         "spec",
-        "debundled",
     ],
 )
 def test_dynamic_imports_respect_install_guard(
-    script: PipTestEnvironment, common_wheels: Path, kind: str
+    script: PipTestEnvironment, kind: str
 ) -> None:
     """Check cold and cached imports of commands, resources and plugins."""
     package = make_wheel(
         "guarded_import_plugin",
         "1.0",
-        entry_points={
-            f"pygments.{group}": ["guarded = guarded_import_plugin:VALUE"]
-            for group in ("lexers", "formatters", "styles", "filters")
-        },
+        entry_points={"pip.tests": ["guarded = guarded_import_plugin:VALUE"]},
         extra_files={
             "guarded_import_plugin.py": "VALUE = 42\n",
             "guarded_import_resource/__init__.py": "",
@@ -635,16 +638,7 @@ def test_dynamic_imports_respect_install_guard(
 
     runner = Path(__file__).parents[1] / "lib" / "check_installation_imports.py"
 
-    if kind == "debundled":
-        script.pip("install", "--no-index", "--find-links", common_wheels, "rich")
-        script.run(
-            "python", str(runner), "lexer", "debundled", allow_stderr_warning=True
-        )
-        for unicode_version in ("4.1.0", "latest"):
-            script.environ["UNICODE_VERSION"] = unicode_version
-            script.run("python", str(runner), "progress", "debundled")
-    else:
-        script.run("python", str(runner), kind, allow_stderr_warning=True)
+    script.run("python", str(runner), kind, allow_stderr_warning=True)
 
 
 @pytest.mark.parametrize("cached_function", [False, True])
@@ -2880,6 +2874,37 @@ def test_install_verify_package_name_normalization(
 
     result = script.pip("install", package_name)
     assert f"Requirement already satisfied: {package_name}" in result.stdout
+
+
+def test_install_already_satisfied_with_egg_info(script: PipTestEnvironment) -> None:
+    wheel = make_wheel("example", "1.0").save_to_dir(script.scratch_path)
+    script.pip_install_local("--no-deps", wheel)
+
+    egg_info = script.site_packages_path / "legacy-1.0.egg-info"
+    egg_info.mkdir()
+    (egg_info / "PKG-INFO").write_text(
+        "Metadata-Version: 1.1\nName: legacy\nVersion: 1.0\n", encoding="utf-8"
+    )
+
+    result = script.pip_install_local("--no-deps", "example")
+
+    assert "Requirement already satisfied: example" in result.stdout
+    assert "Successfully installed" not in result.stdout
+
+
+def test_install_summary_ignores_unrelated_version(script: PipTestEnvironment) -> None:
+    egg_info = script.site_packages_path / "legacy.egg-info"
+    egg_info.mkdir()
+    (egg_info / "PKG-INFO").write_text(
+        "Metadata-Version: 1.1\nName: legacy\nVersion: invalid\n", encoding="utf-8"
+    )
+    make_wheel("summary_demo", "1.0").save_to_dir(script.scratch_path)
+
+    result = script.pip_install_local(
+        "--no-deps", "Summary.Demo", find_links=script.scratch_path
+    )
+
+    assert "Successfully installed Summary.Demo-1.0\n" in result.stdout
 
 
 def test_install_logs_pip_version_in_debug(
