@@ -210,6 +210,14 @@ def _log_context(
     logger.log(_MISMATCH_LEVEL, "\n".join(parts), user, home, root, prefix)
 
 
+def _is_python_build() -> bool:
+    # Python 3.11 started ignoring check_home and 3.15 removed it.
+    if sys.version_info < (3, 11):
+        return sysconfig.is_python_build(check_home=True)
+
+    return sysconfig.is_python_build()
+
+
 def get_scheme(
     dist_name: str,
     user: bool = False,
@@ -331,9 +339,9 @@ def get_scheme(
         # triggers special logic in sysconfig that's not present in distutils.
         # https://github.com/python/cpython/blob/8c21941ddaf/Lib/sysconfig.py#L178-L194
         skip_cpython_build = (
-            sysconfig.is_python_build(check_home=True)
-            and not WINDOWS
+            not WINDOWS
             and k in ("headers", "include", "platinclude")
+            and _is_python_build()
         )
         if skip_cpython_build:
             continue
