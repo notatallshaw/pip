@@ -371,6 +371,9 @@ def isolate(tmpdir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     # Make sure tests don't share a requirements tracker.
     monkeypatch.delenv("PIP_BUILD_TRACKER", False)
 
+    # Keep cache commands such as "pip cache purge" inside the test home.
+    monkeypatch.delenv("PIP_CACHE_DIR", False)
+
     # Make sure color control variables don't affect internal output.
     monkeypatch.delenv("FORCE_COLOR", False)
     monkeypatch.delenv("NO_COLOR", False)
