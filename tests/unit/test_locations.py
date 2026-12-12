@@ -16,6 +16,7 @@ from unittest.mock import Mock
 import pytest
 
 from pip._internal.locations import SCHEME_KEYS, _should_use_sysconfig, get_scheme
+from pip._internal.utils.deprecation import PipDeprecationWarning
 
 if sys.platform == "win32":
     pwd = Mock()
@@ -119,14 +120,14 @@ class TestDistutilsScheme:
     def test_distutils_config_file_read(
         self, tmpdir: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        # This deals with nt/posix path differences
-        install_scripts = os.path.normcase(
-            os.path.abspath(os.path.join(os.path.sep, "somewhere", "else"))
-        )
-        f = tmpdir / "config" / "setup.cfg"
-        f.parent.mkdir()
-        f.write_text("[install]\ninstall-scripts=" + install_scripts)
         from distutils.dist import Distribution
+
+        scripts = tmpdir / "scripts"
+        headers = tmpdir / "headers"
+        f = tmpdir / "setup.cfg"
+        f.write_text(
+            f"[install]\ninstall_scripts={scripts}\ninstall_headers={headers}\n"
+        )
 
         # patch the function that returns what config files are present
         monkeypatch.setattr(
@@ -134,8 +135,12 @@ class TestDistutilsScheme:
             "find_config_files",
             lambda self: [f],
         )
-        scheme = _get_scheme_dict("example")
-        assert scheme["scripts"] == install_scripts
+
+        with pytest.warns(PipDeprecationWarning):
+            scheme = _get_scheme_dict("example")
+
+        assert Path(scheme["scripts"]) == scripts
+        assert Path(scheme["headers"]) == headers
 
     @pytest.mark.incompatible_with_sysconfig
     @pytest.mark.incompatible_with_venv
@@ -151,7 +156,7 @@ class TestDistutilsScheme:
         )
         f = tmpdir / "config" / "setup.cfg"
         f.parent.mkdir()
-        f.write_text("[install]\ninstall-lib=" + install_lib)
+        f.write_text("[install]\ninstall_lib=" + install_lib)
         from distutils.dist import Distribution
 
         # patch the function that returns what config files are present
@@ -160,7 +165,10 @@ class TestDistutilsScheme:
             "find_config_files",
             lambda self: [f],
         )
-        scheme = _get_scheme_dict("example")
+
+        with pytest.warns(PipDeprecationWarning):
+            scheme = _get_scheme_dict("example")
+
         assert scheme["platlib"] == install_lib + os.path.sep
         assert scheme["purelib"] == install_lib + os.path.sep
 
