@@ -441,12 +441,6 @@ class PipScriptMaker(ScriptMaker):
             sys.exit(%(func)s())
 """)
 
-    def make(
-        self, specification: str, options: dict[str, Any] | None = None
-    ) -> list[str]:
-        _raise_for_invalid_entrypoint(specification, self.target_dir)
-        return super().make(specification, options)
-
 
 class _WheelInstallRecord:
     """Track files and metadata needed to recover an interrupted installation."""
@@ -708,6 +702,12 @@ def _install_wheel(  # noqa: C901, PLR0915 function is too long
     )
     console, gui = get_entrypoints(distribution)
 
+    # Reject invalid scripts before writing the new distribution's metadata.
+    scripts_to_generate = get_console_script_specs(console)
+    gui_scripts_to_generate = list(starmap("{} = {}".format, gui.items()))
+    for specification in chain(scripts_to_generate, gui_scripts_to_generate):
+        _raise_for_invalid_entrypoint(specification, scheme.scripts)
+
     def is_entrypoint_wrapper(file: File) -> bool:
         # EP, EP.exe and EP-script.py are scripts generated for
         # entry point EP by setuptools
@@ -811,10 +811,6 @@ def _install_wheel(  # noqa: C901, PLR0915 function is too long
     maker.set_mode = True
 
     # Generate the console and GUI entry points specified in the wheel
-    scripts_to_generate = get_console_script_specs(console)
-
-    gui_scripts_to_generate = list(starmap("{} = {}".format, gui.items()))
-
     generated_console_scripts = maker.make_multiple(scripts_to_generate)
     generated.extend(generated_console_scripts)
 
