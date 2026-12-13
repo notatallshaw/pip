@@ -62,6 +62,30 @@ def bundled_server(
         yield f"https://localhost:{server.port}/"
 
 
+@pytest.mark.parametrize("cached", [False, True])
+def test_supplied_context_excludes_bundled_root(
+    bundled_server: str, cached: bool, tmp_path: Path
+) -> None:
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    cache = str(tmp_path) if cached else None
+
+    with PipSession(ssl_context=context, cache=cache) as session:
+        with pytest.raises(SSLVerificationError):
+            session.get(bundled_server)
+
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.load_verify_locations(certifi.where())
+    with PipSession(ssl_context=context, cache=cache) as session:
+        assert session.get(bundled_server).status_code == 200
+
+
+def test_missing_client_cert(bundled_server: str, tmp_path: Path) -> None:
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    with PipSession(ssl_context=context) as session:
+        with pytest.raises(OSError, match="missing.pem"):
+            session.get(bundled_server, cert=str(tmp_path / "missing.pem"))
+
+
 @pytest.mark.parametrize("source", ["--cert", "PIP_CERT"])
 def test_pip_ca_takes_precedence(
     bundled_server: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, source: str

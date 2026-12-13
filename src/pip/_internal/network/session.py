@@ -30,7 +30,7 @@ from pip._vendor.requests.adapters import DEFAULT_POOLBLOCK, BaseAdapter
 from pip._vendor.requests.adapters import HTTPAdapter as _BaseHTTPAdapter
 from pip._vendor.requests.models import PreparedRequest, Response
 from pip._vendor.requests.structures import CaseInsensitiveDict
-from pip._vendor.urllib3.connectionpool import ConnectionPool
+from pip._vendor.urllib3.connectionpool import ConnectionPool, HTTPSConnectionPool
 from pip._vendor.urllib3.exceptions import InsecureRequestWarning
 
 from pip import __version__
@@ -261,6 +261,37 @@ class _SSLContextAdapterMixin:
             block=block,
             **pool_kwargs,
         )
+
+    def cert_verify(
+        self,
+        conn: ConnectionPool,
+        url: str,
+        verify: bool | str,
+        cert: str | tuple[str, str] | None,
+    ) -> None:
+        if (
+            self._ssl_context is None
+            or verify is not True
+            or not isinstance(conn, HTTPSConnectionPool)
+        ):
+            super().cert_verify(conn, url, verify, cert)  # type: ignore[misc]
+            return
+
+        # Requests already set the client paths on the pool. Keep its
+        # validation without letting cert_verify add the certifi bundle.
+        # https://github.com/psf/requests/blob/v2.34.2/src/requests/adapters.py#L106-L113
+        # https://github.com/psf/requests/blob/v2.34.2/src/requests/adapters.py#L321-L360
+        if conn.cert_file and not os.path.exists(conn.cert_file):
+            raise OSError(
+                "Could not find the TLS certificate file, "
+                f"invalid path: {conn.cert_file}"
+            )
+        if conn.key_file and not os.path.exists(conn.key_file):
+            raise OSError(
+                f"Could not find the TLS key file, invalid path: {conn.key_file}"
+            )
+
+        conn.cert_reqs = "CERT_REQUIRED"
 
     def proxy_manager_for(self, proxy: str, **proxy_kwargs: Any) -> ProxyManager:
         # Proxy manager replaces the pool manager, so inject our SSL
