@@ -1332,15 +1332,22 @@ def use_deprecated_feature() -> Option:
         metavar="feature",
         action="append",
         default=[],
-        choices=["legacy-resolver", "legacy-certs"],
+        choices=["legacy-resolver", "legacy-certs", "mixed-certs"],
         help="Enable deprecated functionality, that will be removed in the future.",
     )
 
 
 def get_certificate_mode(options: Values) -> str | None:
-    if "legacy-certs" in options.deprecated_features_enabled:
-        return "legacy-certs"
-    return None
+    modes = {"legacy-certs", "mixed-certs"}.intersection(
+        options.deprecated_features_enabled
+    )
+    if len(modes) > 1:
+        raise CommandError(
+            "Cannot combine --use-deprecated=legacy-certs and "
+            "--use-deprecated=mixed-certs."
+        )
+
+    return next(iter(modes), None)
 
 
 ##########

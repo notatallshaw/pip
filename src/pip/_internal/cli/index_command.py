@@ -11,6 +11,8 @@ from __future__ import annotations
 import contextlib
 import logging
 import os
+import platform
+import sys
 from collections.abc import Iterator
 from functools import lru_cache
 from optparse import Values
@@ -34,30 +36,89 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def _system_store_is_empty(ctx: SSLContext) -> bool:
+    """Only fall back when we can establish that OpenSSL has no roots."""
+    import ssl
+
+    if platform.system() in ("Windows", "Darwin"):
+        # These backends verify against native stores outside OpenSSL.
+        return False
+
+    paths = ssl.get_default_verify_paths()
+    try:
+        if paths.cafile and os.path.getsize(paths.cafile):
+            return False
+
+        names = os.listdir(paths.capath) if paths.capath else []
+    except OSError:
+        # Keep the existing trust policy if we cannot inspect the store.
+        return False
+
+    # OpenSSL loads directory certificates on demand. Each lookup starts
+    # at hash.0, so even a possible first entry rules out fallback.
+    # https://docs.openssl.org/3.5/man3/X509_LOOKUP_hash_dir/#hashed-directory-method
+    if any(name.endswith(".0") for name in names):
+        return False
+
+    # Wrapping a memory BIO lets truststore search alternate bundles
+    # without connecting to a server.
+    # https://github.com/sethmlarson/truststore/blob/v0.10.5/src/truststore/_api.py#L173
+    # https://github.com/sethmlarson/truststore/blob/v0.10.5/src/truststore/_openssl.py#L36-L46
+    try:
+        probe = ctx.wrap_bio(
+            ssl.MemoryBIO(), ssl.MemoryBIO(), server_hostname="localhost"
+        )
+        return probe.context.cert_store_stats()["x509"] == 0
+    except (OSError, NotImplementedError):
+        return False
+
+
 def _create_ssl_contexts(
-    *, client_cert: bool
+    *, mixed: bool, client_cert: bool
 ) -> tuple[SSLContext | None, SSLContext | None]:
+    """Choose roots once for the destination and its HTTPS proxy."""
+    if sys.platform == "emscripten":
+        # The browser handles TLS verification.
+        return None, None
+
     try:
         import ssl
     except ImportError:
         logger.warning("Disabling truststore since ssl support is missing")
         return None, None
 
+    # An empty file or directory can be an intentional restriction.
+    explicit_paths = "SSL_CERT_FILE" in os.environ or "SSL_CERT_DIR" in os.environ
+
     try:
         from pip._vendor import truststore
     except ImportError:
-        logger.warning("Disabling truststore because platform isn't supported")
+        if explicit_paths and not mixed:
+            logger.warning("Truststore is unavailable. Using OpenSSL's default paths.")
+            proxy_context = ssl.create_default_context() if client_cert else None
+            return ssl.create_default_context(), proxy_context
+
+        logger.warning("Truststore is unavailable. Falling back to certifi.")
         return None, None
 
     context = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    context.load_verify_locations(certifi.where())
+    if not mixed and not explicit_paths and _system_store_is_empty(context):
+        logger.warning(
+            "No system CA certificates found. Falling back to certifi. "
+            "Install your system's CA certificates or supply a bundle with --cert."
+        )
+        mixed = True
 
     # urllib3 loads the client identity into the destination context.
     # https://github.com/urllib3/urllib3/blob/2.8.0/src/urllib3/util/ssl_.py#L429-L433
     proxy = None
     if client_cert:
         proxy = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        proxy.load_verify_locations(certifi.where())
+
+    if mixed:
+        context.load_verify_locations(certifi.where())
+        if proxy is not None:
+            proxy.load_verify_locations(certifi.where())
 
     return context, proxy
 
@@ -109,6 +170,7 @@ class SessionCommandMixin(CommandContextMixIn):
         cache_dir = options.cache_dir
         assert not cache_dir or os.path.isabs(cache_dir)
 
+        mode = cmdoptions.get_certificate_mode(options)
         if options.cert == "":
             raise CommandError("--cert requires a path to a CA bundle.")
 
@@ -121,9 +183,9 @@ class SessionCommandMixin(CommandContextMixIn):
 
         # A user-supplied CA bundle replaces the default roots.
         ssl_context = proxy_context = None
-        if not ca_bundle and cmdoptions.get_certificate_mode(options) != "legacy-certs":
+        if not ca_bundle and mode != "legacy-certs":
             ssl_context, proxy_context = self._get_ssl_contexts(
-                client_cert=bool(options.client_cert)
+                mixed=mode == "mixed-certs", client_cert=bool(options.client_cert)
             )
 
         proxy_verify = ca_bundle or proxy_context or ssl_context or certifi.where()
