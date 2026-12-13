@@ -33,23 +33,32 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-@lru_cache
-def _create_truststore_ssl_context() -> SSLContext | None:
+def _create_ssl_contexts(
+    *, client_cert: bool
+) -> tuple[SSLContext | None, SSLContext | None]:
     try:
         import ssl
     except ImportError:
         logger.warning("Disabling truststore since ssl support is missing")
-        return None
+        return None, None
 
     try:
         from pip._vendor import truststore
     except ImportError:
         logger.warning("Disabling truststore because platform isn't supported")
-        return None
+        return None, None
 
-    ctx = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    ctx.load_verify_locations(certifi.where())
-    return ctx
+    context = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.load_verify_locations(certifi.where())
+
+    # urllib3 loads the client identity into the destination context.
+    # https://github.com/urllib3/urllib3/blob/2.8.0/src/urllib3/util/ssl_.py#L429-L433
+    proxy = None
+    if client_cert:
+        proxy = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        proxy.load_verify_locations(certifi.where())
+
+    return context, proxy
 
 
 class SessionCommandMixin(CommandContextMixIn):
@@ -60,6 +69,9 @@ class SessionCommandMixin(CommandContextMixIn):
     def __init__(self) -> None:
         super().__init__()
         self._session: PipSession | None = None
+
+        # Reuse contexts for the version check, but never across commands.
+        self._get_ssl_contexts = lru_cache(maxsize=1)(_create_ssl_contexts)
 
     @classmethod
     def _get_index_urls(cls, options: Values) -> list[str] | None:
@@ -107,9 +119,13 @@ class SessionCommandMixin(CommandContextMixIn):
             )
 
         # A user-supplied CA bundle replaces the default roots.
-        ssl_context = None
+        ssl_context = proxy_context = None
         if not ca_bundle and "legacy-certs" not in options.deprecated_features_enabled:
-            ssl_context = _create_truststore_ssl_context()
+            ssl_context, proxy_context = self._get_ssl_contexts(
+                client_cert=bool(options.client_cert)
+            )
+
+        proxy_verify = ca_bundle or proxy_context or ssl_context or certifi.where()
 
         session = PipSession(
             cache=os.path.join(cache_dir, "http-v2") if cache_dir else None,
@@ -118,6 +134,7 @@ class SessionCommandMixin(CommandContextMixIn):
             trusted_hosts=options.trusted_hosts,
             index_urls=self._get_index_urls(options),
             ssl_context=ssl_context,
+            proxy_verify=proxy_verify,
             refresh_package=getattr(options, "refresh_package", set()),
         )
 

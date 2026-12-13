@@ -13,7 +13,11 @@ from pip._vendor.requests import adapters
 
 from pip._internal.cli.index_command import SessionCommandMixin
 from pip._internal.commands import create_command
-from pip._internal.exceptions import CommandError, SSLVerificationError
+from pip._internal.exceptions import (
+    CommandError,
+    ProxyConnectionError,
+    SSLVerificationError,
+)
 from pip._internal.network.session import PipSession
 
 from tests.lib.server import make_mock_server, server_running, text_html_response
@@ -114,3 +118,33 @@ def test_custom_ca_replaces_system_roots(
 def test_empty_cert_argument() -> None:
     with pytest.raises(CommandError, match="--cert"):
         build_session("--cert", "")
+
+
+def test_https_proxy_uses_custom_ca_for_http(
+    bundled_server: str, tmp_path: Path
+) -> None:
+    args = ["--proxy", bundled_server]
+    with build_session(*args, "--cert", str(tmp_path)) as session:
+        with pytest.raises(ProxyConnectionError):
+            session.get("http://example.org/")
+
+    with build_session(*args, "--cert", certifi.where()) as session:
+        assert session.get("http://example.org/").status_code == 200
+
+
+def test_client_certificate_stays_on_destination(bundled_server: str) -> None:
+    cert = certifi.where()
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(cert)
+    context.load_verify_locations(cert)
+    context.verify_mode = ssl.CERT_OPTIONAL
+    with make_mock_server(ssl_context=context) as server, server_running(server):
+        server.mock.return_value = text_html_response("OK")
+        url = f"https://localhost:{server.port}/"
+        with build_session("--client-cert", cert) as session:
+            session.get(url)
+            session.get("http://example.org/", proxies={"http": url})
+
+    direct, forwarded = server.mock.call_args_list
+    assert direct.args[0]["SSL_CLIENT_CERT"]
+    assert "SSL_CLIENT_CERT" not in forwarded.args[0]
