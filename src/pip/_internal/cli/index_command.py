@@ -20,6 +20,7 @@ from pip._vendor import certifi
 
 from pip._internal.cli.base_command import Command
 from pip._internal.cli.command_context import CommandContextMixIn
+from pip._internal.exceptions import CommandError
 
 if TYPE_CHECKING:
     from ssl import SSLContext
@@ -95,17 +96,20 @@ class SessionCommandMixin(CommandContextMixIn):
         cache_dir = options.cache_dir
         assert not cache_dir or os.path.isabs(cache_dir)
 
-        if "legacy-certs" not in options.deprecated_features_enabled:
-            ssl_context = _create_truststore_ssl_context()
-        else:
-            ssl_context = None
+        if options.cert == "":
+            raise CommandError("--cert requires a path to a CA bundle.")
 
-        has_custom_ca = bool(options.cert)
-        if options.proxy is None and not options.no_proxy_env:
+        ca_bundle = options.cert
+        if ca_bundle is None and options.proxy is None and not options.no_proxy_env:
             # Requests reads CA bundle environment variables only with trust_env.
-            has_custom_ca = has_custom_ca or bool(
-                os.environ.get("REQUESTS_CA_BUNDLE") or os.environ.get("CURL_CA_BUNDLE")
+            ca_bundle = os.environ.get("REQUESTS_CA_BUNDLE") or os.environ.get(
+                "CURL_CA_BUNDLE"
             )
+
+        # A user-supplied CA bundle replaces the default roots.
+        ssl_context = None
+        if not ca_bundle and "legacy-certs" not in options.deprecated_features_enabled:
+            ssl_context = _create_truststore_ssl_context()
 
         session = PipSession(
             cache=os.path.join(cache_dir, "http-v2") if cache_dir else None,
@@ -114,13 +118,11 @@ class SessionCommandMixin(CommandContextMixIn):
             trusted_hosts=options.trusted_hosts,
             index_urls=self._get_index_urls(options),
             ssl_context=ssl_context,
-            use_ssl_context_for_proxy=not has_custom_ca,
             refresh_package=getattr(options, "refresh_package", set()),
         )
 
-        # Handle custom ca-bundles from the user
-        if options.cert:
-            session.verify = options.cert
+        if ca_bundle:
+            session.verify = ca_bundle
 
         # Handle SSL client certificate
         if options.client_cert:

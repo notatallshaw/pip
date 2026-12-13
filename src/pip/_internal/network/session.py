@@ -540,6 +540,12 @@ class PipSession(requests.Session):
         # Allow setting a default proxies on a session
         kwargs.setdefault("proxies", self.proxies)
 
+        # Pass an explicit CA path as a request setting. Otherwise Requests
+        # can replace the session setting with an environment variable.
+        # https://github.com/psf/requests/blob/v2.34.2/src/requests/sessions.py#L854-L865
+        if isinstance(self.verify, str):
+            kwargs.setdefault("verify", self.verify)
+
         # Dispatch the actual request
         try:
             return super().request(method, url, *args, **kwargs)
