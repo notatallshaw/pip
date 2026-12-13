@@ -43,9 +43,11 @@ class SubprocessBuildEnvironmentInstaller:
         self,
         finder: PackageFinder,
         build_constraints: list[str] | None = None,
+        certificate_mode: str | None = None,
     ) -> None:
         self.finder = finder
         self._build_constraints = build_constraints or []
+        self._certificate_mode = certificate_mode
 
     def install(
         self,
@@ -118,6 +120,8 @@ class SubprocessBuildEnvironmentInstaller:
             args.append("--no-proxy-env")
         for host in finder.trusted_hosts:
             args.extend(["--trusted-host", host])
+        if self._certificate_mode:
+            args.extend(["--use-deprecated", self._certificate_mode])
         if finder.custom_cert:
             args.extend(["--cert", finder.custom_cert])
         if finder.client_cert:

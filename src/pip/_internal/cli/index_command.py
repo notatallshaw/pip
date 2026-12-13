@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING
 
 from pip._vendor import certifi
 
+from pip._internal.cli import cmdoptions
 from pip._internal.cli.base_command import Command
 from pip._internal.cli.command_context import CommandContextMixIn
 from pip._internal.exceptions import CommandError
@@ -120,7 +121,7 @@ class SessionCommandMixin(CommandContextMixIn):
 
         # A user-supplied CA bundle replaces the default roots.
         ssl_context = proxy_context = None
-        if not ca_bundle and "legacy-certs" not in options.deprecated_features_enabled:
+        if not ca_bundle and cmdoptions.get_certificate_mode(options) != "legacy-certs":
             ssl_context, proxy_context = self._get_ssl_contexts(
                 client_cert=bool(options.client_cert)
             )

@@ -1323,19 +1323,25 @@ use_new_feature: Callable[..., Option] = partial(
     help="Enable new functionality, that may be backward incompatible.",
 )
 
-use_deprecated_feature: Callable[..., Option] = partial(
-    Option,
-    "--use-deprecated",
-    dest="deprecated_features_enabled",
-    metavar="feature",
-    action="append",
-    default=[],
-    choices=[
-        "legacy-resolver",
-        "legacy-certs",
-    ],
-    help=("Enable deprecated functionality, that will be removed in the future."),
-)
+
+def use_deprecated_feature() -> Option:
+    # optparse appends to the default list. Keep selections local to this command.
+    return Option(
+        "--use-deprecated",
+        dest="deprecated_features_enabled",
+        metavar="feature",
+        action="append",
+        default=[],
+        choices=["legacy-resolver", "legacy-certs"],
+        help="Enable deprecated functionality, that will be removed in the future.",
+    )
+
+
+def get_certificate_mode(options: Values) -> str | None:
+    if "legacy-certs" in options.deprecated_features_enabled:
+        return "legacy-certs"
+    return None
+
 
 ##########
 # groups #

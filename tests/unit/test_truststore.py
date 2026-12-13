@@ -148,3 +148,11 @@ def test_client_certificate_stays_on_destination(bundled_server: str) -> None:
     direct, forwarded = server.mock.call_args_list
     assert direct.args[0]["SSL_CLIENT_CERT"]
     assert "SSL_CLIENT_CERT" not in forwarded.args[0]
+
+
+def test_certificate_mode_is_local_to_a_command() -> None:
+    first, _ = create_command("download").parse_args(["--use-deprecated=legacy-certs"])
+    second, _ = create_command("download").parse_args([])
+
+    assert "legacy-certs" in first.deprecated_features_enabled
+    assert "legacy-certs" not in second.deprecated_features_enabled
