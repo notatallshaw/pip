@@ -88,6 +88,19 @@ def test_fixed_base_bounds_exclude_installed_versions_for_every_identifier(
     assert Version("1") not in catalogue.input_bounds(identifier)
 
 
+def test_extra_listing_uses_only_fixed_base_bounds(factory: Factory) -> None:
+    catalogue = make_catalogue(factory, "simple[feature]", "simple>=2")
+    temporary = VersionRange.singleton(Version("3"))
+
+    catalogue.ordered("simple[feature]", temporary)
+
+    assert [item.label for item in catalogue.choices("simple[feature]")] == [
+        "3.0",
+        "2.0",
+    ]
+    assert [item.label for item in catalogue.choices("simple")] == ["3.0", "2.0", "1.0"]
+
+
 def test_temporary_solver_exclusion_does_not_change_fixed_input_eligibility(
     factory: Factory,
 ) -> None:

@@ -362,6 +362,13 @@ class PipCandidateCatalogue(
             )
 
         artifacts = self.factory.index_candidates(package)
+        # An extra must use its base file. Keep the full base listing for
+        # conflict reports, but only wrap possible base versions for extras.
+        if self.base_name(package) != package:
+            allowed = self.input_bounds(package)
+            if allowed != VersionRange.full():
+                artifacts = [item for item in artifacts if item.version in allowed]
+
         available = [
             CatalogueCandidate(
                 package,
