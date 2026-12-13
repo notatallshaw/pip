@@ -14,8 +14,8 @@ from pip._internal.network.session import PipSession
 from pip._internal.operations.build.build_tracker import get_build_tracker
 from pip._internal.operations.prepare import RequirementPreparer
 from pip._internal.req.constructors import install_req_from_line
-from pip._internal.resolution.resolvelib.factory import Factory
-from pip._internal.resolution.resolvelib.provider import PipProvider
+from pip._internal.resolution.nab.factory import Factory
+from pip._internal.resolution.nab.resolver import Resolver
 from pip._internal.utils.temp_dir import TempDirectory, global_tempdir_manager
 
 from tests.lib import TestData
@@ -63,19 +63,24 @@ def factory(finder: PackageFinder, preparer: RequirementPreparer) -> Factory:
         wheel_cache=None,
         use_user_site=False,
         force_reinstall=False,
-        ignore_installed=False,
+        ignore_installed=True,
         ignore_requires_python=False,
         py_version_info=None,
     )
 
 
 @pytest.fixture
-def provider(factory: Factory) -> PipProvider:
-    return PipProvider(
-        factory=factory,
-        constraints={},
+def resolver(preparer: RequirementPreparer, finder: PackageFinder) -> Resolver:
+    return Resolver(
+        preparer=preparer,
+        finder=finder,
+        wheel_cache=None,
+        make_install_req=install_req_from_line,
+        use_user_site=False,
         ignore_dependencies=False,
         only_dependencies=False,
+        ignore_installed=True,
+        ignore_requires_python=False,
+        force_reinstall=False,
         upgrade_strategy="to-satisfy-only",
-        user_requested={},
     )

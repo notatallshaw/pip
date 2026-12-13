@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 import sys
 from collections.abc import Iterable
-from typing import TYPE_CHECKING, Any, Union, cast
+from typing import TYPE_CHECKING, Union, cast
 
 from pip._vendor.packaging.requirements import InvalidRequirement
 from pip._vendor.packaging.utils import NormalizedName, canonicalize_name
@@ -12,6 +12,7 @@ from pip._vendor.packaging.version import Version
 from pip._internal.exceptions import (
     FailedToPrepareCandidate,
     HashError,
+    InstallationError,
     InstallationSubprocessError,
     InvalidInstalledPackage,
     MetadataInconsistent,
@@ -35,18 +36,18 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-BaseCandidate = Union[
-    "AlreadyInstalledCandidate",
-    "EditableCandidate",
-    "LinkCandidate",
-]
+SourceCandidate = Union["EditableCandidate", "LinkCandidate"]
+BaseCandidate = Union["AlreadyInstalledCandidate", SourceCandidate]
 
 # Avoid conflicting with the PyPI package "Python".
 REQUIRES_PYTHON_IDENTIFIER = cast(NormalizedName, "<Python from Requires-Python>")
 
 
 def as_base_candidate(candidate: Candidate) -> BaseCandidate | None:
-    """The runtime version of BaseCandidate."""
+    """Return the distribution behind a candidate or one of its extra views."""
+    if isinstance(candidate, ExtrasCandidate):
+        return candidate.base
+
     base_candidate_classes = (
         AlreadyInstalledCandidate,
         EditableCandidate,
@@ -64,7 +65,10 @@ def make_install_req_from_link(
     *,
     source_link: Link,
 ) -> InstallRequirement:
-    assert not template.editable, "template is editable"
+    """Create a requirement with its original source and selected fetch link."""
+    if template.editable:
+        raise InstallationError(f"Expected a non-editable requirement for {link}")
+
     if version is not None and template.req and template.hash_options:
         # When hashes are provided via constraints for an unpinned requirement,
         # the resulting install requirement must appear pinned so that the
@@ -74,18 +78,20 @@ def make_install_req_from_link(
         line = str(template.req)
     else:
         line = link.url
+
     ireq = install_req_from_line(
         line,
         user_supplied=template.user_supplied,
         comes_from=template.comes_from,
         isolated=template.isolated,
         constraint=template.constraint,
+        source_link=source_link,
         hash_options=template.hash_options,
         config_settings=template.config_settings,
     )
+
     ireq.original_link = template.original_link
     ireq.link = link
-    ireq.set_source_link(source_link)
     ireq.extras = template.extras
     return ireq
 
@@ -93,8 +99,10 @@ def make_install_req_from_link(
 def make_install_req_from_editable(
     link: Link, template: InstallRequirement
 ) -> InstallRequirement:
-    assert template.editable, "template not editable"
-    if template.name:
+    if not template.editable:
+        raise InstallationError(f"Expected an editable requirement for {link}")
+
+    if template.name is not None:
         req_string = f"{template.name} @ {link.url}"
     else:
         req_string = link.url
@@ -156,6 +164,11 @@ class _InstallRequirementBackedCandidate(Candidate):
         name: NormalizedName | None = None,
         version: Version | None = None,
     ) -> None:
+        source_link = ireq.source_link
+        if source_link is None:
+            raise InstallationError(f"No source recorded for {link}")
+
+        self._source_link = source_link
         self._link = link
         self._factory = factory
         self._ireq = ireq
@@ -177,14 +190,14 @@ class _InstallRequirementBackedCandidate(Candidate):
         self._hash = hash((self.__class__, self._link))
         return self._hash
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         if isinstance(other, self.__class__):
             return links_equivalent(self._link, other._link)
         return False
 
     @property
-    def source_link(self) -> Link | None:
-        return self._ireq.source_link
+    def source_link(self) -> Link:
+        return self._source_link
 
     @property
     def project_name(self) -> NormalizedName:
@@ -215,12 +228,13 @@ class _InstallRequirementBackedCandidate(Candidate):
 
     def _check_metadata_consistency(self, dist: BaseDistribution) -> None:
         """Check for consistency of project name and version of dist."""
-        if self._name is not None and self._name != dist.canonical_name:
+        metadata_name = canonicalize_name(dist.raw_name)
+        if self._name is not None and self._name != metadata_name:
             raise MetadataInconsistent(
                 self._ireq,
                 "name",
                 self._name,
-                dist.canonical_name,
+                metadata_name,
             )
         if self._version is not None and self._version != dist.version:
             raise MetadataInconsistent(
@@ -229,9 +243,8 @@ class _InstallRequirementBackedCandidate(Candidate):
                 str(self._version),
                 str(dist.version),
             )
-        # check dependencies are valid
-        # TODO performance: this means we iterate the dependencies at least twice,
-        # we may want to cache parsed Requires-Dist
+
+        # Consume the iterator so invalid requirements are reported during preparation.
         try:
             list(dist.iter_dependencies(list(dist.iter_provided_extras())))
         except InvalidRequirement as e:
@@ -270,9 +283,11 @@ class _InstallRequirementBackedCandidate(Candidate):
         yield self._factory.make_requires_python_requirement(self.dist.requires_python)
         requires = self.dist.iter_dependencies() if with_requires else ()
         for r in requires:
-            yield from self._factory.make_requirements_from_spec(str(r), self._ireq)
+            yield from self._factory.make_requirements_from_spec(
+                str(r), self._ireq, parent=self
+            )
 
-    def get_install_requirement(self) -> InstallRequirement | None:
+    def get_install_requirement(self) -> InstallRequirement:
         return self._ireq
 
 
@@ -287,32 +302,34 @@ class LinkCandidate(_InstallRequirementBackedCandidate):
         name: NormalizedName | None = None,
         version: Version | None = None,
     ) -> None:
+        # Preserve the source before selecting a cached wheel.
         source_link = link
         cache_entry = factory.get_wheel_cache_entry(source_link, name)
         if cache_entry is not None:
             logger.debug("Using cached wheel link: %s", cache_entry.link)
             link = cache_entry.link
+
+        if link.is_wheel and not link.is_file:
+            wheel = Wheel(link.filename)
+            if name is not None and name != wheel.name:
+                raise InstallationError(
+                    f"Wheel {link.filename} is for {wheel.name}, "
+                    f"but {name} was requested."
+                )
+            if version is not None and version != Version(wheel.version):
+                raise InstallationError(
+                    f"Wheel {link.filename} has version {wheel.version}, but "
+                    f"{version} was requested."
+                )
+
         ireq = make_install_req_from_link(
             link,
             template,
             version=version,
             source_link=source_link,
         )
-        assert ireq.link == link
-        if ireq.link.is_wheel and not ireq.link.is_file:
-            wheel = Wheel(ireq.link.filename)
-            wheel_name = wheel.name
-            assert name == wheel_name, f"{name!r} != {wheel_name!r} for wheel"
-            # Version may not be present for PEP 508 direct URLs
-            if version is not None:
-                wheel_version = Version(wheel.version)
-                assert (
-                    version == wheel_version
-                ), f"{version!r} != {wheel_version!r} for wheel {name}"
 
         if cache_entry is not None:
-            assert ireq.link.is_wheel
-            assert ireq.link.is_file
             if cache_entry.persistent and template.link is template.original_link:
                 ireq.cached_wheel_source_link = source_link
             if cache_entry.origin is not None:
@@ -362,7 +379,7 @@ class EditableCandidate(_InstallRequirementBackedCandidate):
 
 class AlreadyInstalledCandidate(Candidate):
     is_installed = True
-    source_link = None
+    source_link: None = None
 
     def __init__(
         self,
@@ -422,8 +439,15 @@ class AlreadyInstalledCandidate(Candidate):
             return
 
         try:
-            for r in self.dist.iter_dependencies():
-                yield from self._factory.make_requirements_from_spec(str(r), self._ireq)
+            # Discover self-replacements before unrelated dependencies can reject them.
+            dependencies = sorted(
+                self.dist.iter_dependencies(),
+                key=lambda r: canonicalize_name(r.name) != self.project_name,
+            )
+            for r in dependencies:
+                yield from self._factory.make_requirements_from_spec(
+                    str(r), self._ireq, parent=self
+                )
         except InvalidRequirement as exc:
             raise InvalidInstalledPackage(dist=self.dist, invalid_exc=exc) from None
 
@@ -443,17 +467,11 @@ class ExtrasCandidate(Candidate):
 
     1. It has a unique name, of the form foo[extra]. This causes the resolver
        to treat it as a separate node in the dependency graph.
-    2. When we're getting the candidate's dependencies,
-       a) We specify that we want the extra dependencies as well.
-       b) We add a dependency on the base candidate.
-          See below for why this is needed.
-    3. We return None for the underlying InstallRequirement, as the base
-       candidate will provide it, and we don't want to end up with duplicates.
+    2. It reads dependencies with the requested extras active.
+    3. It has no InstallRequirement of its own because the base provides it.
 
-    The dependency on the base candidate is needed so that the resolver can't
-    decide that it should recommend foo[extra1] version 1.0 and foo[extra2]
-    version 2.0. Having those candidates depend on foo=1.0 and foo=2.0
-    respectively forces the resolver to recognise that this is a conflict.
+    The shared resolver binds this view to the base file so that every
+    requested extra uses the same distribution.
     """
 
     def __init__(
@@ -485,7 +503,7 @@ class ExtrasCandidate(Candidate):
     def __hash__(self) -> int:
         return hash((self.base, self.extras))
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         if isinstance(other, self.__class__):
             return self.base == other.base and self.extras == other.extras
         return False
@@ -521,11 +539,6 @@ class ExtrasCandidate(Candidate):
         return self.base.source_link
 
     def iter_dependencies(self, with_requires: bool) -> Iterable[Requirement | None]:
-        factory = self.base._factory
-
-        # Add a dependency on the exact base
-        # (See note 2b in the class docstring)
-        yield factory.make_requirement_from_candidate(self.base)
         if not with_requires:
             return
 
@@ -542,10 +555,11 @@ class ExtrasCandidate(Candidate):
             )
 
         for r in self.base.dist.iter_dependencies(valid_extras):
-            yield from factory.make_requirements_from_spec(
+            yield from self.base._factory.make_requirements_from_spec(
                 str(r),
                 self._comes_from,
                 valid_extras,
+                parent=self,
             )
 
     def get_install_requirement(self) -> InstallRequirement | None:

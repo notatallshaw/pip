@@ -1,55 +1,50 @@
 from __future__ import annotations
 
-from typing import cast
-from unittest import mock
+import contextlib
+import gc
+import sys
+from collections.abc import Generator
 
 import pytest
 
+from pip._vendor.nab_candidates.admission import IncompleteAdmissionError
+from pip._vendor.nab_resolver.errors import (
+    ResolutionError,
+    ResolutionInvariantError,
+    ResolutionLimitError,
+)
 from pip._vendor.packaging.utils import canonicalize_name
-from pip._vendor.resolvelib.resolvers import Result
-from pip._vendor.resolvelib.structs import DirectedGraph
 
-from pip._internal.index.package_finder import PackageFinder
-from pip._internal.operations.prepare import RequirementPreparer
+from pip._internal.exceptions import InstallationError
 from pip._internal.req.constructors import install_req_from_line
 from pip._internal.req.req_set import RequirementSet
-from pip._internal.resolution.resolvelib.resolver import (
+from pip._internal.resolution.nab import resolver as resolver_module
+from pip._internal.resolution.nab.base import CandidateSourcesChanged
+from pip._internal.resolution.nab.catalogue import (
+    CatalogueCandidate,
+    PipCandidateCatalogue,
+)
+from pip._internal.resolution.nab.resolver import (
+    DependencyGraph,
     Resolver,
+    Result,
     get_topological_weights,
 )
 
 
-@pytest.fixture
-def resolver(preparer: RequirementPreparer, finder: PackageFinder) -> Resolver:
-    resolver = Resolver(
-        preparer=preparer,
-        finder=finder,
-        wheel_cache=None,
-        make_install_req=mock.Mock(),
-        use_user_site=False,
-        ignore_dependencies=False,
-        only_dependencies=False,
-        ignore_installed=False,
-        ignore_requires_python=False,
-        force_reinstall=False,
-        upgrade_strategy="to-satisfy-only",
-    )
-    return resolver
-
-
 def _make_graph(
     edges: list[tuple[str | None, str | None]],
-) -> DirectedGraph[str | None]:
+) -> DependencyGraph:
     """Build graph from edge declarations."""
 
-    graph: DirectedGraph[str | None] = DirectedGraph()
+    graph: DependencyGraph = {}
     for parent, child in edges:
-        parent = cast(str, canonicalize_name(parent)) if parent else None
-        child = cast(str, canonicalize_name(child)) if child else None
+        parent = canonicalize_name(parent) if parent is not None else None
+        child = canonicalize_name(child) if child is not None else None
         for v in (parent, child):
             if v not in graph:
-                graph.add(v)
-        graph.connect(parent, child)
+                graph[v] = set()
+        graph[parent].add(child)
     return graph
 
 
@@ -92,9 +87,7 @@ def test_new_resolver_get_installation_order(
 ) -> None:
     graph = _make_graph(edges)
 
-    # Mapping values and criteria are not used in test, so we stub them out.
-    mapping = {vertex: None for vertex in graph if vertex is not None}
-    resolver._result = Result(mapping, graph, criteria=None)  # type: ignore
+    resolver._result = Result({}, graph, {})
 
     reqset = RequirementSet()
     for r in ordered_reqs:
@@ -301,3 +294,227 @@ def test_new_resolver_topological_weights(
 
     weights = get_topological_weights(graph, requirement_keys)
     assert weights == expected_weights
+
+
+def test_topological_weights_handles_a_cycle_beyond_the_recursion_limit() -> None:
+    names = [f"package-{index}" for index in range(sys.getrecursionlimit() + 1)]
+    edges = zip(names, [*names[1:], names[0]], strict=True)
+    graph = _make_graph([(None, names[0]), *edges])
+
+    weights = get_topological_weights(graph, set(names))
+
+    assert weights == {name: depth for depth, name in enumerate(names, 1)}
+
+
+def test_topological_weights_skips_cycles_unrelated_to_installation() -> None:
+    class ObservedGraph(dict[str | None, set[str | None]]):
+        expanded: set[str | None]
+
+        def __getitem__(self, node: str | None) -> set[str | None]:
+            self.expanded.add(node)
+            return super().__getitem__(node)
+
+    graph = ObservedGraph(
+        _make_graph(
+            [
+                (None, "unrelated"),
+                ("unrelated", "unrelated"),
+                (None, "installed"),
+                ("installed", "new"),
+                ("new", "installed"),
+            ]
+        )
+    )
+    graph.expanded = set()
+
+    weights = get_topological_weights(graph, {"new"})
+
+    assert weights == {"new": 2}
+    assert graph.expanded == {None, "installed", "new"}
+
+
+def test_install_shared_cycle_before_all_its_dependents() -> None:
+    # The shared package can be reached through many paths of different lengths.
+    graph = _make_graph(
+        [
+            (None, "app"),
+            ("shared", "shared"),
+            *(("app", f"dep-{i}") for i in range(10)),
+            *((f"dep-{i}", "shared") for i in range(10)),
+            *((f"dep-{i}", f"dep-{i + 1}") for i in range(9)),
+        ]
+    )
+
+    weights = get_topological_weights(graph, {"app", "shared", "dep-9"})
+
+    assert weights["shared"] > weights["dep-9"] > weights["app"]
+
+
+def test_install_dependencies_of_the_whole_cycle_first() -> None:
+    # Both new packages depend on both libraries through the installed hub.
+    graph = _make_graph(
+        [
+            (None, "hub"),
+            ("hub", "left"),
+            ("hub", "right"),
+            ("left", "hub"),
+            ("right", "hub"),
+            ("left", "lib-a"),
+            ("right", "lib-b"),
+            ("lib-a", "lib-a"),
+            ("lib-b", "lib-b"),
+        ]
+    )
+
+    weights = get_topological_weights(graph, {"left", "right", "lib-a", "lib-b"})
+
+    assert min(weights["lib-a"], weights["lib-b"]) > max(
+        weights["left"], weights["right"]
+    )
+
+
+def test_install_dependencies_before_a_cycle_and_the_cycle_before_its_parent() -> None:
+    graph = _make_graph(
+        [
+            (None, "app"),
+            ("app", "a"),
+            ("a", "b"),
+            ("b", "a"),
+            ("b", "leaf"),
+        ]
+    )
+
+    weights = get_topological_weights(graph, {"app", "a", "b", "leaf"})
+
+    assert sorted(weights, key=weights.__getitem__, reverse=True) == [
+        "leaf",
+        "b",
+        "a",
+        "app",
+    ]
+
+
+@pytest.mark.parametrize(
+    "cpython, enabled",
+    [
+        pytest.param(False, True, id="non-cpython"),
+        pytest.param(True, False, id="already-disabled"),
+    ],
+)
+def test_collector_state_survives_success_and_failure(
+    monkeypatch: pytest.MonkeyPatch, cpython: bool, enabled: bool
+) -> None:
+    original = gc.isenabled()
+    monkeypatch.setattr(resolver_module, "_IS_CPYTHON", cpython)
+    (gc.enable if enabled else gc.disable)()
+    try:
+        with resolver_module._collector_paused():
+            assert gc.isenabled() == (enabled and not cpython)
+        assert gc.isenabled() == enabled
+    finally:
+        (gc.enable if original else gc.disable)()
+
+
+@pytest.mark.parametrize("failure", [False, True])
+def test_real_resolution_restores_collection_after_its_factory_context(
+    resolver: Resolver,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: bool,
+) -> None:
+    owner = resolver.factory
+    inputs = owner.collect_root_requirements([])
+    factory_context = owner.catalogue_context
+    observed = []
+
+    @contextlib.contextmanager
+    def context() -> Generator[None]:
+        observed.append(gc.isenabled())
+        with factory_context():
+            if failure:
+                raise RuntimeError("factory failure")
+
+            yield
+
+    original = gc.isenabled()
+    monkeypatch.setattr(resolver_module, "_IS_CPYTHON", True)
+    monkeypatch.setattr(owner, "catalogue_context", context)
+    expected = pytest.raises(RuntimeError) if failure else contextlib.nullcontext()
+    gc.enable()
+    try:
+        with expected:
+            resolver._resolve(inputs)
+        assert observed == [False]
+        assert gc.isenabled()
+    finally:
+        (gc.enable if original else gc.disable)()
+
+
+def test_resolver_reports_exhausted_work_budget(
+    resolver: Resolver, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(resolver_module, "DEFAULT_MAX_ITERATIONS", 0)
+    collected = resolver.factory.collect_root_requirements(
+        [install_req_from_line("probe")]
+    )
+
+    with pytest.raises(InstallationError) as failure:
+        resolver._resolve(collected)
+
+    assert isinstance(failure.value.__cause__, ResolutionLimitError)
+
+
+def test_source_change_during_listing_uses_the_last_round(
+    resolver: Resolver, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(resolver_module, "DEFAULT_MAX_ITERATIONS", 1)
+    listings: list[str] = []
+
+    def list_candidates(
+        catalogue: PipCandidateCatalogue, package: str
+    ) -> tuple[CatalogueCandidate, ...]:
+        listings.append(package)
+        if len(listings) == 1:
+            catalogue.factory.source_epoch += 1
+            raise CandidateSourcesChanged("Found a new source")
+
+        return ()
+
+    monkeypatch.setattr(PipCandidateCatalogue, "read_choices", list_candidates)
+    collected = resolver.factory.collect_root_requirements(
+        [install_req_from_line("probe")]
+    )
+
+    with pytest.raises(InstallationError) as failure:
+        resolver._resolve(collected)
+
+    assert listings == ["probe"]
+    assert isinstance(failure.value.__cause__, ResolutionLimitError)
+
+
+@pytest.mark.parametrize(
+    "error_type", [ResolutionInvariantError, IncompleteAdmissionError]
+)
+def test_terminal_errors_do_not_restart_after_source_discovery(
+    resolver: Resolver,
+    monkeypatch: pytest.MonkeyPatch,
+    error_type: type[ResolutionError],
+) -> None:
+    attempts = 0
+    original = error_type("analysis interrupted")
+
+    def stop(
+        catalogue: PipCandidateCatalogue, *_args: object, **_kwargs: object
+    ) -> None:
+        nonlocal attempts
+        attempts += 1
+        catalogue.factory.source_epoch += 1
+        raise original
+
+    monkeypatch.setattr(PipCandidateCatalogue, "solve", stop)
+    collected = resolver.factory.collect_root_requirements([])
+
+    with pytest.raises(InstallationError, match="analysis interrupted") as failure:
+        resolver._resolve(collected)
+
+    assert attempts == 1
+    assert failure.value.__cause__ is original

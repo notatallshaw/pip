@@ -876,6 +876,10 @@ class PackageFinder:
 
         return package_links
 
+    def found_no_candidates(self, project_name: str) -> bool:
+        """Return whether an existing listing for this project is empty."""
+        return self._all_candidates.get(project_name) == []
+
     def find_all_candidates(self, project_name: str) -> list[InstallationCandidate]:
         """Find all available InstallationCandidate for project_name
 
@@ -1096,6 +1100,10 @@ class PackageFinder:
             _format_versions(best_candidate_result.applicable_candidates),
         )
         raise BestVersionAlreadyInstalled
+
+    def has_locked_link(self, project_name: str) -> bool:
+        """Return whether a lock file fixes this project's artifact."""
+        return canonicalize_name(project_name) in self._locked_links
 
     def add_locked_link(self, project_name: NormalizedName, locked_link: Link) -> None:
         assert not self._all_candidates

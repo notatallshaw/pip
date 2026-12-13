@@ -37,6 +37,7 @@ from pip._internal.cli import cmdoptions
 from pip._internal.cli.cmdoptions import make_target_python
 from pip._internal.cli.req_command import (
     RequirementCommand,
+    ResolverVariant,
     with_cleanup,
 )
 from pip._internal.cli.status_codes import ERROR, SUCCESS
@@ -853,7 +854,7 @@ class InstallCommand(RequirementCommand):
             return None
 
     def _warn_about_conflicts(
-        self, conflict_details: ConflictDetails, resolver_variant: str
+        self, conflict_details: ConflictDetails, resolver_variant: ResolverVariant
     ) -> None:
         package_set, (missing, conflicting) = conflict_details
         if not missing and not conflicting:
@@ -867,7 +868,6 @@ class InstallCommand(RequirementCommand):
                 "source of the following dependency conflicts."
             )
         else:
-            assert resolver_variant == "resolvelib"
             parts.append(
                 "pip's dependency resolver does not currently take into account "
                 "all the packages that are installed. This behaviour is the "
@@ -896,7 +896,7 @@ class InstallCommand(RequirementCommand):
                     requirement=req,
                     dep_name=dep_name,
                     dep_version=dep_version,
-                    you=("you" if resolver_variant == "resolvelib" else "you'll"),
+                    you=("you" if resolver_variant == "nab" else "you'll"),
                 )
                 parts.append(message)
 
