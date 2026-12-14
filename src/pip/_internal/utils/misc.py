@@ -12,7 +12,7 @@ import stat
 import sys
 import sysconfig
 import urllib.parse
-from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import cache, partial, wraps
 from io import StringIO
@@ -660,17 +660,6 @@ def hash_file(path: str, blocksize: int = 1 << 20) -> tuple[Any, int]:
             length += len(block)
             h.update(block)
     return h, length
-
-
-def pairwise(iterable: Iterable[Any]) -> Iterator[tuple[Any, Any]]:
-    """
-    Return paired elements.
-
-    For example:
-        s -> (s0, s1), (s2, s3), (s4, s5), ...
-    """
-    iterable = iter(iterable)
-    return zip_longest(iterable, iterable)
 
 
 def partition(

@@ -337,6 +337,9 @@ def test_clean_url_path_with_local_path(path: str, expected: str) -> None:
 @pytest.mark.parametrize(
     "url, clean_url",
     [
+        ("https://example.org/~pkg/a-1.whl", "https://example.org/~pkg/a-1.whl"),
+        ("https://example.org/a+1.whl", "https://example.org/a%2B1.whl"),
+        ("https://example.org/a.whl#", "https://example.org/a.whl"),
         # URL with hostname and port. Port separator should not be quoted.
         (
             "https://localhost.localdomain:8181/path/with space/",

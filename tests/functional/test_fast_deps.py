@@ -1,10 +1,14 @@
 import fnmatch
+import hashlib
 import json
 import os
 import pathlib
 import re
 from collections.abc import Iterable
+from itertools import repeat
 from os.path import basename
+from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pytest
 
@@ -12,7 +16,18 @@ from pip._vendor.packaging.utils import canonicalize_name
 
 from pip._internal.utils.misc import hash_file
 
-from tests.lib import PipTestEnvironment, TestData, TestPipResult
+from tests.lib import (
+    PipTestEnvironment,
+    TestData,
+    TestPipResult,
+    create_basic_wheel_for_package,
+)
+from tests.lib.resolver import source_restart_positions
+from tests.lib.server import MockServer
+from tests.lib.wheel import make_wheel
+
+if TYPE_CHECKING:
+    from _typeshed.wsgi import StartResponse, WSGIApplication, WSGIEnvironment
 
 
 def pip(script: PipTestEnvironment, command: str, requirement: str) -> TestPipResult:
@@ -138,3 +153,85 @@ def test_hash_mismatch_existing_download_for_metadata_only_wheel(
         hash_file(str(idna_wheel))[0].hexdigest()
         == "b97d804b1e9b523befed77c48dacec60e6dcb0b5391d57af6a65a312a90648c0"
     )
+
+
+def _range_response(content: bytes) -> "WSGIApplication":
+    """Serve a wheel with HTTP ranges for metadata-only preparation."""
+
+    def respond(
+        environ: "WSGIEnvironment", start_response: "StartResponse"
+    ) -> list[bytes]:
+        body = content
+        status = "200 OK"
+        headers = [
+            ("Accept-Ranges", "bytes"),
+            ("Content-Type", "application/octet-stream"),
+        ]
+        requested = environ.get("HTTP_RANGE")
+        if isinstance(requested, str):
+            start, end = requested.removeprefix("bytes=").split("-", 1)
+            if start:
+                first = int(start)
+                last = min(int(end) if end else len(content) - 1, len(content) - 1)
+            else:
+                first, last = max(0, len(content) - int(end)), len(content) - 1
+            body = content[first : last + 1]
+            status = "206 Partial Content"
+            headers.append(("Content-Range", f"bytes {first}-{last}/{len(content)}"))
+        headers.append(("Content-Length", str(len(body))))
+        start_response(status, headers)
+        return [] if environ["REQUEST_METHOD"] == "HEAD" else [body]
+
+    return respond
+
+
+@pytest.mark.parametrize("correct_hash", [False, True])
+def test_metadata_only_source_checks_a_different_parent_hash(
+    script: PipTestEnvironment, mock_server: MockServer, *, correct_hash: bool
+) -> None:
+    remote = script.scratch_path / "remote"
+    remote.mkdir()
+    supplied = Path(make_wheel("dep", "1").save_to_dir(remote))
+    content = supplied.read_bytes()
+    sha256 = hashlib.sha256(content).hexdigest()
+    sha512 = hashlib.sha512(content).hexdigest() if correct_hash else "0" * 128
+
+    mock_server.set_responses(repeat(_range_response(content)))
+    source = f"http://{mock_server.host}:{mock_server.port}/{supplied.name}"
+    constraints = script.scratch_path / "constraints.txt"
+    constraints.write_text(f"dep @ {source}#sha256={sha256}\n")
+    create_basic_wheel_for_package(
+        script, "app", "1", depends=[f"dep @ {source}#sha512={sha512}"]
+    )
+
+    mock_server.start()
+    try:
+        result = script.pip_install_local(
+            "--use-feature=fast-deps",
+            "-c",
+            constraints,
+            "app",
+            find_links=script.scratch_path,
+            expect_error=not correct_hash,
+            allow_stderr_warning=True,
+        )
+    finally:
+        mock_server.stop()
+
+    requests = mock_server.get_requests()
+    assert any(request.get("HTTP_RANGE") for request in requests)
+    assert any(request["REQUEST_METHOD"] == "HEAD" for request in requests)
+    whole_downloads = [
+        request
+        for request in requests
+        if request["REQUEST_METHOD"] == "GET" and not request.get("HTTP_RANGE")
+    ]
+    assert len(whole_downloads) <= 1
+    assert not source_restart_positions(result.stdout)
+    if not correct_hash:
+        assert "THESE PACKAGES DO NOT MATCH THE HASHES" in result.stderr
+        assert "sha512" in result.stderr
+        script.assert_not_installed("app", "dep")
+        return
+
+    script.assert_installed(app="1", dep="1")
