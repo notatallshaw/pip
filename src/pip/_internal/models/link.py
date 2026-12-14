@@ -108,7 +108,6 @@ class LinkHash:
         assert self.name in _SUPPORTED_HASHES
 
     @classmethod
-    @functools.cache
     def find_hash_url_fragment(cls, url: str) -> LinkHash | None:
         """Search a string for a checksum algorithm name and encoded output value."""
         match = cls._hash_url_fragment_re.search(url)
@@ -308,7 +307,9 @@ class Link:
         # The .path property is hot, so calculate its value ahead of time.
         self._path = urllib.parse.unquote(self._parsed_url.path)
 
-        link_hash = LinkHash.find_hash_url_fragment(url)
+        # Both the hash and egg patterns accept either separator.
+        has_separator = "#" in url or "&" in url
+        link_hash = LinkHash.find_hash_url_fragment(url) if has_separator else None
         hashes_from_link = {} if link_hash is None else link_hash.as_dict()
         if hashes is None:
             self._hashes = hashes_from_link
@@ -322,7 +323,7 @@ class Link:
         self.upload_time = upload_time
 
         self.cache_link_parsing = cache_link_parsing
-        self.egg_fragment = self._egg_fragment()
+        self.egg_fragment = self._egg_fragment() if has_separator else None
 
     @classmethod
     def from_json(
