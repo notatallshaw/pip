@@ -21,6 +21,7 @@ from pip._vendor.nab_resolver.resolver import BaseProvider, Resolver
 from pip._vendor.nab_resolver.types import Incompatibility, IncompatibilityCause, Term
 
 from ._compat import override
+from .admission import check_candidate_package
 from .lookahead import (
     DecisionConflict,
     RangeConflict,
@@ -106,6 +107,10 @@ class PythonFileResolution(CandidateResolution[_Choice, VersionRange, Requiremen
             range_type=VersionRange,
             root_version=_METADATA_VERSION,
         )
+
+        if not self._check_root_listings(query, resolver):
+            return None
+
         # Native constraints can answer extra names that the user never wrote.
         roots = _NamedRanges(self.provider.roots)
         constraints = _NamedRanges(self.provider.constraints)
@@ -129,6 +134,29 @@ class PythonFileResolution(CandidateResolution[_Choice, VersionRange, Requiremen
             self.provider.admission.spend(resolver.stats.rounds)
 
         return None
+
+    def _check_root_listings(
+        self, query: _ReleaseProvider[_Choice], resolver: Resolver[_Package, Version]
+    ) -> bool:
+        """Stop at the first proven conflict or defer a failed read to file search."""
+        if not query.closed_listings or len(query.roots) == 1:
+            return True
+
+        # The first ranking needs every root listing. Use its exact bounds
+        # here so a successful search can reuse the same candidate order.
+        for package, required in query.roots.items():
+            allowed = query.ranking_range(package, resolver.as_term_range(required))
+            try:
+                choices = query.catalogue.ordered(package, allowed)
+            except ResolutionTerminatedError:
+                raise
+            except ResolutionError:
+                return False
+
+            if not choices:
+                self.provider.check_cached_root(package)
+
+        return True
 
 
 class _ReleaseProvider(BaseProvider[_Package, Version], Generic[_Choice]):
@@ -182,6 +210,16 @@ class _ReleaseProvider(BaseProvider[_Package, Version], Generic[_Choice]):
         name, version = package
         return self.decisions.get(self.catalogue.base_name(name)) == version
 
+    def ranking_range(
+        self, package: str, version_range: RangeProtocol[Version]
+    ) -> VersionRange:
+        """Apply root constraints to the range the solver supplies for ranking."""
+        allowed = self._version_range(version_range)
+        constraint = self.constraints.get(package)
+        if constraint is not None and package in self.roots:
+            allowed &= constraint
+        return allowed
+
     def prioritize(
         self,
         package: _Package,
@@ -192,7 +230,7 @@ class _ReleaseProvider(BaseProvider[_Package, Version], Generic[_Choice]):
         if not isinstance(package, str):
             return (-1,)
 
-        allowed = self._version_range(version_range)
+        allowed = self.ranking_range(package, version_range)
         base = self.catalogue.base_name(package)
         tier = compute_tier(
             package,
@@ -317,6 +355,7 @@ class _ReleaseProvider(BaseProvider[_Package, Version], Generic[_Choice]):
     def _live_files(self, package: str, allowed: VersionRange) -> Iterator[_Choice]:
         """Keep a stable file identity for each version in this search."""
         for choice in self.catalogue.ordered(package, allowed):
+            check_candidate_package(package, choice)
             if choice.yanked:
                 if self._matches_pin(choice):
                     raise _NeedsFileSearchError

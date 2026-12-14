@@ -50,11 +50,11 @@
       "version": "1.2.4"
     },
     {
-      "bom-ref": "pkg:pypi/nab-candidates@0.0.33",
+      "bom-ref": "pkg:pypi/nab-candidates@0.0.34",
       "name": "nab-candidates",
-      "purl": "pkg:pypi/nab-candidates@0.0.33",
+      "purl": "pkg:pypi/nab-candidates@0.0.34",
       "type": "library",
-      "version": "0.0.33"
+      "version": "0.0.34"
     },
     {
       "bom-ref": "pkg:pypi/nab-resolver@0.0.34",
@@ -150,7 +150,7 @@
         "pkg:pypi/distro@1.9.0",
         "pkg:pypi/idna@3.20",
         "pkg:pypi/msgpack@1.2.4",
-        "pkg:pypi/nab-candidates@0.0.33",
+        "pkg:pypi/nab-candidates@0.0.34",
         "pkg:pypi/nab-resolver@0.0.34",
         "pkg:pypi/packaging@26.4",
         "pkg:pypi/platformdirs@4.12.4",
@@ -185,7 +185,7 @@
       "ref": "pkg:pypi/msgpack@1.2.4"
     },
     {
-      "ref": "pkg:pypi/nab-candidates@0.0.33"
+      "ref": "pkg:pypi/nab-candidates@0.0.34"
     },
     {
       "ref": "pkg:pypi/nab-resolver@0.0.34"
