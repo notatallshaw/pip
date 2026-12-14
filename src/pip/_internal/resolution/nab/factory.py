@@ -1045,7 +1045,7 @@ class Factory:
 
         if len(requirement_causes) == 1:
             req, parent = next(iter(requirement_causes))
-            if req.name not in constraints:
+            if req.project_name not in constraints:
                 return self._report_single_requirement_conflict(req, parent)
 
         # OK, we now have a list of requirements that can't all be
@@ -1088,19 +1088,19 @@ class Factory:
         logger.critical(msg)
         msg = "\nThe conflict is caused by:"
 
-        relevant_constraints = set()
         for req, parent in requirement_causes:
-            if req.name in constraints:
-                relevant_constraints.add(req.name)
             msg = msg + "\n    "
             if parent:
                 msg = msg + f"{parent.name} {parent.version} depends on "
             else:
                 msg = msg + "The user requested "
             msg = msg + req.format_for_error()
-        for key in relevant_constraints:
-            constraint_text = f"{key}{constraints[key].format_for_error()}"
-            msg += f"\n    The user requested (constraint) {constraint_text}"
+
+        for name in sorted({req.project_name for req, _ in requirement_causes}):
+            constraint = constraints.get(name)
+            if constraint is not None:
+                constraint_text = f"{name}{constraint.format_for_error()}"
+                msg += f"\n    The user requested (constraint) {constraint_text}"
 
         # An empty finder listing says nothing about installed or explicit sources.
         missing = {

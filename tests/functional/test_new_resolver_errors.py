@@ -77,6 +77,19 @@ def test_new_resolver_conflict_constraints_file(
     assert message in result.stdout, str(result)
 
 
+def test_extra_conflict_shows_the_base_constraint(script: PipTestEnvironment) -> None:
+    create_basic_wheel_for_package(script, "pkg", "1", extras={"a": [], "b": []})
+    constraints = script.scratch_path / "constraints.txt"
+    constraints.write_text("pkg>=2")
+
+    result = script.pip_install_local(
+        "-c", constraints, "pkg[a,b]", find_links=script.scratch_path, expect_error=True
+    )
+
+    assert "The user requested pkg[a,b]" in result.stdout
+    assert "The user requested (constraint) pkg>=2" in result.stdout
+
+
 def test_preferred_wheel_reports_the_dependency_conflict(
     script: PipTestEnvironment,
 ) -> None:

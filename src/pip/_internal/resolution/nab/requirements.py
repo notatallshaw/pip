@@ -95,14 +95,6 @@ class SpecifierRequirement(Requirement):
     def name(self) -> str:
         return format_name(self.project_name, self._extras)
 
-    def format_for_error(self) -> str:
-        # In conflict messages, separate bounds with commas and "and".
-        parts = [s.strip() for s in str(self).split(",")]
-        if len(parts) == 1:
-            return parts[0]
-
-        return ", ".join(parts[:-1]) + " and " + parts[-1]
-
     def get_candidate_lookup(self) -> CandidateLookup:
         return None, self._ireq
 
@@ -173,9 +165,6 @@ class RequiresPythonRequirement(Requirement):
     def name(self) -> str:
         return self._candidate.name
 
-    def format_for_error(self) -> str:
-        return str(self)
-
     def get_candidate_lookup(self) -> CandidateLookup:
         return self._candidate_lookup
 
@@ -222,9 +211,6 @@ class UnsatisfiableRequirement(Requirement):
     @property
     def name(self) -> str:
         return self._name
-
-    def format_for_error(self) -> str:
-        return str(self)
 
     def get_candidate_lookup(self) -> CandidateLookup:
         return None, None

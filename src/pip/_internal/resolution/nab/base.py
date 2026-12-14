@@ -166,7 +166,7 @@ class Requirement:
         raise NotImplementedError("Subclass should override")
 
     def format_for_error(self) -> str:
-        raise NotImplementedError("Subclass should override")
+        return str(self)
 
 
 def _match_link(link: Link, candidate: Candidate) -> bool:
