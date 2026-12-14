@@ -1,1 +1,1 @@
-Vendor nab-resolver 0.0.33.
+Vendor nab-resolver 0.0.34.
