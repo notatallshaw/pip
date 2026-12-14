@@ -1096,24 +1096,33 @@ class Factory:
                 msg = msg + "The user requested "
             msg = msg + req.format_for_error()
 
+        missing = []
         for name in sorted({req.project_name for req, _ in requirement_causes}):
             constraint = constraints.get(name)
             if constraint is not None:
                 constraint_text = f"{name}{constraint.format_for_error()}"
                 msg += f"\n    The user requested (constraint) {constraint_text}"
 
-        # An empty finder listing says nothing about installed or explicit sources.
-        missing = {
-            req.project_name
-            for req, _ in requirement_causes
-            if self._finder.found_no_candidates(req.project_name)
-            and req.project_name not in self._installed_dists
-            and req.project_name not in self.observed_sources
-        }
+            # Only draw conclusions from files considered during this search.
+            files = self._ranked_files.get(name)
+            if (
+                files is None
+                or name in self._installed_dists
+                or name in self.observed_sources
+            ):
+                continue
+
+            if not any(
+                constraint is None
+                or constraint.specifier.contains(file.version, prereleases=True)
+                for file in files
+            ):
+                missing.append(name)
+
         if missing:
             msg += (
                 "\n\npip found no matching distributions for these projects:\n    "
-                + "\n    ".join(sorted(missing))
+                + "\n    ".join(missing)
             )
 
         msg = (

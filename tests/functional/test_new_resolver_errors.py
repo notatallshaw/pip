@@ -88,6 +88,8 @@ def test_extra_conflict_shows_the_base_constraint(script: PipTestEnvironment) ->
 
     assert "The user requested pkg[a,b]" in result.stdout
     assert "The user requested (constraint) pkg>=2" in result.stdout
+    hint = "pip found no matching distributions for these projects:\n    pkg\n"
+    assert hint in result.stdout
 
 
 def test_preferred_wheel_reports_the_dependency_conflict(
@@ -245,6 +247,7 @@ def test_conflicting_root_bounds(
     result = script.pip("install", "--no-index", "app<1", "app>=2", expect_error=True)
 
     assert "ResolutionImpossible" in result.stderr
+    assert "no matching distributions" not in result.stdout
 
 
 def test_fixed_url_conflict_reports_both_requirements(
