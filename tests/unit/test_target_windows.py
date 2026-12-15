@@ -100,6 +100,35 @@ def test_missing_target(tmp_path: Path) -> None:
     assert _dacl(target / "pkg.py") == _dacl(target / "control.py")
 
 
+def test_inherited_creator_owner(tmp_path: Path) -> None:
+    # Reproduce a legacy volume ACL. icacls would also enable automatic
+    # inheritance, changing how the CREATOR OWNER entry propagates.
+    parent = tmp_path / "parent"
+    parent.mkdir()
+    advapi = ctypes.WinDLL("advapi32")
+    descriptor = ctypes.c_void_p()
+    assert advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        "D:(A;OICI;FA;;;OW)(A;OICIIO;GA;;;CO)", 1, ctypes.byref(descriptor), None
+    )
+    try:
+        assert advapi.SetFileSecurityW(str(parent), 4, descriptor)
+    finally:
+        ctypes.WinDLL("kernel32").LocalFree(descriptor)
+
+    target = parent / "target"
+    target.mkdir()
+    _populate(target, "control")
+    with windows.target_home(str(target)) as (home, copy):
+        assert not copy
+        _populate(Path(get_scheme("", home=home).purelib), "pkg")
+        InstallCommand("install", "")._handle_target_dir(
+            str(target), home, upgrade=False
+        )
+
+    assert _dacl(target / "pkg") == _dacl(target / "control")
+    assert _dacl(target / "pkg/sub") == _dacl(target / "control/sub")
+
+
 @pytest.mark.parametrize("directory", [False, True])
 def test_target_rollback_after_rename_failure(tmp_path: Path, directory: bool) -> None:
     source = tmp_path / "staged"
@@ -125,11 +154,9 @@ def test_copy_fallback(tmp_path: Path) -> None:
     subprocess.run(["icacls", str(target), "/grant", "*S-1-1-0:(OI)(CI)RX"], check=True)
     _populate(target, "control")
 
-    def unavailable(source: Path, destination: Path) -> bool:
-        destination.mkdir()
-        return False
-
-    with mock.patch.object(windows, "_make_parent", unavailable):
+    # If the staged descriptor does not match the original after applying
+    # it, the incomplete staging layout must be discarded.
+    with mock.patch.object(windows, "_read_dacl", side_effect=[_dacl(target), None]):
         with windows.target_home(str(target)) as (home, copy):
             assert copy
             _populate(Path(get_scheme("", home=home).purelib), "pkg")

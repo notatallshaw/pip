@@ -19,11 +19,25 @@ assert sys.platform == "win32"
 
 logger = getLogger(__name__)
 
-_SE_FILE_OBJECT = 1
 _DACL_SECURITY_INFORMATION = 4
-_PROTECTED_DACL_SECURITY_INFORMATION = 0x80000000
-_SE_DACL_AUTO_INHERITED = 0x0400
-_SE_DACL_PROTECTED = 0x1000
+_SE_DACL_AUTO_INHERIT_REQ = 0x0100
+
+
+def _read_dacl(path: Path) -> bytes | None:
+    """Read a self-relative descriptor with just the DACL and its control flags."""
+    import ctypes
+
+    get_security = ctypes.WinDLL("advapi32").GetFileSecurityW
+    size = ctypes.c_ulong()
+    get_security(str(path), _DACL_SECURITY_INFORMATION, None, 0, ctypes.byref(size))
+    if not size.value:
+        return None
+    data = ctypes.create_string_buffer(size.value)
+    if not get_security(
+        str(path), _DACL_SECURITY_INFORMATION, data, len(data), ctypes.byref(size)
+    ):
+        return None
+    return data.raw[: size.value]
 
 
 def _make_parent(source: Path, destination: Path) -> bool:
@@ -34,66 +48,29 @@ def _make_parent(source: Path, destination: Path) -> bool:
         return False
 
     advapi = ctypes.WinDLL("advapi32")
-    kernel = ctypes.WinDLL("kernel32")
-    descriptor = ctypes.c_void_p()
-    dacl = ctypes.c_void_p()
-    error = advapi.GetNamedSecurityInfoW(
-        str(source),
-        _SE_FILE_OBJECT,
-        _DACL_SECURITY_INFORMATION,
-        None,
-        None,
-        ctypes.byref(dacl),
-        None,
-        ctypes.byref(descriptor),
-    )
-    if error:
+    if not hasattr(advapi, "GetFileSecurityW") or not hasattr(
+        advapi, "SetFileSecurityW"
+    ):
+        return False
+    original = _read_dacl(source)
+    if original is None:
         return False
 
-    try:
-        if not dacl:
-            return False
-        control = ctypes.c_ushort()
-        revision = ctypes.c_ulong()
-        if not advapi.GetSecurityDescriptorControl(
-            descriptor, ctypes.byref(control), ctypes.byref(revision)
-        ):
-            return False
-
-        # Protect the staging parent from additional entries inherited from
-        # %TEMP%. Only the children will be moved into the installation.
-        if control.value & _SE_DACL_AUTO_INHERITED:
-            destination.mkdir()
-            error = advapi.SetNamedSecurityInfoW(
-                str(destination),
-                _SE_FILE_OBJECT,
-                _DACL_SECURITY_INFORMATION | _PROTECTED_DACL_SECURITY_INFORMATION,
-                None,
-                None,
-                dacl,
-                None,
-            )
-            return error == 0
-
-        # SetNamedSecurityInfo enables automatic inheritance. For directories
-        # without that flag, pass the descriptor at creation to preserve it.
-        class SecurityAttributes(ctypes.Structure):
-            _fields_ = [
-                ("length", ctypes.c_ulong),
-                ("descriptor", ctypes.c_void_p),
-                ("inherit_handle", ctypes.c_int),
-            ]
-
-        if not advapi.SetSecurityDescriptorControl(
-            descriptor, _SE_DACL_PROTECTED, _SE_DACL_PROTECTED
-        ):
-            return False
-        attributes = SecurityAttributes(
-            ctypes.sizeof(SecurityAttributes), descriptor, 0
-        )
-        return bool(kernel.CreateDirectoryW(str(destination), ctypes.byref(attributes)))
-    finally:
-        kernel.LocalFree(descriptor)
+    # Use SetFileSecurityW here despite its legacy status. SetNamedSecurityInfo
+    # recalculates inherited entries against the temporary parent. Protecting
+    # the DACL instead can change how CREATOR OWNER propagates to children.
+    # Request auto-inheritance to retain SE_DACL_AUTO_INHERITED when set.
+    descriptor = ctypes.create_string_buffer(original)
+    if not advapi.SetSecurityDescriptorControl(
+        descriptor, _SE_DACL_AUTO_INHERIT_REQ, _SE_DACL_AUTO_INHERIT_REQ
+    ):
+        return False
+    destination.mkdir()
+    if not advapi.SetFileSecurityW(
+        str(destination), _DACL_SECURITY_INFORMATION, descriptor
+    ):
+        return False
+    return _read_dacl(destination) == original
 
 
 @contextmanager
