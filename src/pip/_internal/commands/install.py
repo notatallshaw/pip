@@ -73,6 +73,9 @@ from pip._internal.utils.virtualenv import (
 )
 from pip._internal.wheel_builder import build
 
+if sys.platform == "win32":
+    from pip._internal.operations.install.windows import move_target_item, target_home
+
 logger = getLogger(__name__)
 
 
@@ -585,8 +588,6 @@ class InstallCommand(RequirementCommand):
             isolated_mode=options.isolated_mode,
         )
 
-        target_temp_dir: TempDirectory | None = None
-        target_temp_dir_path: str | None = None
         if options.target_dir:
             options.ignore_installed = True
             options.target_dir = os.path.abspath(options.target_dir)
@@ -599,11 +600,6 @@ class InstallCommand(RequirementCommand):
                 raise CommandError(
                     "Target path exists but is not a directory, will not continue."
                 )
-
-            # Create a target directory for using with the target option
-            target_temp_dir = TempDirectory(kind="target")
-            target_temp_dir_path = target_temp_dir.path
-            self.enter_context(target_temp_dir)
 
         session = self.get_default_session(options)
 
@@ -723,6 +719,18 @@ class InstallCommand(RequirementCommand):
             if options.target_dir or options.prefix_path:
                 warn_script_location = False
 
+            # Prepare the installation layout only once resolution and builds
+            # have succeeded, before the installation import guard is active.
+            home = None
+            copy_items = False
+            if options.target_dir:
+                if sys.platform == "win32":
+                    home, copy_items = self.enter_context(
+                        target_home(options.target_dir)
+                    )
+                else:
+                    home = self.enter_context(TempDirectory(kind="target")).path
+
             # Block late imports so we don't silently pick up a module
             # from a distribution pip is about to install.
             module_names = (*_INTERNAL_EAGER_IMPORTS, *pip._EAGER_IMPORTS)
@@ -735,7 +743,7 @@ class InstallCommand(RequirementCommand):
             installed = install_given_reqs(
                 to_install,
                 root=options.root_path,
-                home=target_temp_dir_path,
+                home=home,
                 prefix=options.prefix_path,
                 warn_script_location=warn_script_location,
                 use_user_site=options.use_user_site,
@@ -745,7 +753,7 @@ class InstallCommand(RequirementCommand):
 
             lib_locations = get_lib_location_guesses(
                 user=options.use_user_site,
-                home=target_temp_dir_path,
+                home=home,
                 root=options.root_path,
                 prefix=options.prefix_path,
                 isolated=options.isolated_mode,
@@ -757,7 +765,14 @@ class InstallCommand(RequirementCommand):
                     conflicts,
                     resolver_variant=self.determine_resolver_variant(options),
                 )
-            if summary := installed_packages_summary(installed, env):
+            # Read versions while the metadata is still in the staging area.
+            summary = installed_packages_summary(installed, env)
+            if options.target_dir:
+                assert home is not None
+                self._handle_target_dir(
+                    options.target_dir, home, options.upgrade, copy_items=copy_items
+                )
+            if summary:
                 write_output(summary)
         except OSError as error:
             show_traceback = self.verbosity >= 1
@@ -771,19 +786,13 @@ class InstallCommand(RequirementCommand):
 
             return ERROR
 
-        if options.target_dir:
-            assert target_temp_dir
-            self._handle_target_dir(
-                options.target_dir, target_temp_dir, options.upgrade
-            )
-
         if options.root_user_action == "warn":
             warn_if_run_as_root()
 
         return SUCCESS
 
     def _handle_target_dir(
-        self, target_dir: str, target_temp_dir: TempDirectory, upgrade: bool
+        self, target_dir: str, home: str, upgrade: bool, *, copy_items: bool = False
     ) -> None:
         ensure_dir(target_dir)
 
@@ -791,7 +800,7 @@ class InstallCommand(RequirementCommand):
 
         # Checking both purelib and platlib directories for installed
         # packages to be moved to target directory
-        scheme = get_scheme("", home=target_temp_dir.path)
+        scheme = get_scheme("", home=home)
         purelib_dir = scheme.purelib
         platlib_dir = scheme.platlib
         data_dir = scheme.data
@@ -814,7 +823,8 @@ class InstallCommand(RequirementCommand):
                 target_item_dir = os.path.join(target_dir, item)
 
                 # Keep dangling links subject to the same replacement policy.
-                if os.path.lexists(target_item_dir):
+                exists = os.path.lexists(target_item_dir)
+                if exists:
                     if not upgrade:
                         logger.warning(
                             "Target directory %s already exists. Specify "
@@ -833,12 +843,20 @@ class InstallCommand(RequirementCommand):
                         )
                         continue
 
+                source = os.path.join(lib_dir, item)
+                if sys.platform == "win32":
+                    move_target_item(
+                        source, target_item_dir, replace=exists, copy=copy_items
+                    )
+                    continue
+
+                if exists:
                     if os.path.isdir(target_item_dir):
                         shutil.rmtree(target_item_dir)
                     else:
                         os.remove(target_item_dir)
 
-                shutil.move(os.path.join(lib_dir, item), target_item_dir)
+                shutil.move(source, target_item_dir)
 
     def _determine_conflicts(
         self, to_install: list[InstallRequirement]

@@ -3375,4 +3375,6 @@ def test_blocked_target_move_reports_failure(
 
     assert result.returncode == ERROR
     assert "Blocked import of 'wave'" in result.stderr
+    assert "Successfully installed" not in result.stdout
     assert (target / "unrelated.txt").read_text() == "keep me\n"
+    assert not list(target.glob(".pip-*"))

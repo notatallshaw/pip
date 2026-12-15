@@ -1,0 +1,2 @@
+On Windows, make files and directories installed with ``--target`` inherit
+permissions from the destination instead of the temporary installation directory.
