@@ -69,6 +69,30 @@ vulnerability and can be reported as a normal bug on the
 for improving the security of these processes can be reported
 as feature requests.
 
+## Requirements files and lock files
+
+A [requirements file](https://pip.pypa.io/en/stable/reference/requirements-file-format/)
+such as `requirements.txt` can tell pip which packages to install
+and which package index to use. It can also include other
+requirements files.
+
+To share the exact set of packages and versions for an
+environment, use the standard
+[`pylock.toml`](https://packaging.python.org/en/latest/specifications/pylock-toml/)
+lock file format.
+
+A malicious or compromised requirements file or lock file is not
+a pip vulnerability. Only use these files from sources you trust.
+
+## Vulnerabilities in Python
+
+If a vulnerability in Python affects pip, update Python to a
+version that includes the fix.
+
+Pip supports [older patch versions of CPython](https://pip.pypa.io/en/stable/installation/#compatibility)
+on a best-effort basis and cannot guarantee a workaround for
+every vulnerability in those versions.
+
 ## Vendored libraries
 
 Pip ships its own copies of its dependencies in `pip/_vendor`. A
