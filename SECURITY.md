@@ -45,6 +45,17 @@ requires Python 3.11+; use `-I` on older Python). This avoids
 prepending the scripts directory or current directory to the import
 path. Only install wheels from sources you trust.
 
+It is unsafe to use an untrusted
+[requirements file](https://pip.pypa.io/en/stable/reference/requirements-file-format/)
+with pip. Even if you recognize every package name in
+`requirements.txt`, the file can tell pip to download those
+packages from an index controlled by an attacker.
+
+To share the exact set of packages and versions for an
+environment, use the standard
+[`pylock.toml`](https://packaging.python.org/en/latest/specifications/pylock-toml/)
+lock file format. Only use lock files from sources you trust.
+
 ## What is not a pip vulnerability
 
 Due to the design of the Python packaging ecosystem, pip has no way
@@ -59,6 +70,9 @@ following are not pip vulnerabilities:
   its code can run whenever Python runs in that environment.
   Report malicious packages on PyPI through its
   [malware reporting process](https://pypi.org/security/).
+- A malicious or compromised requirements file or lock file.
+  Either can tell pip to build a package that runs arbitrary code
+  on your machine.
 - An attacker who already controls the machine pip runs on. Anyone
   who can change pip's command line, environment variables,
   configuration, or cache can already make pip install anything.
@@ -68,21 +82,6 @@ vulnerability and can be reported as a normal bug on the
 [issue tracker](https://github.com/pypa/pip/issues). Any ideas
 for improving the security of these processes can be reported
 as feature requests.
-
-## Requirements files and lock files
-
-A [requirements file](https://pip.pypa.io/en/stable/reference/requirements-file-format/)
-such as `requirements.txt` can tell pip which packages to install
-and which package index to use. It can also include other
-requirements files.
-
-To share the exact set of packages and versions for an
-environment, use the standard
-[`pylock.toml`](https://packaging.python.org/en/latest/specifications/pylock-toml/)
-lock file format.
-
-A malicious or compromised requirements file or lock file is not
-a pip vulnerability. Only use these files from sources you trust.
 
 ## Vulnerabilities in Python
 
