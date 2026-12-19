@@ -12,10 +12,10 @@ attacks against package downloads.
 
 ## Using a specific certificate store
 
-The `--cert` option (and the corresponding `PIP_CERT` environment variable)
-allow users to specify a different certificate store/bundle for pip to use. It
-is also possible to use `REQUESTS_CA_BUNDLE` or `CURL_CA_BUNDLE` environment
-variables.
+Use `--cert` or `PIP_CERT` to replace the default roots with a PEM bundle or
+an OpenSSL hashed certificate directory. pip's certificate setting takes
+precedence over `REQUESTS_CA_BUNDLE` and `CURL_CA_BUNDLE`. Include every CA
+you need for your package indexes and HTTPS proxy.
 
 If you need a specific certificate bundle, you can download the
 [Mozilla CA bundle provided by the curl project](https://curl.se/docs/caextract.html).
@@ -31,16 +31,37 @@ Versions of pip prior to v24.2 did not use system certificates by default.
 To use system certificates with pip v22.2 or later, you must opt-in using the `--use-feature=truststore` CLI flag.
 ```
 
-By default
-system certificates are used in addition to certifi to verify HTTPS connections.
-This functionality is provided through the {pypi}`truststore` package.
+pip uses your system's trusted certificates through {pypi}`truststore`.
+Update your system certificates if a server you trust no longer verifies.
+
+```{versionchanged} 27.0
+pip no longer trusts the bundled {pypi}`certifi` certificates alongside
+system certificates by default. To restore the previous behavior, use
+`--use-deprecated=mixed-certs`.
+```
+
+On platforms where truststore uses OpenSSL, some minimal environments
+have no system CA certificates. If neither truststore nor Python's TLS
+runtime can find any, pip warns and uses its bundled certifi certificates.
+This can restore trust in a CA removed from your system. Check that the
+system CA store is installed and readable, or supply a bundle with `--cert`.
+
+pip keeps system verification if a default CA file exists, even if it is
+empty, or the default directory contains a possible OpenSSL hash entry.
+If pip encounters an error inspecting these paths, it warns and keeps
+system verification. Some inaccessible locations can appear to be missing.
+
+Supplying a CA file or directory, or setting `SSL_CERT_FILE` or
+`SSL_CERT_DIR`, disables automatic fallback. A failed certificate check
+never triggers a retry with certifi.
+
+If truststore is unavailable and you haven't configured any CA paths, pip
+warns and uses certifi. To opt out of system certificates, pass
+`--use-deprecated=legacy-certs`. Choose only one of the two certificate modes.
 
 If you encounter a TLS/SSL error when using the `truststore` feature you should
 open an issue on the [truststore GitHub issue tracker] instead of pip's issue
 tracker. The maintainers of truststore will help diagnose and fix the issue.
-
-To opt-out of using system certificates you can pass the `--use-deprecated=legacy-certs`
-flag to pip.
 
 [truststore github issue tracker]:
   https://github.com/sethmlarson/truststore/issues
