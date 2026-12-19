@@ -12,6 +12,7 @@ import contextlib
 import logging
 import os
 import platform
+import re
 import sys
 from collections.abc import Iterator
 from functools import lru_cache
@@ -36,40 +37,78 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def _system_store_is_empty(ctx: SSLContext) -> bool:
-    """Only fall back when we can establish that OpenSSL has no roots."""
+def _has_openssl_ca_source(cafile: str, capath: str) -> bool:
+    """Check the original paths because Python filters out inaccessible locations."""
+    # A default file can be empty because all roots were removed.
+    if cafile:
+        try:
+            os.stat(cafile)
+        except FileNotFoundError:
+            pass
+        else:
+            return True
+
+    if not capath:
+        return False
+
+    try:
+        names = os.listdir(capath)
+    except FileNotFoundError:
+        return False
+
+    # Directory lookups are lazy. OpenSSL 3.0 also scans for hash entries
+    # with nonzero suffixes, even if the sequence has no hash.0.
+    # https://github.com/openssl/openssl/blob/openssl-3.0.13/providers/implementations/storemgmt/file_store.c#L575-L634
+    return any(re.fullmatch(r"[0-9a-fA-F]{8}\.r?[0-9]+", name) for name in names)
+
+
+def _load_system_roots(ctx: SSLContext, proxy: SSLContext | None) -> bool:
+    """Try truststore and then the runtime's own certificate loader."""
+    import ssl
+
+    # A memory BIO triggers truststore's search without contacting a server.
+    # https://github.com/sethmlarson/truststore/blob/v0.10.5/src/truststore/_api.py#L173
+    probe = ctx.wrap_bio(ssl.MemoryBIO(), ssl.MemoryBIO(), server_hostname="localhost")
+    if probe.context.cert_store_stats()["x509"]:
+        return True
+
+    # GraalPy can load roots without CA paths. PyPy can report a missing
+    # default file here, after we have ruled out a usable CA directory.
+    with contextlib.suppress(FileNotFoundError):
+        ctx.load_default_certs()
+    if not probe.context.cert_store_stats()["x509"]:
+        return False
+
+    if proxy is not None:
+        proxy.load_default_certs()
+    return True
+
+
+def _system_store_is_empty(ctx: SSLContext, proxy: SSLContext | None) -> bool:
+    """Only add bundled roots if we find no system certificates."""
     import ssl
 
     if platform.system() in ("Windows", "Darwin"):
         # These backends verify against native stores outside OpenSSL.
         return False
 
-    paths = ssl.get_default_verify_paths()
     try:
-        if paths.cafile and os.path.getsize(paths.cafile):
+        paths = ssl.get_default_verify_paths()
+        if paths.cafile or _has_openssl_ca_source(
+            paths.openssl_cafile, paths.openssl_capath
+        ):
             return False
 
-        names = os.listdir(paths.capath) if paths.capath else []
-    except OSError:
-        # Keep the existing trust policy if we cannot inspect the store.
+        return not _load_system_roots(ctx, proxy)
+    except NotImplementedError:
         return False
-
-    # OpenSSL loads directory certificates on demand. Each lookup starts
-    # at hash.0, so even a possible first entry rules out fallback.
-    # https://docs.openssl.org/3.5/man3/X509_LOOKUP_hash_dir/#hashed-directory-method
-    if any(name.endswith(".0") for name in names):
-        return False
-
-    # Wrapping a memory BIO lets truststore search alternate bundles
-    # without connecting to a server.
-    # https://github.com/sethmlarson/truststore/blob/v0.10.5/src/truststore/_api.py#L173
-    # https://github.com/sethmlarson/truststore/blob/v0.10.5/src/truststore/_openssl.py#L36-L46
-    try:
-        probe = ctx.wrap_bio(
-            ssl.MemoryBIO(), ssl.MemoryBIO(), server_hostname="localhost"
+    except OSError as error:
+        logger.warning(
+            "Could not inspect the system CA store (%s). "
+            "Keeping system certificates only. Check access to the store "
+            "or supply a bundle with --cert.",
+            error,
         )
-        return probe.context.cert_store_stats()["x509"] == 0
-    except (OSError, NotImplementedError):
         return False
 
 
@@ -102,18 +141,20 @@ def _create_ssl_contexts(
         return None, None
 
     context = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    if not mixed and not explicit_paths and _system_store_is_empty(context):
-        logger.warning(
-            "No system CA certificates found. Falling back to certifi. "
-            "Install your system's CA certificates or supply a bundle with --cert."
-        )
-        mixed = True
 
     # urllib3 loads the client identity into the destination context.
     # https://github.com/urllib3/urllib3/blob/2.8.0/src/urllib3/util/ssl_.py#L429-L433
     proxy = None
     if client_cert:
         proxy = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+
+    if not mixed and not explicit_paths and _system_store_is_empty(context, proxy):
+        logger.warning(
+            "Could not load system CA certificates. Falling back to certifi, "
+            "which may include CAs removed from your system. Check that your "
+            "CA store is installed and readable, or supply a bundle with --cert."
+        )
+        mixed = True
 
     if mixed:
         context.load_verify_locations(certifi.where())

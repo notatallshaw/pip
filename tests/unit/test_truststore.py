@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+import os
+import re
 import ssl
 import sys
 from collections.abc import Callable, Iterator
@@ -13,7 +15,7 @@ import pytest
 from pip._vendor import certifi
 from pip._vendor.requests import adapters
 
-from pip._internal.cli.index_command import SessionCommandMixin
+from pip._internal.cli.index_command import SessionCommandMixin, _load_system_roots
 from pip._internal.commands import create_command
 from pip._internal.exceptions import (
     CommandError,
@@ -66,6 +68,17 @@ def bundled_server(
     with make_mock_server(ssl_context=context) as server, server_running(server):
         server.mock.return_value = text_html_response("OK")
         yield f"https://localhost:{server.port}/"
+
+
+@pytest.fixture
+def other_ca() -> bytes:
+    # As in cert_factory, defer importing cryptography until the test runs.
+    from tests.lib.certs import make_tls_cert, serialize_cert
+
+    # Distinct subjects prevent OpenSSL from selecting the first of two
+    # localhost issuers and masking an unintended fallback.
+    cert, _ = make_tls_cert("other")
+    return serialize_cert(cert)
 
 
 @pytest.mark.parametrize("cached", [False, True])
@@ -185,7 +198,7 @@ def test_https_proxy_uses_selected_roots_for_http(bundled_server: str) -> None:
 
 
 @pytest.fixture
-def empty_store(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def empty_store(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     if sys.platform in ("win32", "darwin"):
         pytest.skip("Truststore uses the native certificate store")
 
@@ -194,24 +207,104 @@ def empty_store(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     paths = ssl.get_default_verify_paths()
     monkeypatch.delenv(paths.openssl_cafile_env, raising=False)
     monkeypatch.delenv(paths.openssl_capath_env, raising=False)
-    empty = paths._replace(cafile="", capath=str(tmp_path))
+    root = tmp_path / "store"
+    (root / "files").mkdir(parents=True)
+    (root / "certs").mkdir()
+    empty = paths._replace(
+        cafile="",
+        capath=str(root / "certs"),
+        openssl_cafile=str(root / "files" / "cert.pem"),
+        openssl_capath=str(root / "certs"),
+    )
+
+    # Isolate both Python's path discovery and the TLS library's independent
+    # default loader from certificates installed on the test machine.
     monkeypatch.setattr(ssl, "get_default_verify_paths", lambda: empty)
-    monkeypatch.setattr(_openssl, "_CA_FILE_CANDIDATES", [])
+    monkeypatch.setattr(_openssl, "_CA_FILE_CANDIDATES", [str(root / "alternate.pem")])
+    monkeypatch.setattr(ssl.SSLContext, "set_default_verify_paths", lambda ctx: None)
+    return root
 
 
 def test_empty_store_uses_certifi(
-    empty_store: None,
+    empty_store: Path,
     bundled_server: str,
     caplog: pytest.LogCaptureFixture,
-    tmp_path: Path,
 ) -> None:
-    (tmp_path / "README").touch()
+    (empty_store / "certs" / "README").touch()
 
     with caplog.at_level(logging.WARNING), build_session() as session:
         response = session.get(bundled_server)
 
     assert response.status_code == 200
-    assert "certifi" in caplog.text
+    assert re.search(r"\bcertifi\b", caplog.text)
+
+
+@pytest.mark.parametrize("location", ["files", "certs"])
+def test_inaccessible_default_prevents_fallback(
+    empty_store: Path,
+    bundled_server: str,
+    location: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    private = empty_store / location
+    private.chmod(0)
+    try:
+        if os.access(private, os.X_OK):
+            pytest.skip("This user can still search the directory")
+
+        session = build_session()
+    finally:
+        # Truststore checks the directory again during the handshake. Allow
+        # that lookup so a second permission error cannot mask a fallback.
+        private.chmod(0o700)
+
+    with session, pytest.raises(SSLVerificationError):
+        session.get(bundled_server)
+
+    assert any(
+        record.levelno == logging.WARNING and str(private) in record.getMessage()
+        for record in caplog.records
+    )
+
+
+def test_empty_default_file_prevents_fallback(
+    empty_store: Path, bundled_server: str
+) -> None:
+    (empty_store / "files" / "cert.pem").touch()
+
+    with build_session() as session, pytest.raises(SSLVerificationError):
+        session.get(bundled_server)
+
+
+def test_runtime_roots_do_not_extend_a_loaded_store(
+    bundled_server: str, other_ca: bytes, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SSL_CERT_FILE", certifi.where())
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.load_verify_locations(cadata=other_ca.decode("ascii"))
+
+    assert _load_system_roots(ctx, None)
+
+    with PipSession(ssl_context=ctx) as session, pytest.raises(SSLVerificationError):
+        session.get(bundled_server)
+
+
+def test_runtime_roots_reach_destination_and_proxy(
+    bundled_server: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A bare context starts without roots. Only the runtime's default
+    # loader can pick up the test CA from the environment.
+    monkeypatch.setenv("SSL_CERT_FILE", certifi.where())
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    proxy = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+
+    assert _load_system_roots(ctx, proxy)
+
+    with PipSession(ssl_context=ctx, proxy_verify=proxy) as session:
+        assert session.get(bundled_server).status_code == 200
+        response = session.get("http://example.org/", proxies={"http": bundled_server})
+
+    assert response.status_code == 200
 
 
 @pytest.mark.parametrize(
@@ -219,7 +312,7 @@ def test_empty_store_uses_certifi(
 )
 @pytest.mark.parametrize("directory", [False, True], ids=["file", "directory"])
 def test_empty_custom_ca_never_falls_back(
-    empty_store: None,
+    empty_store: Path,
     bundled_server: str,
     caplog: pytest.LogCaptureFixture,
     monkeypatch: pytest.MonkeyPatch,
@@ -242,40 +335,30 @@ def test_empty_custom_ca_never_falls_back(
     with build_session(*args) as session, pytest.raises(SSLVerificationError):
         session.get(bundled_server)
 
-    assert "certifi" not in caplog.text
+    assert not re.search(r"\bcertifi\b", caplog.text)
 
 
 def test_truststore_finds_alternate_bundle(
-    empty_store: None,
-    bundled_server: str,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+    empty_store: Path, bundled_server: str, other_ca: bytes
 ) -> None:
-    from pip._vendor.truststore import _openssl
+    bundle = empty_store / "alternate.pem"
+    bundle.write_bytes(other_ca)
 
-    from tests.lib.certs import make_tls_cert, serialize_cert
-
-    # A second localhost certificate could mask an unintended fallback
-    # because OpenSSL may select the first issuer with the same name.
-    other, _ = make_tls_cert("other")
-    bundle = tmp_path / "system.pem"
-    bundle.write_bytes(serialize_cert(other))
-
-    monkeypatch.setattr(_openssl, "_CA_FILE_CANDIDATES", [str(bundle)])
     with build_session() as session, pytest.raises(SSLVerificationError):
         session.get(bundled_server)
 
-    monkeypatch.setattr(_openssl, "_CA_FILE_CANDIDATES", [certifi.where()])
+    bundle.write_bytes(Path(certifi.where()).read_bytes())
     with build_session() as session:
         assert session.get(bundled_server).status_code == 200
 
 
+@pytest.mark.parametrize(
+    "entry", ["0123abcd.0", "0123ABCD.1", "0123abcd.10", "0123abcd.r0"]
+)
 def test_hashed_directory_prevents_fallback(
-    empty_store: None, bundled_server: str, tmp_path: Path
+    empty_store: Path, bundled_server: str, entry: str
 ) -> None:
-    # OpenSSL looks for the subject hash on demand, so a count of loaded
-    # certificates can be zero even with a populated directory.
-    (tmp_path / "0123abcd.0").touch()
+    (empty_store / "certs" / entry).touch()
 
     with build_session() as session, pytest.raises(SSLVerificationError):
         session.get(bundled_server)
@@ -284,7 +367,7 @@ def test_hashed_directory_prevents_fallback(
 @pytest.mark.parametrize("source", ["SSL_CERT_DIR", "SSL_CERT_FILE"])
 def test_explicit_openssl_paths_prevent_fallback(
     source: str,
-    empty_store: None,
+    empty_store: Path,
     bundled_server: str,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

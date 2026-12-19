@@ -40,12 +40,20 @@ system certificates by default. To restore the previous behavior, use
 `--use-deprecated=mixed-certs`.
 ```
 
-Some minimal Linux images have no CA certificates. If pip detects an empty
-OpenSSL store, it warns and uses certifi. Install your distribution's
-`ca-certificates` package to use system certificates. pip skips this check
-when you supply a CA file or directory, even if it is empty. Setting
-`SSL_CERT_FILE` or `SSL_CERT_DIR` also disables the empty-store check.
-A failed certificate check never triggers a retry with certifi.
+On platforms where truststore uses OpenSSL, some minimal environments
+have no system CA certificates. If neither truststore nor Python's TLS
+runtime can find any, pip warns and uses its bundled certifi certificates.
+This can restore trust in a CA removed from your system. Check that the
+system CA store is installed and readable, or supply a bundle with `--cert`.
+
+pip keeps system verification if a default CA file exists, even if it is
+empty, or the default directory contains a possible OpenSSL hash entry.
+If pip encounters an error inspecting these paths, it warns and keeps
+system verification. Some inaccessible locations can appear to be missing.
+
+Supplying a CA file or directory, or setting `SSL_CERT_FILE` or
+`SSL_CERT_DIR`, disables automatic fallback. A failed certificate check
+never triggers a retry with certifi.
 
 If truststore is unavailable and you haven't configured any CA paths, pip
 warns and uses certifi. To opt out of system certificates, pass

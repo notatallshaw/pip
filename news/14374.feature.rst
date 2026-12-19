@@ -1,5 +1,5 @@
 Use system certificates by default for HTTPS connections.
 
-If pip detects an empty OpenSSL certificate store, it warns and falls back to
-certifi. Use ``--use-deprecated=mixed-certs`` to keep trusting both system and
-certifi certificates.
+If pip finds no system roots on an OpenSSL backend, it warns and falls back
+to certifi. Use ``--use-deprecated=mixed-certs`` to keep trusting both system
+and certifi certificates.
