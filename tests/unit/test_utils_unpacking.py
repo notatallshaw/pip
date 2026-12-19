@@ -243,6 +243,79 @@ class TestUnpackArchives:
         assert "is outside the destination" in str(e.value)
 
     @pytest.mark.parametrize(
+        "name, link_type",
+        [
+            ("link", tarfile.SYMTYPE),
+            # A nested hard link still resolves from the archive root.
+            ("dir/link", tarfile.LNKTYPE),
+        ],
+    )
+    @pytest.mark.skipif(
+        not hasattr(tarfile, "data_filter"),
+        reason="tarfile filters are unavailable",
+    )
+    def test_unpack_tar_rejects_link_outside_on_affected_python(
+        self, name: str, link_type: bytes
+    ) -> None:
+        outside = Path(self.tempdir) / "outside.txt"
+        outside.write_bytes(b"original")
+
+        archive = os.path.join(self.tempdir, "link.tar")
+        with tarfile.open(archive, "w") as tar:
+            link = tarfile.TarInfo(f"pkg/{name}")
+            link.type = link_type
+            link.linkname = "../outside.txt"
+            tar.addfile(link)
+
+        destination = os.path.join(self.tempdir, "destination")
+        with (
+            patch.object(sys, "version_info", (3, 10, 12)),
+            pytest.raises(InstallationError),
+        ):
+            untar_file(archive, destination)
+
+        assert not os.path.lexists(os.path.join(destination, name))
+        assert outside.read_bytes() == b"original"
+
+    @pytest.mark.parametrize("name", ["dir/link", "/dir/link"])
+    @pytest.mark.skipif(
+        not hasattr(tarfile, "data_filter"),
+        reason="tarfile filters are unavailable",
+    )
+    def test_unpack_tar_accepts_valid_symlink_on_affected_python(
+        self, monkeypatch: MonkeyPatch, name: str
+    ) -> None:
+        data_filter = tarfile.data_filter
+
+        # Simulate the old filter rejecting a valid relative symlink.
+        def reject_symlink(member: tarfile.TarInfo, path: str) -> tarfile.TarInfo:
+            if member.issym():
+                raise tarfile.LinkOutsideDestinationError(member, path)
+
+            return data_filter(member, path)
+
+        monkeypatch.setattr(tarfile, "data_filter", reject_symlink)
+
+        archive = os.path.join(self.tempdir, "valid-link.tar")
+        with tarfile.open(archive, "w") as tar:
+            content = b"content"
+            target = tarfile.TarInfo("target")
+            target.size = len(content)
+            tar.addfile(target, io.BytesIO(content))
+
+            link = tarfile.TarInfo(name)
+            link.type = tarfile.SYMTYPE
+            link.linkname = "../target"
+            tar.addfile(link)
+
+        destination = os.path.join(self.tempdir, "destination")
+        with patch.object(sys, "version_info", (3, 11, 4)):
+            untar_file(archive, destination)
+
+        with open(os.path.join(destination, "dir", "link"), "rb") as file:
+            assert file.read() == b"content"
+
+    @pytest.mark.parametrize(
         "input_prefix, unpack_prefix",
         [
             ("", ""),
