@@ -1,0 +1,3 @@
+Reject tar archive links that escape the extraction directory.
+On CPython 3.10.12 and 3.11.4, this can also reject valid relative symlinks.
+Upgrade to a later Python patch release if this affects you.

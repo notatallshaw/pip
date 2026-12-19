@@ -243,6 +243,41 @@ class TestUnpackArchives:
         assert "is outside the destination" in str(e.value)
 
     @pytest.mark.parametrize(
+        "name, link_type",
+        [
+            ("link", tarfile.SYMTYPE),
+            # A nested hard link still resolves from the archive root.
+            ("dir/link", tarfile.LNKTYPE),
+        ],
+    )
+    @pytest.mark.skipif(
+        not hasattr(tarfile, "data_filter"),
+        reason="tarfile filters are unavailable",
+    )
+    def test_unpack_tar_rejects_link_outside_on_affected_python(
+        self, name: str, link_type: bytes
+    ) -> None:
+        outside = Path(self.tempdir) / "outside.txt"
+        outside.write_bytes(b"original")
+
+        archive = os.path.join(self.tempdir, "link.tar")
+        with tarfile.open(archive, "w") as tar:
+            link = tarfile.TarInfo(f"pkg/{name}")
+            link.type = link_type
+            link.linkname = "../outside.txt"
+            tar.addfile(link)
+
+        destination = os.path.join(self.tempdir, "destination")
+        with (
+            patch.object(sys, "version_info", (3, 10, 12)),
+            pytest.raises(InstallationError),
+        ):
+            untar_file(archive, destination)
+
+        assert not os.path.lexists(os.path.join(destination, name))
+        assert outside.read_bytes() == b"original"
+
+    @pytest.mark.parametrize(
         "input_prefix, unpack_prefix",
         [
             ("", ""),
