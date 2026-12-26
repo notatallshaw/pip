@@ -932,19 +932,16 @@ def test_vcs_url_urlquote_normalization(script: PipTestEnvironment) -> None:
 def test_basic_install_from_local_directory(
     script: PipTestEnvironment, data: TestData, resolver: str
 ) -> None:
-    """
-    Test installing from a local directory.
-    """
     args = ["install", "--no-build-isolation"]
     if resolver:
+        # The suite may already have selected nab through the environment.
+        script.environ.pop("PIP_USE_FEATURE", None)
         args.append(resolver)
-    to_install = data.packages.joinpath("FSPkg")
-    args.append(os.fspath(to_install))
-    result = script.pip(*args)
-    fspkg_folder = script.site_packages / "fspkg"
-    dist_info_folder = script.site_packages / "fspkg-0.1.dev0.dist-info"
-    result.did_create(fspkg_folder)
-    result.did_create(dist_info_folder)
+
+    result = script.pip(*args, data.packages / "FSPkg")
+
+    result.did_create(script.site_packages / "fspkg")
+    result.did_create(script.site_packages / "fspkg-0.1.dev0.dist-info")
 
 
 @pytest.mark.parametrize(
