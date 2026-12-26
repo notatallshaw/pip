@@ -6,6 +6,7 @@ import os
 import pathlib
 import sys
 import sysconfig
+from typing import TYPE_CHECKING
 
 from pip._internal.models.scheme import SCHEME_KEYS, Scheme
 from pip._internal.utils.compat import WINDOWS
@@ -64,6 +65,12 @@ if not _USE_SYSCONFIG:
     # a pip reinstall.
     from . import _distutils
 
+    # On Python 3.12+ mypy uses types-setuptools, which omits the scheme table.
+    if TYPE_CHECKING and sys.version_info >= (3, 12):
+        INSTALL_SCHEMES: dict[str, dict[str, str]]
+    else:
+        from distutils.command.install import INSTALL_SCHEMES
+
 # Be noisy about incompatibilities if this platforms "should" be using
 # sysconfig, but is explicitly opting out and using distutils instead.
 if _USE_SYSCONFIG:
@@ -77,8 +84,6 @@ def _looks_like_bpo_44860() -> bool:
 
     See <https://bugs.python.org/issue44860>.
     """
-    from distutils.command.install import INSTALL_SCHEMES
-
     try:
         unix_user_platlib = INSTALL_SCHEMES["unix_user"]["platlib"]
     except KeyError:
@@ -102,8 +107,6 @@ def _looks_like_red_hat_lib() -> bool:
 
     This is the only way I can see to tell a Red Hat-patched Python.
     """
-    from distutils.command.install import INSTALL_SCHEMES
-
     return all(
         k in INSTALL_SCHEMES
         and _looks_like_red_hat_patched_platlib_purelib(INSTALL_SCHEMES[k])
@@ -114,8 +117,6 @@ def _looks_like_red_hat_lib() -> bool:
 @functools.cache
 def _looks_like_debian_scheme() -> bool:
     """Debian adds two additional schemes."""
-    from distutils.command.install import INSTALL_SCHEMES
-
     return "deb_system" in INSTALL_SCHEMES and "unix_local" in INSTALL_SCHEMES
 
 

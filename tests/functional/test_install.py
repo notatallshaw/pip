@@ -513,6 +513,32 @@ def test_install_with_distutils_scheme(
     script.assert_installed(example="1.0")
 
 
+@pytest.mark.skipif(
+    sys.version_info >= (3, 12), reason="requires the standard library distutils"
+)
+# Enabling the user site makes pip choose an install location while it can
+# still import third-party commands.
+@pytest.mark.usefixtures("enable_user_site")
+def test_install_with_alternate_distutils_command(
+    script: PipTestEnvironment, virtualenv: VirtualEnvironment
+) -> None:
+    virtualenv.sitecustomize = "import sysconfig\nsysconfig._PIP_USE_SYSCONFIG = False"
+
+    # Load the standard commands under a second name. They implement the same
+    # interface without sharing the original command classes.
+    commands = script.site_packages_path / "other_commands"
+    commands.mkdir()
+    (commands / "__init__.py").write_text("from distutils.command import __path__\n")
+    script.temporary_file(
+        "setup.cfg", "[global]\ncommand_packages = other_commands, distutils.command\n"
+    )
+    wheel = make_wheel("example", "1.0").save_to_dir(script.scratch_path)
+
+    script.pip_install_local(wheel)
+
+    script.assert_installed(example="1.0")
+
+
 def test_debug_install_preloads_python_lexer(
     script: PipTestEnvironment, pip_src: Path
 ) -> None:
