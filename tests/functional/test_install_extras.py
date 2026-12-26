@@ -117,23 +117,24 @@ def test_nonexistent_extra_warns_user_with_wheel(
     assert "simplewheel 2.0 does not provide the extra 'nonexistent'" in result.stderr
 
 
-def test_nonexistent_options_listed_in_order(
-    script: PipTestEnvironment, data: TestData
-) -> None:
-    """
-    Warn the user for each extra that doesn't exist.
-    """
-    result = script.pip(
-        "install",
-        "--no-index",
-        "--find-links=" + data.find_links,
-        "simplewheel[nonexistent, nope]",
-        expect_stderr=True,
+def test_nonexistent_options_listed_in_order(script: PipTestEnvironment) -> None:
+    """Warn only for missing extras and install dependencies of supported ones."""
+    create_basic_wheel_for_package(
+        script, "simplewheel", "2.0", extras={"feature": ["child"]}
     )
+    create_basic_wheel_for_package(script, "child", "1")
+
+    result = script.pip_install_local(
+        "simplewheel[nope, feature, nonexistent]",
+        find_links=script.scratch_path,
+        allow_stderr_warning=True,
+    )
+
     matches = re.findall(
         "WARNING: simplewheel 2.0 does not provide the extra '([a-z]*)'", result.stderr
     )
     assert matches == ["nonexistent", "nope"]
+    script.assert_installed(simplewheel="2.0", child="1")
 
 
 def test_install_fails_if_extra_at_end(

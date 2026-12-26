@@ -234,11 +234,11 @@ class _InstallRequirementBackedCandidate(Candidate):
                 str(self._version),
                 str(dist.version),
             )
-        # check dependencies are valid
-        # TODO performance: this means we iterate the dependencies at least twice,
-        # we may want to cache parsed Requires-Dist
+
+        # Both backends parse all requirements even without requested extras.
+        # Passing every extra can repeat marker evaluation for each one.
         try:
-            list(dist.iter_dependencies(list(dist.iter_provided_extras())))
+            list(dist.iter_dependencies())
         except InvalidRequirement as e:
             raise MetadataInvalid(self._ireq, str(e))
 
@@ -336,6 +336,11 @@ class LinkCandidate(_InstallRequirementBackedCandidate):
             name=name,
             version=version,
         )
+
+        # Reports and dry runs can reuse the wheel we just validated. A
+        # metadata-only request already carries its separate distribution.
+        if ireq.is_wheel and not ireq.needs_more_preparation:
+            ireq.set_dist(self.dist)
 
     def _prepare_distribution(self) -> BaseDistribution:
         preparer = self._factory.preparer
@@ -537,8 +542,7 @@ class ExtrasCandidate(Candidate):
         # The user may have specified extras that the candidate doesn't
         # support. We ignore any unsupported extras here.
         valid_extras = self.extras.intersection(self.base.dist.iter_provided_extras())
-        invalid_extras = self.extras.difference(self.base.dist.iter_provided_extras())
-        for extra in sorted(invalid_extras):
+        for extra in sorted(self.extras - valid_extras):
             logger.warning(
                 "%s %s does not provide the extra '%s'",
                 self.base.name,

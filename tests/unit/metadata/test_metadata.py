@@ -15,6 +15,7 @@ from pip._internal.metadata import (
     get_wheel_distribution,
 )
 from pip._internal.metadata.base import FilesystemWheel
+from pip._internal.metadata.importlib import Distribution
 from pip._internal.models.direct_url import DIRECT_URL_METADATA_NAME
 
 from tests.lib.wheel import make_wheel
@@ -49,6 +50,51 @@ def test_dist_get_direct_url_invalid_json(
             "Error parsing direct_url.json for whatever:",
         )
     )
+
+
+def test_identity_uses_parsed_metadata_without_a_dist_info_name(tmp_path: Path) -> None:
+    path = tmp_path / "METADATA"
+    path.write_text("Name: Sample_Project\nVersion: 1.0\n")
+    dist = Distribution.from_directory(str(tmp_path))
+
+    assert dist.metadata["Name"] == "Sample_Project"
+    path.unlink()
+
+    assert dist.raw_name == "Sample_Project"
+    assert str(dist.version) == "1.0"
+
+
+def test_version_does_not_read_egg_dependencies(tmp_path: Path) -> None:
+    path = tmp_path / "demo.egg-info"
+    path.mkdir()
+    path.joinpath("PKG-INFO").write_text("Name: demo\nVersion: 1.0\n")
+    path.joinpath("requires.txt").write_bytes(b"\xff")
+
+    dist = Distribution.from_directory(str(path))
+
+    assert str(dist.version) == "1.0"
+
+
+def test_directory_version_takes_precedence(tmp_path: Path) -> None:
+    path = tmp_path / "demo-1.dist-info"
+    path.mkdir()
+    path.joinpath("METADATA").write_text("Name: demo\nVersion: 2\n")
+
+    dist = Distribution.from_directory(str(path))
+
+    assert dist.raw_version == "2"
+    assert str(dist.version) == "1"
+
+
+@pytest.mark.parametrize("header,expected", [("", "demo"), ("Name: \n", "")])
+def test_raw_name_fallback(tmp_path: Path, header: str, expected: str) -> None:
+    path = tmp_path / "demo-1.dist-info"
+    path.mkdir()
+    path.joinpath("METADATA").write_text(header + "Version: 1\n")
+
+    dist = Distribution.from_directory(str(path))
+
+    assert dist.raw_name == expected
 
 
 def test_metadata_reads_egg_info_requires_txt(tmp_path: Path) -> None:

@@ -23,6 +23,7 @@ class TargetPython:
         "py_version_info",
         "_valid_tags",
         "_valid_tags_set",
+        "_tag_priorities",
     ]
 
     def __init__(
@@ -62,9 +63,10 @@ class TargetPython:
         self.py_version = py_version
         self.py_version_info = py_version_info
 
-        # This is used to cache the return value of get_(un)sorted_tags.
+        # All projects for this target share the same supported tags and order.
         self._valid_tags: list[Tag] | None = None
         self._valid_tags_set: set[Tag] | None = None
+        self._tag_priorities: dict[Tag, int] | None = None
 
     def format_given(self) -> str:
         """
@@ -120,3 +122,12 @@ class TargetPython:
             self._valid_tags_set = set(self.get_sorted_tags())
 
         return self._valid_tags_set
+
+    def get_tag_priorities(self) -> dict[Tag, int]:
+        """Reuse the wheel ranking across projects targeting this interpreter."""
+        if self._tag_priorities is None:
+            self._tag_priorities = {
+                tag: index for index, tag in enumerate(self.get_sorted_tags())
+            }
+
+        return self._tag_priorities

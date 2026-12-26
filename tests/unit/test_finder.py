@@ -5,7 +5,6 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-from pip._vendor.packaging.specifiers import SpecifierSet
 from pip._vendor.packaging.tags import Tag
 from pip._vendor.packaging.utils import canonicalize_name
 from pip._vendor.packaging.version import parse as parse_version
@@ -198,6 +197,18 @@ class TestWheel:
             finder.find_requirement(req, True)
 
 
+def _assert_candidate_order(
+    links: list[InstallationCandidate], valid_tags: list[Tag]
+) -> None:
+    with patch(
+        "pip._internal.models.target_python.get_supported", return_value=valid_tags
+    ):
+        evaluator = CandidateEvaluator.create("my-project")
+
+    assert sorted(links, key=evaluator._sort_key, reverse=True) == links
+    assert sorted(reversed(links), key=evaluator._sort_key, reverse=True) == links
+
+
 class TestCandidateEvaluator:
     def test_link_sorting(self) -> None:
         """
@@ -231,18 +242,8 @@ class TestCandidateEvaluator:
             Tag("pyT", "TEST", "any"),
             Tag("pyT", "none", "any"),
         ]
-        specifier = SpecifierSet()
-        evaluator = CandidateEvaluator(
-            "my-project",
-            supported_tags=valid_tags,
-            specifier=specifier,
-        )
-        sort_key = evaluator._sort_key
-        results = sorted(links, key=sort_key, reverse=True)
-        results2 = sorted(reversed(links), key=sort_key, reverse=True)
 
-        assert links == results, results
-        assert links == results2, results2
+        _assert_candidate_order(links, valid_tags)
 
     def test_link_sorting_wheels_with_build_tags(self) -> None:
         """Verify build tags affect sorting."""
@@ -299,17 +300,8 @@ class TestCandidateEvaluator:
             Tag("py3", "abi3", "linux_i386"),
             Tag("py3", "any", "none"),
         ]
-        evaluator = CandidateEvaluator(
-            "my-project",
-            supported_tags=valid_tags,
-            specifier=SpecifierSet(),
-        )
-        sort_key = evaluator._sort_key
-        results = sorted(links, key=sort_key, reverse=True)
-        results2 = sorted(reversed(links), key=sort_key, reverse=True)
 
-        assert links == results, results
-        assert links == results2, results2
+        _assert_candidate_order(links, valid_tags)
 
 
 def test_finder_priority_file_over_page(data: TestData) -> None:

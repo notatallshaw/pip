@@ -15,7 +15,6 @@ from typing import (
 )
 
 from pip._vendor.packaging import specifiers
-from pip._vendor.packaging.tags import Tag
 from pip._vendor.packaging.utils import NormalizedName, canonicalize_name
 from pip._vendor.packaging.version import InvalidVersion, _BaseVersion
 from pip._vendor.packaging.version import parse as parse_version
@@ -437,11 +436,9 @@ class CandidateEvaluator:
         if specifier is None:
             specifier = specifiers.SpecifierSet()
 
-        supported_tags = target_python.get_sorted_tags()
-
         return cls(
             project_name=project_name,
-            supported_tags=supported_tags,
+            target_python=target_python,
             specifier=specifier,
             prefer_binary=prefer_binary,
             release_control=release_control,
@@ -451,28 +448,19 @@ class CandidateEvaluator:
     def __init__(
         self,
         project_name: str,
-        supported_tags: list[Tag],
+        target_python: TargetPython,
         specifier: specifiers.BaseSpecifier,
         prefer_binary: bool = False,
         release_control: ReleaseControl | None = None,
         hashes: Hashes | None = None,
     ) -> None:
-        """
-        :param supported_tags: The PEP 425 tags supported by the target
-            Python in order of preference (most preferred first).
-        """
         self._release_control = release_control
         self._hashes = hashes
         self._prefer_binary = prefer_binary
         self._project_name = project_name
         self._specifier = specifier
-        self._supported_tags = supported_tags
-        # Since the index of the tag in the _supported_tags list is used
-        # as a priority, precompute a map from tag to index/priority to be
-        # used in wheel.find_most_preferred_tag.
-        self._wheel_tag_preferences = {
-            tag: idx for idx, tag in enumerate(supported_tags)
-        }
+        self._supported_tags = target_python.get_sorted_tags()
+        self._wheel_tag_preferences = target_python.get_tag_priorities()
 
     def get_applicable_candidates(
         self,

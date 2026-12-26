@@ -167,10 +167,16 @@ class Distribution(BaseDistribution):
     @property
     def version(self) -> Version:
         try:
-            version = (
-                parse_name_and_version_from_info_directory(self._dist)[1]
-                or self._dist.version
-            )
+            version = parse_name_and_version_from_info_directory(self._dist)[1]
+            if not version:
+                # Reuse parsed headers without loading requires.txt or retaining
+                # a full description for callers that only need the version.
+                version = (
+                    self.raw_version
+                    if self._cached_metadata is not None
+                    else self._dist.version
+                )
+
             return parse_version(version)
         except TypeError:
             raise BadMetadata(self._dist, reason="invalid metadata entry `version`")
