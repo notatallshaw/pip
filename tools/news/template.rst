@@ -33,7 +33,7 @@
 {% for message, issue_reference in sections[section_name][type_]|dictsort(by='value') %}
 
 - {{ message }}
-  {%- if type_ not in ["vendor", "process"] %} ({{ issue_reference|sort|join(', ') }}){% endif %}
+  {%- if issue_reference and type_ not in ["vendor", "process"] %} ({{ issue_reference|sort|join(', ') }}){% endif %}
 {% endfor %}
 
 {% else %}
