@@ -2,11 +2,13 @@ from __future__ import annotations
 
 from typing import Any
 
+from pip._vendor.packaging.requirements import Requirement as SourceRequirement
 from pip._vendor.packaging.specifiers import SpecifierSet
 from pip._vendor.packaging.utils import NormalizedName, canonicalize_name
 
 from pip._internal.req.constructors import install_req_drop_extras
 from pip._internal.req.req_install import InstallRequirement
+from pip._internal.utils.misc import redact_auth_from_requirement
 
 from .base import Candidate, CandidateLookup, Requirement, format_name
 
@@ -216,10 +218,16 @@ class RequiresPythonRequirement(Requirement):
 class UnsatisfiableRequirement(Requirement):
     """A requirement that cannot be satisfied."""
 
-    def __init__(self, name: NormalizedName) -> None:
+    def __init__(
+        self, name: NormalizedName, source_requirement: SourceRequirement | None = None
+    ) -> None:
         self._name = name
+        self.source_requirement = source_requirement
 
     def __str__(self) -> str:
+        if self.source_requirement is not None:
+            return redact_auth_from_requirement(self.source_requirement)
+
         return f"{self._name} (unavailable)"
 
     def __repr__(self) -> str:
@@ -228,10 +236,13 @@ class UnsatisfiableRequirement(Requirement):
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, UnsatisfiableRequirement):
             return NotImplemented
-        return self._name == other._name
+        return (
+            self._name == other._name
+            and self.source_requirement == other.source_requirement
+        )
 
     def __hash__(self) -> int:
-        return hash(self._name)
+        return hash((self._name, self.source_requirement))
 
     @property
     def project_name(self) -> NormalizedName:

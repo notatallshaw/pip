@@ -193,3 +193,29 @@ def test_new_resolver_no_versions_available_hint(script: PipTestEnvironment) -> 
         "matching distributions available for your environment:\n"
         "    incompatible-dep\n" in result.stdout
     ), str(result)
+
+
+def test_fixed_url_conflict_reports_both_requirements(
+    script: PipTestEnvironment,
+) -> None:
+    direct = create_basic_wheel_for_package(script, "dep", "1")
+    alternate = script.scratch_path / "alternate"
+    alternate.mkdir()
+    other = alternate / direct.name
+    other.write_bytes(direct.read_bytes())
+    parent = script.scratch_path / "app-1-py3-none-any.whl"
+    make_wheel(
+        name="app",
+        version="1",
+        metadata_updates={
+            "Metadata-Version": "2.2",
+            "Requires-Dist": f"dep @ {other.as_uri()}",
+        },
+    ).save_to(parent)
+
+    result = script.pip("install", "--no-index", parent, direct, expect_error=True)
+
+    assert "ResolutionImpossible" in result.stderr
+    assert "app 1 depends on dep" in result.stdout
+    assert str(direct) in result.stdout
+    assert other.as_uri() in result.stdout

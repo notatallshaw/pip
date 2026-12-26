@@ -6,7 +6,7 @@ from typing import Any
 import pytest
 from packaging.utils import canonicalize_name
 
-from ..lib import PipTestEnvironment, TestData
+from ..lib import PipTestEnvironment, TestData, create_basic_wheel_for_package
 
 
 def _install_dict(report: dict[str, Any]) -> dict[str, Any]:
@@ -397,3 +397,25 @@ def test_install_report_to_stdout(
     report = json.loads(result.stdout)
     assert "install" in report
     assert len(report["install"]) == 1
+
+
+def test_rejected_source_keeps_the_index_artifact_in_the_report(
+    script: PipTestEnvironment,
+) -> None:
+    dep = create_basic_wheel_for_package(script, "dep", "1", extras={"feature": []})
+    create_basic_wheel_for_package(
+        script, "app", "2", depends=[f"dep @ {dep.as_uri()}", "missing"]
+    )
+    create_basic_wheel_for_package(script, "app", "1", depends=["dep>=1"])
+    report = script.scratch_path / "report.json"
+
+    result = script.pip_install_local(
+        "--report", report, "app", "dep[feature]==1", find_links=script.scratch_path
+    )
+
+    selected = _install_dict(json.loads(report.read_text()))
+    assert selected["app"]["metadata"]["version"] == "1"
+    assert not selected["dep"]["is_direct"]
+    assert selected["dep"]["requested"]
+    assert selected["dep"]["requested_extras"] == ["feature"]
+    assert not result.get_created_direct_url("dep")
