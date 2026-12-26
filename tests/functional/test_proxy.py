@@ -73,7 +73,7 @@ def test_proxy_does_not_override_netrc(
     netrc = script.scratch_path / ".netrc"
     netrc.write_text(f"machine {server.host} login USERNAME password PASSWORD")
     with proxy.Proxy(port=0, num_acceptors=1) as proxy1, server_running(server):
-        script.environ["NETRC"] = netrc
+        script.environ["NETRC"] = str(netrc)
         script.pip(
             "install",
             "--no-build-isolation",

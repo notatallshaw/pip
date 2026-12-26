@@ -869,7 +869,7 @@ def test_list_include_work_dir_pkg(script: PipTestEnvironment) -> None:
     pkg_path = create_test_package_with_setup(script, name="simple", version="1.0")
     script.run("python", "setup.py", "egg_info", expect_stderr=True, cwd=pkg_path)
 
-    script.environ.update({"PYTHONPATH": pkg_path})
+    script.environ["PYTHONPATH"] = str(pkg_path)
 
     # List should include package simple when run from package directory
     # when the package directory is in PYTHONPATH

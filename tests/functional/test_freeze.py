@@ -548,7 +548,7 @@ def test_freeze_nested_vcs(
     root_path.mkdir()
     root_path.joinpath(".hgignore").write_text("src")
     root_path.joinpath(".gitignore").write_text("src")
-    _vcs_add(script, root_path, outer_vcs)
+    _vcs_add(script.scratch_path, root_path, outer_vcs)
 
     # Clone Python package into inner directory and install it.
     src_path = root_path.joinpath("src")
@@ -910,7 +910,7 @@ def test_freeze_include_work_dir_pkg(script: PipTestEnvironment) -> None:
     pkg_path = create_test_package_with_setup(script, name="simple", version="1.0")
     script.run("python", "setup.py", "egg_info", expect_stderr=True, cwd=pkg_path)
 
-    script.environ.update({"PYTHONPATH": pkg_path})
+    script.environ["PYTHONPATH"] = str(pkg_path)
 
     # Freeze should include package simple when run from package directory,
     # when package directory is in PYTHONPATH

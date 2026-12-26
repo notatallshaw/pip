@@ -361,7 +361,7 @@ def test_build_env_isolation(
     # And finally to yet another directory available through PYTHONPATH.
     target = script.scratch_path / "pypath_install"
     script.pip_install_local("-t", target, pkg_whl)
-    script.environ["PYTHONPATH"] = target
+    script.environ["PYTHONPATH"] = str(target)
 
     system_sites = get_system_sitepackages()
     # there should always be something to exclude

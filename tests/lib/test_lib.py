@@ -15,6 +15,7 @@ import pytest
 from tests.lib import (
     SRC_DIR,
     PipTestEnvironment,
+    ScriptFactory,
     TestFailure,
     create_basic_wheel_for_package,
     create_test_package_with_setup,
@@ -46,6 +47,20 @@ def test_virtualenv_creation_preserves_logging(tmp_path: pathlib.Path) -> None:
     finally:
         logger.setLevel(level)
         logger.handlers[:] = handlers
+
+
+def test_paths_for_separate_virtualenv(
+    script_factory: ScriptFactory, virtualenv: VirtualEnvironment
+) -> None:
+    workspace = virtualenv.location.parent / "other"
+    workspace.mkdir()
+
+    script = script_factory(workspace, virtualenv)
+
+    assert script.venv == pathlib.Path("..") / virtualenv.location.name
+    assert (workspace / script.site_packages).samefile(virtualenv.site)
+    assert (workspace / script.bin).samefile(virtualenv.bin)
+    assert script.scratch == pathlib.Path("scratch")
 
 
 def test_tmp_dir_exists_in_env(script: PipTestEnvironment) -> None:

@@ -11,7 +11,7 @@ import subprocess
 import sys
 import textwrap
 from base64 import urlsafe_b64encode
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from hashlib import sha256
 from io import BytesIO, StringIO
@@ -543,7 +543,7 @@ class PipTestEnvironment(TestFileEnvironment):
         environ["PATH"] = os.pathsep.join(
             [os.fspath(self.bin_path), environ.get("PATH", "")],
         )
-        environ["PYTHONUSERBASE"] = self.user_base_path
+        environ["PYTHONUSERBASE"] = str(self.user_base_path)
         # Writing bytecode can mess up updated file detection
         environ["PYTHONDONTWRITEBYTECODE"] = "1"
         # Make sure we get UTF-8 on output, even on Windows...
@@ -561,23 +561,15 @@ class PipTestEnvironment(TestFileEnvironment):
         # Call the TestFileEnvironment __init__
         super().__init__(base_path, *args, **kwargs)
 
-        # Expand our absolute path directories into relative
-        for name in [
-            "base",
-            "venv",
-            "bin",
-            "lib",
-            "site_packages",
-            "user_base",
-            "user_site",
-            "user_bin",
-            "scratch",
-        ]:
-            real_name = f"{name}_path"
-            relative_path = pathlib.Path(
-                os.path.relpath(getattr(self, real_name), self.base_path)
-            )
-            setattr(self, name, relative_path)
+        self.base = Path()
+        self.venv = self._relative_path(self.venv_path)
+        self.bin = self._relative_path(self.bin_path)
+        self.lib = self._relative_path(self.lib_path)
+        self.site_packages = self._relative_path(self.site_packages_path)
+        self.user_base = self._relative_path(self.user_base_path)
+        self.user_site = self._relative_path(self.user_site_path)
+        self.user_bin = self._relative_path(self.user_bin_path)
+        self.scratch = self._relative_path(self.scratch_path)
 
         # Make sure temp_path is a Path object
         self.temp_path: pathlib.Path = pathlib.Path(self.temp_path)
@@ -588,6 +580,10 @@ class PipTestEnvironment(TestFileEnvironment):
         #   instead of created
         self.user_site_path.mkdir(parents=True)
         self.user_site_path.joinpath("easy-install.pth").touch()
+
+    def _relative_path(self, path: Path) -> Path:
+        # A caller can supply a virtual environment outside the test directory.
+        return Path(os.path.relpath(path, self.base_path))
 
     def _ignore_file(self, fn: str) -> bool:
         if fn.endswith(("__pycache__", ".pyc")):
@@ -867,7 +863,7 @@ def diff_states(
 def assert_all_changes(
     start_state: _FilesState | TestPipResult,
     end_state: _FilesState | TestPipResult,
-    expected_changes: list[StrPath],
+    expected_changes: Sequence[StrPath],
 ) -> dict[str, _FilesState]:
     """
     Fails if anything changed that isn't listed in the
