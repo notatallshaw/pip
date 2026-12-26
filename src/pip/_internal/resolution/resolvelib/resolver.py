@@ -15,6 +15,7 @@ from pip._vendor.resolvelib.structs import DirectedGraph
 from pip._internal.cache import WheelCache
 from pip._internal.exceptions import ResolutionTooDeepError
 from pip._internal.index.package_finder import PackageFinder
+from pip._internal.models.link import Link, links_equivalent
 from pip._internal.operations.prepare import RequirementPreparer
 from pip._internal.req.constructors import install_req_extend_extras
 from pip._internal.req.req_install import InstallRequirement
@@ -141,15 +142,28 @@ class Resolver(BaseResolver):
             if installed_dist is None:
                 # There is no existing installation -- nothing to uninstall.
                 ireq.should_reinstall = False
-            elif self.factory.force_reinstall:
-                # The --force-reinstall flag is set -- reinstall.
+            elif (
+                self.factory.force_reinstall
+                or installed_dist.version != candidate.version
+                or candidate.is_editable
+                or installed_dist.editable
+                or not ireq.is_direct
+            ):
+                # An index candidate only gets here if the installed distribution
+                # was unsuitable, even when its version compares equal.
                 ireq.should_reinstall = True
-            elif installed_dist.version != candidate.version:
-                # The installation is different in version -- reinstall.
-                ireq.should_reinstall = True
-            elif candidate.is_editable or installed_dist.editable:
-                # The incoming distribution is editable, or different in
-                # editable-ness to installation -- reinstall.
+            elif (
+                not ireq.user_supplied
+                and candidate.source_link
+                and candidate.source_link.is_wheel
+            ):
+                # A dependency can require a different wheel at the same version.
+                origin = installed_dist.direct_url
+                if origin is not None and links_equivalent(
+                    Link(origin.url), candidate.source_link, ignore_hashes=True
+                ):
+                    continue
+
                 ireq.should_reinstall = True
             elif candidate.source_link and candidate.source_link.is_file:
                 # The incoming distribution is under file://
