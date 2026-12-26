@@ -76,7 +76,7 @@ def pytest_addoption(parser: Parser) -> None:
     parser.addoption(
         "--resolver",
         action="store",
-        default="resolvelib",
+        default="nab",
         choices=get_args(ResolverVariant),
         help="use given resolver in tests",
     )
@@ -212,11 +212,6 @@ def resolver_variant(request: pytest.FixtureRequest) -> Iterator[ResolverVariant
     # Handle the environment variables for this test.
     features = set(os.environ.get("PIP_USE_FEATURE", "").split())
     deprecated_features = set(os.environ.get("PIP_USE_DEPRECATED", "").split())
-
-    if resolver == "nab":
-        features.add("nab")
-    else:
-        features.discard("nab")
 
     if resolver == "legacy":
         deprecated_features.add("legacy-resolver")

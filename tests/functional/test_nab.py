@@ -1,4 +1,4 @@
-"""Exercise the opt-in resolver through pip's command line."""
+"""Exercise the default resolver through pip's command line."""
 
 import pytest
 
@@ -18,7 +18,7 @@ def test_dependency_pin_allows_yanked_release(
     listing = yanked_listing(script, [("dep", "2.0", []), ("bridge", "1", ["dep==2"])])
 
     result = script.pip_install_local(
-        "--use-feature=nab", *roots, find_links=listing, allow_stderr_warning=True
+        *roots, find_links=listing, allow_stderr_warning=True
     )
 
     script.assert_installed(dep="2.0", bridge="1")
@@ -37,9 +37,7 @@ def test_rejected_parent_cannot_authorize_yanked_release(
         ],
     )
 
-    script.pip_install_local(
-        "--use-feature=nab", "app", find_links=listing, expect_error=True
-    )
+    script.pip_install_local("app", find_links=listing, expect_error=True)
 
     script.assert_not_installed("app", "dep")
 
@@ -60,7 +58,6 @@ def test_build_dependencies_use_the_selected_resolver(
     options = ["--use-feature=inprocess-build-deps"] if in_process else []
 
     script.pip_install_local(
-        "--use-feature=nab",
         *options,
         project,
         find_links=[listing, data.common_wheels],
@@ -84,23 +81,11 @@ def test_new_source_restarts_search_without_preparing_wheels_again(
         script, "app", "1", depends=[f"dep @ {dep.as_uri()}"]
     )
 
-    result = tracked_install(script, "app", options=("--use-feature=nab",))
+    result = tracked_install(script, "app")
 
     script.assert_installed(app="1", dep="3")
     for wheel in (newer, older, dep):
         assert preparation_count(result.stdout, wheel) == 1
-
-
-def test_cannot_select_both_nab_and_legacy(script: PipTestEnvironment) -> None:
-    result = script.pip_install_local(
-        "--use-feature=nab",
-        "--use-deprecated=legacy-resolver",
-        "simplewheel",
-        expect_error=True,
-    )
-
-    assert "Cannot use --use-feature=nab" in result.stderr
-    script.assert_not_installed("simplewheel")
 
 
 def test_backtracking_drops_the_pin_from_a_rejected_parent(
@@ -112,6 +97,6 @@ def test_backtracking_drops_the_pin_from_a_rejected_parent(
     create_basic_sdist_for_package(script, "dep", "1")
 
     # The test environment rejects unexpected warnings from sdist preparation.
-    script.pip_install_local("--use-feature=nab", "app", find_links=script.scratch_path)
+    script.pip_install_local("app", find_links=script.scratch_path)
 
     script.assert_installed(app="1", dep="1")
