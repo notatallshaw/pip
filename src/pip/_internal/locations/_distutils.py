@@ -19,18 +19,31 @@ except (ImportError, AttributeError):
 import logging
 import os
 import sys
-from distutils.cmd import Command as DistutilsCommand
 
-# Finalizing the install scheme loads the build command under the import guard.
-from distutils.command import build  # noqa: F401
-from distutils.command.install import install as distutils_install_command
+# Load both commands before pip blocks imports during installation.
+from distutils.command import build, install  # noqa: F401
 from distutils.sysconfig import get_python_lib
+from typing import TYPE_CHECKING, cast
 
 from pip._internal.models.scheme import SCHEME_KEYS, Scheme
 from pip._internal.utils.compat import WINDOWS
 from pip._internal.utils.virtualenv import running_under_virtualenv
 
 from .base import get_major_minor_version
+
+if TYPE_CHECKING:
+    from typing import Protocol
+
+    class _InstallCommand(Protocol):
+        user: bool
+        prefix: str | None
+        home: str | None
+        root: str | None
+        install_lib: str | None
+        install_userbase: str
+
+        def finalize_options(self) -> None: ...
+
 
 logger = logging.getLogger(__name__)
 
@@ -64,10 +77,11 @@ def distutils_scheme(
                 "Ignore distutils configs in %s due to encoding errors.",
                 ", ".join(os.path.basename(p) for p in paths),
             )
-    obj: DistutilsCommand | None = None
-    obj = d.get_command_obj("install", create=True)
-    assert obj is not None
-    i: distutils_install_command = obj
+
+    # The setuptools stubs only promise a generic command. A custom command
+    # package can provide the install interface without subclassing install.
+    i = cast("_InstallCommand", d.get_command_obj("install", create=True))
+
     # NOTE: setting user or home has the side-effect of creating the home dir
     # or user base for installations during finalize_options()
     # ideally, we'd prefer a scheme class that has no side-effects.
