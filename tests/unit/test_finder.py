@@ -334,33 +334,36 @@ def test_finder_priority_file_over_page(data: TestData) -> None:
     assert found.link.url.startswith("file://")
 
 
-def test_finder_priority_nonegg_over_eggfragments() -> None:
-    """Test PackageFinder prefers non-egg links over "#egg=" links"""
+@pytest.mark.parametrize("egg_first", [False, True])
+def test_finder_priority_nonegg_over_eggfragments(egg_first: bool) -> None:
+    archive = "http://foo/bar-1.0.tar.gz"
+    egg = "http://foo/bar.py#egg=bar-1.0"
+    finder = make_test_finder([egg, archive] if egg_first else [archive, egg])
     req = install_req_from_line("bar==1.0")
-    links = ["http://foo/bar.py#egg=bar-1.0", "http://foo/bar-1.0.tar.gz"]
-    name = req.name
-    assert name == "bar"
+    assert req.name == "bar"
 
-    finder = make_test_finder(links)
-    all_versions = finder.find_all_candidates(name)
-    assert all_versions[0].link.url.endswith("tar.gz")
-    assert all_versions[1].link.url.endswith("#egg=bar-1.0")
-
+    versions = finder.find_all_candidates(req.name)
     found = finder.find_requirement(req, False)
 
+    assert [candidate.link.url for candidate in versions] == [archive, egg]
     assert found is not None
-    assert found.link.url.endswith("tar.gz")
+    assert found.link.url == archive
 
-    links.reverse()
 
-    finder = make_test_finder(links)
-    all_versions = finder.find_all_candidates(name)
-    assert all_versions[0].link.url.endswith("tar.gz")
-    assert all_versions[1].link.url.endswith("#egg=bar-1.0")
-    found = finder.find_requirement(req, False)
+def test_finder_checks_each_url_once_as_it_reads_the_links() -> None:
+    finder = make_test_finder()
+    evaluator = finder.make_link_evaluator("pkg")
+    url = "https://example.org/pkg-1.tar.gz"
 
-    assert found is not None
-    assert found.link.url.endswith("tar.gz")
+    def links() -> Iterable[Link]:
+        yield Link(url, requires_python="<1")
+
+        # The first link must already have been checked before reading the next.
+        assert finder.requires_python_skipped_reasons()
+        yield Link(url)
+
+    # The duplicate cannot replace the first link's Python restriction.
+    assert not finder.evaluate_links(evaluator, links())
 
 
 def test_finder_only_installs_stable_releases(data: TestData) -> None:

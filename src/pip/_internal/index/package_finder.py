@@ -8,7 +8,7 @@ import functools
 import itertools
 import logging
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
@@ -794,21 +794,22 @@ class PackageFinder:
             uploaded_prior_to=self._uploaded_prior_to,
         )
 
-    def _sort_links(self, links: Iterable[Link]) -> list[Link]:
-        """
-        Returns elements of links in order, non-egg links first, egg links
-        second, while eliminating duplicates
-        """
-        eggs, no_eggs = [], []
-        seen: set[Link] = set()
+    def _sort_links(self, links: Iterable[Link]) -> Iterator[Link]:
+        """Yield each URL once, leaving links with egg fragments until last."""
+        # Keep only the URL for deduplication so skipped links can be released.
+        seen: set[str] = set()
+        eggs = []
         for link in links:
-            if link not in seen:
-                seen.add(link)
-                if link.egg_fragment:
-                    eggs.append(link)
-                else:
-                    no_eggs.append(link)
-        return no_eggs + eggs
+            if link.url in seen:
+                continue
+
+            seen.add(link.url)
+            if link.egg_fragment:
+                eggs.append(link)
+            else:
+                yield link
+
+        yield from eggs
 
     def _log_skipped_link(self, link: Link, result: LinkType, detail: str) -> None:
         # Put the link at the end so the reason is more visible and because
@@ -869,15 +870,9 @@ class PackageFinder:
         if index_response is None:
             return []
 
-        page_links = list(parse_links(index_response))
-
+        page_links = parse_links(index_response)
         with indent_log():
-            package_links = self.evaluate_links(
-                link_evaluator,
-                links=page_links,
-            )
-
-        return package_links
+            return self.evaluate_links(link_evaluator, page_links)
 
     def found_no_candidates(self, project_name: str) -> bool:
         """Only report an empty search if we actually looked up the project."""
