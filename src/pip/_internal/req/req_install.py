@@ -144,6 +144,7 @@ class InstallRequirement:
         self.install_succeeded: bool | None = None
         # Supplied options
         self.hash_options = hash_options if hash_options else {}
+        self.input_hashes: Hashes | None = None
         self.config_settings = config_settings
         # Set to True after successful preparation of this requirement
         self.prepared = False
@@ -319,6 +320,11 @@ class InstallRequirement:
             downloaded from the internet, as by populate_link()
 
         """
+        # A resolver may already have intersected the hashes from all inputs.
+        # Adding the URL fragment again could widen that intersection.
+        if self.input_hashes is not None:
+            return self.input_hashes
+
         good_hashes = self.hash_options.copy()
         if trust_internet:
             link = self.link
@@ -328,7 +334,10 @@ class InstallRequirement:
             link = None
         if link and link.hash:
             assert link.hash_name is not None
-            good_hashes.setdefault(link.hash_name, []).append(link.hash)
+            good_hashes[link.hash_name] = [
+                *good_hashes.get(link.hash_name, ()),
+                link.hash,
+            ]
         return Hashes(good_hashes)
 
     def parent_path(self) -> str | None:

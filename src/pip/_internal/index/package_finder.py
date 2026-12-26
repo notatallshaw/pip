@@ -567,10 +567,13 @@ class CandidateEvaluator:
             build_tag = wheel.build_tag
         else:  # sdist
             pri = -(support_num)
-        has_allowed_hash = int(link.is_hash_allowed(self._hashes))
+
+        # The index may list only SHA-256 for a file also pinned by SHA-384.
+        # A partial match helps rank files. The archive must match every line.
+        matching_hashes = link.hash_match_count(self._hashes)
         yank_value = -1 * int(link.is_yanked)  # -1 for yanked.
         return (
-            has_allowed_hash,
+            matching_hashes,
             yank_value,
             binary_preference,
             candidate.version,

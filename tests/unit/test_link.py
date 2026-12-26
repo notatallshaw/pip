@@ -307,6 +307,15 @@ def test_links_equivalent_false(url1: str, url2: str) -> None:
     assert not links_equivalent(Link(url1), Link(url2))
 
 
+def test_ignoring_hashes_preserves_the_source_location() -> None:
+    url = "https://example.org/pkg.tar.gz?build=1#subdirectory=a"
+    link = Link(url + "&sha256=abc")
+
+    assert links_equivalent(link, Link(url), ignore_hashes=True)
+    assert not links_equivalent(link, Link(url + "b"), ignore_hashes=True)
+    assert not links_equivalent(link, Link(url.replace("=1", "=2")), ignore_hashes=True)
+
+
 @pytest.mark.parametrize(
     "name",
     [

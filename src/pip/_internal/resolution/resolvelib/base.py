@@ -26,23 +26,16 @@ def format_name(project: NormalizedName, extras: frozenset[NormalizedName]) -> s
 class Constraint:
     specifier: SpecifierSet
     hashes: Hashes
-    hash_options: dict[str, list[str]]
     links: frozenset[Link]
 
     @classmethod
     def empty(cls) -> Constraint:
-        return Constraint(SpecifierSet(), Hashes(), {}, frozenset())
+        return Constraint(SpecifierSet(), Hashes(), frozenset())
 
     @classmethod
     def from_ireq(cls, ireq: InstallRequirement) -> Constraint:
         links = frozenset([ireq.link]) if ireq.link else frozenset()
-        hash_options = {alg: list(v) for alg, v in ireq.hash_options.items()}
-        return Constraint(
-            ireq.specifier,
-            ireq.hashes(trust_internet=False),
-            hash_options,
-            links,
-        )
+        return Constraint(ireq.specifier, ireq.hashes(), links)
 
     def __bool__(self) -> bool:
         return bool(self.specifier) or bool(self.hashes) or bool(self.links)
@@ -51,25 +44,25 @@ class Constraint:
         if not isinstance(other, InstallRequirement):
             return NotImplemented
         specifier = self.specifier & other.specifier
-        hashes = self.hashes & other.hashes(trust_internet=False)
-        if not self.hash_options:
-            hash_options = {alg: list(v) for alg, v in other.hash_options.items()}
-        elif not other.hash_options:
-            hash_options = {alg: list(v) for alg, v in self.hash_options.items()}
-        else:
-            hash_options = {
-                alg: [v for v in other.hash_options[alg] if v in self.hash_options[alg]]
-                for alg in self.hash_options.keys() & other.hash_options.keys()
-            }
+        hashes = self.hashes & other.hashes()
         links = self.links
         if other.link:
             links = links.union([other.link])
-        return Constraint(specifier, hashes, hash_options, links)
+        return Constraint(specifier, hashes, links)
+
+    def allows_link(self, link: Link | None) -> bool:
+        # Check the location here. The preparer checks the combined hashes.
+        return not self.links or (
+            link is not None
+            and all(
+                links_equivalent(link, url, ignore_hashes=True) for url in self.links
+            )
+        )
 
     def is_satisfied_by(self, candidate: Candidate) -> bool:
-        # Reject if there are any mismatched URL constraints on this package.
-        if self.links and not all(_match_link(link, candidate) for link in self.links):
+        if not self.allows_link(candidate.source_link):
             return False
+
         # We can safely always allow prereleases here since PackageFinder
         # already implements the prerelease logic, and would have filtered out
         # prerelease candidates if the user does not expect them.
@@ -110,12 +103,6 @@ class Requirement:
 
     def format_for_error(self) -> str:
         raise NotImplementedError("Subclass should override")
-
-
-def _match_link(link: Link, candidate: Candidate) -> bool:
-    if candidate.source_link:
-        return links_equivalent(link, candidate.source_link)
-    return False
 
 
 class Candidate:
