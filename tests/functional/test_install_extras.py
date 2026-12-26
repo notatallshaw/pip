@@ -275,7 +275,7 @@ def test_install_extra_merging(
         expect_error=(fails_on_legacy and resolver_variant == "legacy"),
     )
 
-    if not fails_on_legacy or resolver_variant == "resolvelib":
+    if not fails_on_legacy or resolver_variant != "legacy":
         expected = f"Successfully installed pkga-0.1 simple-{simple_version}"
         assert expected in result.stdout
 
@@ -632,3 +632,17 @@ def test_install_setuptools_extras_inconsistency(
                 )
             """))
     script.pip("install", "--no-build-isolation", "--dry-run", test_project_path)
+
+
+def test_extra_follows_a_base_version_after_backtracking(
+    script: PipTestEnvironment,
+) -> None:
+    create_basic_wheel_for_package(script, "chooser", "2", depends=["dep==1"])
+    create_basic_wheel_for_package(script, "chooser", "1", depends=["dep==2"])
+    create_basic_wheel_for_package(script, "dep", "1", extras={"feature": ["missing"]})
+    create_basic_wheel_for_package(script, "dep", "2", extras={"feature": ["leaf"]})
+    create_basic_wheel_for_package(script, "leaf", "1")
+
+    script.pip_install_local("chooser", "dep[feature]", find_links=script.scratch_path)
+
+    script.assert_installed(chooser="1", dep="2", leaf="1")

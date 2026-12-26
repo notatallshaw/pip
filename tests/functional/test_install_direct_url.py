@@ -1,5 +1,6 @@
 import json
 import shutil
+from pathlib import Path
 
 import pytest
 
@@ -9,6 +10,10 @@ from tests.lib import (
     create_basic_wheel_for_package,
     create_test_package,
     create_test_package_with_setup,
+)
+from tests.lib.resolver import (
+    preparation_count,
+    tracked_install,
 )
 from tests.lib.server import (
     file_response,
@@ -237,3 +242,140 @@ def test_same_version_dependency_from_a_remote_wheel(
     origin = script.site_packages_path / "dep-1.dist-info" / "direct_url.json"
     assert json.loads(origin.read_text())["url"] == url
     script.pip("check")
+
+
+def test_dependency_url_reuses_an_explicit_input(script: PipTestEnvironment) -> None:
+    dep = create_basic_wheel_for_package(script, "dep", "1")
+    create_basic_wheel_for_package(
+        script, "app", "1", depends=[f"dep @ {dep.as_uri()}"]
+    )
+
+    result = tracked_install(script, "app", dep)
+
+    assert preparation_count(result.stdout, dep) == 1
+    script.assert_installed(app="1", dep="1")
+
+
+def test_explicit_root_supplies_transitive_extras(script: PipTestEnvironment) -> None:
+    wheel = create_basic_wheel_for_package(
+        script, "app", "1", extras={"feature": ["child==1"]}
+    )
+    sources = script.scratch_path / "sources"
+    sources.mkdir()
+    wheel = wheel.rename(sources / wheel.name)
+    create_basic_wheel_for_package(script, "app", "2", depends=["missing==1"])
+    create_basic_wheel_for_package(script, "bridge", "1", depends=["app[feature]"])
+    create_basic_wheel_for_package(script, "child", "1")
+
+    script.pip_install_local(
+        wheel, "bridge", find_links=script.scratch_path, build_isolation=True
+    )
+
+    script.assert_installed(app="1", bridge="1", child="1")
+
+
+def test_late_source_retry_preserves_satisfied_installed_dependencies(
+    script: PipTestEnvironment,
+) -> None:
+    installed = create_basic_wheel_for_package(script, "leaf", "1.0")
+    script.pip("install", "--no-index", installed)
+    create_basic_wheel_for_package(script, "leaf", "2.0")
+
+    create_basic_wheel_for_package(script, "dep", "1.0")
+    source = script.scratch_path / "direct"
+    source.mkdir()
+    direct = create_basic_wheel_for_package(script, "dep", "3.0")
+    direct = direct.rename(source / direct.name)
+    create_basic_wheel_for_package(script, "app", "2.0", depends=["dep>=2", "leaf>=1"])
+    make_wheel(
+        name="app",
+        version="1.0",
+        metadata_updates={"Requires-Dist": [f"dep @ {direct.as_uri()}", "leaf>=1"]},
+    ).save_to(script.scratch_path / "app-1.0-py2.py3-none-any.whl")
+
+    script.pip_install_local("app", find_links=script.scratch_path)
+
+    script.assert_installed(app="1.0", dep="3.0", leaf="1.0")
+
+
+def test_constraint_source_can_supply_a_transitive_url_chain(
+    script: PipTestEnvironment,
+) -> None:
+    direct = script.scratch_path / "direct"
+    direct.mkdir()
+    leaf = Path(make_wheel("leaf", "1").save_to_dir(direct))
+    dep = Path(
+        make_wheel(
+            "dep", "1", metadata_updates={"Requires-Dist": f"leaf @ {leaf.as_uri()}"}
+        ).save_to_dir(direct)
+    )
+    app = Path(
+        make_wheel(
+            "app",
+            "1",
+            metadata_updates={
+                "Provides-Extra": "feature",
+                "Requires-Dist": f'dep @ {dep.as_uri()} ; extra == "feature"',
+            },
+        ).save_to_dir(direct)
+    )
+    constraints = script.scratch_path / "constraints.txt"
+    constraints.write_text(f"app @ {app.as_uri()}\n")
+
+    result = tracked_install(script, "app[feature]", options=("-c", str(constraints)))
+
+    for archive in (app, dep, leaf):
+        assert preparation_count(result.stdout, archive) == 1
+    script.assert_installed(app="1", dep="1", leaf="1")
+
+
+@pytest.mark.parametrize("marker", ['python_version < "2"', 'extra == "feature"'])
+def test_inactive_url_dependency_does_not_touch_its_constrained_source(
+    script: PipTestEnvironment, marker: str
+) -> None:
+    missing = script.scratch_path / "absent" / "dep-1-py3-none-any.whl"
+    constraints = script.scratch_path / "constraints.txt"
+    constraints.write_text(f"dep @ {missing.as_uri()}\n")
+    create_basic_wheel_for_package(
+        script, "app", "1", depends=[f"dep @ {missing.as_uri()} ; {marker}"]
+    )
+
+    script.pip_install_local("-c", constraints, "app", find_links=script.scratch_path)
+
+    script.assert_installed(app="1")
+    script.assert_not_installed("dep")
+
+
+@pytest.mark.parametrize(
+    "upfront", [False, True], ids=["unrooted-cycle", "explicit-input"]
+)
+def test_url_cycle_needs_a_source_from_a_selected_parent(
+    script: PipTestEnvironment, upfront: bool
+) -> None:
+    hidden = script.scratch_path / "hidden"
+    hidden.mkdir()
+    left = hidden / "left-2-py3-none-any.whl"
+    right = hidden / "right-2-py3-none-any.whl"
+    make_wheel(
+        "left", "2", metadata_updates={"Requires-Dist": f"right @ {right.as_uri()}"}
+    ).save_to(left)
+    make_wheel(
+        "right", "2", metadata_updates={"Requires-Dist": f"left @ {left.as_uri()}"}
+    ).save_to(right)
+    rejected = create_basic_wheel_for_package(
+        script, "app", "2", depends=[f"left @ {left.as_uri()}", "missing"]
+    )
+    create_basic_wheel_for_package(script, "app", "1", depends=["left>=2"])
+    roots: list[str | Path] = ["app"]
+    if upfront:
+        roots.append(left)
+
+    result = tracked_install(script, *roots, expect_error=not upfront)
+
+    assert preparation_count(result.stdout, rejected) == 1
+    if upfront:
+        script.assert_installed(app="1", left="2", right="2")
+        script.pip("check")
+    else:
+        assert preparation_count(result.stdout, left) == 1
+        script.assert_not_installed("app", "left", "right")

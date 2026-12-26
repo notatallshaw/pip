@@ -92,18 +92,17 @@ def test_refresh_package_per_package(
     for the specified package, not others.
     """
     server = make_mock_server()
-    server.mock.side_effect = [
-        package_page({"simple-3.0.tar.gz": "/files/simple-3.0.tar.gz"}),
-        file_response(data.packages / "simple-3.0.tar.gz"),
-        package_page(
-            {
-                "simplewheel-2.0-py2.py3-none-any.whl": (
-                    "/files/simplewheel-2.0-py2.py3-none-any.whl"
-                )
-            }
-        ),
-        file_response(data.packages / "simplewheel-2.0-py2.py3-none-any.whl"),
-    ]
+    # Resolvers can request both pages before downloading either file.
+    responses = {}
+    for project, filename in (
+        ("simple", "simple-3.0.tar.gz"),
+        ("simplewheel", "simplewheel-2.0-py2.py3-none-any.whl"),
+    ):
+        path = f"/files/{filename}"
+        responses[f"/simple/{project}/"] = package_page({filename: path})
+        responses[path] = file_response(data.packages / filename)
+
+    server.mock.side_effect = lambda environ, _: responses[environ["PATH_INFO"]]
     url = f"http://{server.host}:{server.port}/simple/"
     with server_running(server):
         script.pip(
@@ -116,12 +115,11 @@ def test_refresh_package_per_package(
             "simplewheel",
         )
 
-    environ_simple = server.mock.call_args_list[0].args[0]
-    assert "HTTP_CACHE_CONTROL" in environ_simple
-    assert environ_simple["HTTP_CACHE_CONTROL"] == "max-age=0"
-
-    environ_simplewheel = server.mock.call_args_list[2].args[0]
-    assert "HTTP_CACHE_CONTROL" not in environ_simplewheel
+    requests = {
+        call.args[0]["PATH_INFO"]: call.args[0] for call in server.mock.call_args_list
+    }
+    assert requests["/simple/simple/"]["HTTP_CACHE_CONTROL"] == "max-age=0"
+    assert "HTTP_CACHE_CONTROL" not in requests["/simple/simplewheel/"]
 
 
 def test_refresh_package_not_set_by_default(
@@ -1629,9 +1627,9 @@ def test_install_nonlocal_compatible_wheel_path(
         "--no-index",
         "--only-binary=:all:",
         Path(data.packages) / "simplewheel-2.0-py3-fakeabi-fakeplat.whl",
-        expect_error=(resolver_variant == "resolvelib"),
+        expect_error=(resolver_variant != "legacy"),
     )
-    if resolver_variant == "resolvelib":
+    if resolver_variant != "legacy":
         assert result.returncode == ERROR
     else:
         assert result.returncode == SUCCESS
@@ -2287,14 +2285,14 @@ def test_install_editable_with_wrong_egg_name(
         "--no-build-isolation",
         "--editable",
         path_to_url(str(pkga_path)) + "#egg=pkgb",
-        expect_error=(resolver_variant == "resolvelib"),
+        expect_error=(resolver_variant != "legacy"),
     )
     assert (
         "Generating metadata for package pkgb produced metadata "
         "for project name pkga. Fix your #egg=pkgb "
         "fragments."
     ) in result.stderr
-    if resolver_variant == "resolvelib":
+    if resolver_variant != "legacy":
         assert "has inconsistent" in result.stdout, str(result)
     else:
         assert "Successfully installed pkga" in str(result), str(result)

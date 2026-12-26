@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+import pytest
+
 from tests.lib import PipTestEnvironment, create_basic_wheel_for_package
+from tests.lib.resolver import (
+    yanked_listing,
+)
 
 
 def test_all_releases_allows_prereleases(script: PipTestEnvironment) -> None:
@@ -308,3 +313,77 @@ def test_package_specific_overrides_all_in_requirements_file(
     report = script.pip_install_local_report("-r", req_file, find_links=[])
     assert len(report["install"]) == 1
     assert report["install"][0]["metadata"]["version"] == "1.0"
+
+
+def test_equal_bounds_do_not_admit_a_yanked_file(script: PipTestEnvironment) -> None:
+    listing = yanked_listing(script, [("dep", "2.0", [])])
+
+    script.pip_install_local("dep>=2,<=2", find_links=listing, expect_error=True)
+
+    script.assert_not_installed("dep")
+
+
+@pytest.mark.parametrize("project", ["dep", "app"])
+def test_yanked_constraint_applies_when_the_package_is_needed(
+    script: PipTestEnvironment, project: str
+) -> None:
+    listing = yanked_listing(script, [("dep", "2.0", []), ("app", "1", [])])
+    constraint = script.scratch_path / "constraints.txt"
+    constraint.write_text("dep==2.0\n")
+
+    report = script.pip_install_local_report(
+        "-c",
+        constraint,
+        project,
+        find_links=listing,
+        allow_stderr_warning=project == "dep",
+    )
+
+    (selected,) = report["install"]
+    assert selected["metadata"]["name"] == project
+    assert selected["is_yanked"] is (project == "dep")
+
+
+@pytest.mark.parametrize(
+    "dependency", ['dep==2.0 ; python_version < "2"', 'dep==2.0 ; extra == "unused"']
+)
+def test_inactive_dependency_pin_cannot_grant_permission(
+    script: PipTestEnvironment, dependency: str
+) -> None:
+    listing = yanked_listing(
+        script, [("dep", "2.0", []), ("app", "1.0", ["dep>=2", dependency])]
+    )
+    script.pip_install_local("app", find_links=listing, expect_error=True)
+
+    script.assert_not_installed("app", "dep")
+
+
+@pytest.mark.parametrize("unrelated", [False, True])
+def test_unmatched_yank_cannot_admit_a_prerelease(
+    script: PipTestEnvironment, unrelated: bool
+) -> None:
+    packages = [("dep", "4", ["missing==1"]), ("dep", "4rc1", [])]
+    if unrelated:
+        packages += [("other", "2", []), ("other", "1", [])]
+        yanked = {("other", "2")}
+        roots = ["dep>=3", "other"]
+    else:
+        packages += [("dep", "2", [])]
+        yanked = {("dep", "2")}
+        roots = ["dep>=3"]
+    listing = yanked_listing(script, packages, yanked=yanked)
+
+    script.pip_install_local(*roots, find_links=listing, expect_error=True)
+    script.assert_not_installed("dep")
+
+
+def test_yanked_pin_can_replace_an_installed_version(
+    script: PipTestEnvironment,
+) -> None:
+    installed = create_basic_wheel_for_package(script, "dep", "1.0")
+    script.pip("install", "--no-index", installed)
+    listing = yanked_listing(script, [("dep", "2.0", [])])
+
+    script.pip_install_local("dep==2.0", find_links=listing, allow_stderr_warning=True)
+
+    script.assert_installed(dep="2.0")
