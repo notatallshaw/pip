@@ -388,7 +388,7 @@ def test_show_include_work_dir_pkg(script: PipTestEnvironment) -> None:
     pkg_path = create_test_package_with_setup(script, name="simple", version="1.0")
     script.run("python", "setup.py", "egg_info", expect_stderr=True, cwd=pkg_path)
 
-    script.environ.update({"PYTHONPATH": pkg_path})
+    script.environ["PYTHONPATH"] = str(pkg_path)
 
     # Show should include package simple when run from package directory,
     # when package directory is in PYTHONPATH
@@ -416,7 +416,7 @@ def test_show_deduplicate_requirements(script: PipTestEnvironment) -> None:
     )
     script.run("python", "setup.py", "egg_info", expect_stderr=True, cwd=pkg_path)
 
-    script.environ.update({"PYTHONPATH": pkg_path})
+    script.environ["PYTHONPATH"] = str(pkg_path)
 
     result = script.pip("show", "simple", cwd=pkg_path)
     lines = result.stdout.splitlines()
@@ -437,7 +437,7 @@ def test_show_populate_homepage_from_project_urls(
         project_urls={project_url: "https://example.com"},
     )
     script.run("python", "setup.py", "egg_info", expect_stderr=True, cwd=pkg_path)
-    script.environ.update({"PYTHONPATH": pkg_path})
+    script.environ["PYTHONPATH"] = str(pkg_path)
 
     result = script.pip("show", "simple", cwd=pkg_path)
     lines = result.stdout.splitlines()

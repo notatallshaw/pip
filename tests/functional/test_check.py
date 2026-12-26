@@ -338,7 +338,7 @@ def test_check_include_work_dir_pkg(script: PipTestEnvironment) -> None:
 
     script.run("python", "setup.py", "egg_info", expect_stderr=True, cwd=pkg_path)
 
-    script.environ.update({"PYTHONPATH": pkg_path})
+    script.environ["PYTHONPATH"] = str(pkg_path)
 
     # Check should mention about missing requirement simple
     # when run from package directory, when package directory

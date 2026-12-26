@@ -342,8 +342,9 @@ def test_wheel_record_lines_in_deterministic_order(
     result.did_create(dist_info_folder)
     result.did_create(record_path)
 
-    record_path = result.files_created[record_path].full
-    record_lines = [p for p in Path(record_path).read_text().split("\n") if p]
+    record_file = script.base_path / record_path
+    record_lines = [p for p in record_file.read_text().split("\n") if p]
+
     assert record_lines == sorted(record_lines)
 
 

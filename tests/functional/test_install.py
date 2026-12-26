@@ -1785,7 +1785,7 @@ def _test_install_editable_with_prefix(
     # make sure target path is in PYTHONPATH
     pythonpath = script.scratch_path / site_packages
     pythonpath.mkdir(parents=True)
-    script.environ["PYTHONPATH"] = pythonpath
+    script.environ["PYTHONPATH"] = str(pythonpath)
 
     # install pkga package into the absolute prefix directory
     prefix_path = script.scratch_path / "prefix"
