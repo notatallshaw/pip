@@ -9,12 +9,14 @@ import shutil
 import sys
 import sysconfig
 import tempfile
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any
 from unittest.mock import Mock
 
 import pytest
 
+from pip._internal import locations
 from pip._internal.locations import SCHEME_KEYS, _should_use_sysconfig, get_scheme
 
 if sys.platform == "win32":
@@ -97,6 +99,22 @@ class TestLocations:
             sysconfig, "_PIP_USE_SYSCONFIG", vendor_value, raising=False
         )
         assert _should_use_sysconfig() is bool(vendor_value)
+
+
+def test_get_scheme_with_distutils_header_mismatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Supply the legacy paths even on Python versions without distutils.
+    legacy = replace(get_scheme("example"), headers=str(tmp_path / "include"))
+    distutils = Mock()
+    distutils.get_scheme.return_value = legacy
+    distutils.distutils_scheme.return_value = asdict(legacy)
+    monkeypatch.setattr(locations, "_distutils", distutils, raising=False)
+    monkeypatch.setattr(locations, "_USE_SYSCONFIG", False)
+
+    scheme = get_scheme("example")
+
+    assert scheme == legacy
 
 
 class TestDistutilsScheme:
