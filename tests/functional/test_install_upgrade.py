@@ -10,6 +10,7 @@ from tests.lib import (
     ResolverVariant,
     TestData,
     assert_all_changes,
+    create_basic_wheel_for_package,
     pyversion,  # noqa: F401
 )
 from tests.lib.local_repos import local_checkout
@@ -428,3 +429,70 @@ def test_modifying_pip_presents_error(script: PipTestEnvironment) -> None:
 
     assert "python.exe" in result.stderr or "python.EXE" in result.stderr, str(result)
     assert " -m " in result.stderr, str(result)
+
+
+def _install_before_upgrade(
+    script: PipTestEnvironment, *, reject_all: bool = False
+) -> None:
+    installed = create_basic_wheel_for_package(script, "app", "1")
+    script.pip("install", "--no-index", installed)
+
+    for version in ("2", "3"):
+        metadata: dict[str, str | list[str]] = (
+            {"Requires-Dist": "broken>=?"} if reject_all or version == "3" else {}
+        )
+        make_wheel("app", version, metadata_updates=metadata).save_to_dir(
+            script.scratch_path
+        )
+
+
+@pytest.mark.parametrize("route", ["upgrade", "constraint", "dependency", "extra-base"])
+def test_invalid_candidate_metadata_allows_a_working_upgrade(
+    script: PipTestEnvironment, route: str
+) -> None:
+    _install_before_upgrade(script)
+
+    args: list[str | Path]
+    if route == "constraint":
+        constraint = script.scratch_path / "constraints.txt"
+        constraint.write_text("app>=2,<4\n")
+        args = ["--constraint", constraint, "app"]
+    elif route == "dependency":
+        create_basic_wheel_for_package(script, "bridge", "1", depends=["app>=2,<4"])
+        args = ["app", "bridge"]
+    elif route == "extra-base":
+        args = ["app[feature]", "app>=2,<4"]
+    else:
+        args = ["--upgrade", "app"]
+
+    result = script.pip_install_local(
+        *args, find_links=script.scratch_path, allow_stderr_warning=True
+    )
+
+    assert (
+        result.stderr.count("Ignoring version 3 of app since it has invalid metadata")
+        == 1
+    )
+    script.assert_installed(app="2")
+
+
+def test_excluded_installation_does_not_repeat_metadata_rejections_on_failure(
+    script: PipTestEnvironment,
+) -> None:
+    _install_before_upgrade(script, reject_all=True)
+
+    result = script.pip_install_local(
+        "app>=2,<4",
+        find_links=script.scratch_path,
+        build_isolation=True,
+        expect_error=True,
+    )
+
+    for version in ("2", "3"):
+        assert (
+            result.stderr.count(
+                f"Ignoring version {version} of app since it has invalid metadata"
+            )
+            == 1
+        )
+    script.assert_installed(app="1")
