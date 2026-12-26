@@ -132,16 +132,17 @@ class SimpleWheelCache(Cache):
         package_name: str | None,
         supported_tags: list[Tag],
     ) -> Link:
-        candidates = []
-
-        if link.is_existing_dir():
-            return link
-        if not package_name:
+        if link.is_existing_dir() or not package_name:
             return link
 
         canonical_package_name = canonicalize_name(package_name)
+        cached = self._get_candidates(link, canonical_package_name)
+        if not cached:
+            return link
+
+        candidates = []
         supported_tags_set = set(supported_tags)
-        for wheel_name, wheel_dir in self._get_candidates(link, canonical_package_name):
+        for wheel_name, wheel_dir in cached:
             try:
                 wheel = Wheel(wheel_name)
             except InvalidWheelFilename:

@@ -5,7 +5,6 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-from pip._vendor.packaging.specifiers import SpecifierSet
 from pip._vendor.packaging.tags import Tag
 from pip._vendor.packaging.utils import canonicalize_name
 from pip._vendor.packaging.version import parse as parse_version
@@ -198,6 +197,18 @@ class TestWheel:
             finder.find_requirement(req, True)
 
 
+def _assert_candidate_order(
+    links: list[InstallationCandidate], valid_tags: list[Tag]
+) -> None:
+    with patch(
+        "pip._internal.models.target_python.get_supported", return_value=valid_tags
+    ):
+        evaluator = CandidateEvaluator.create("my-project")
+
+    assert sorted(links, key=evaluator._sort_key, reverse=True) == links
+    assert sorted(reversed(links), key=evaluator._sort_key, reverse=True) == links
+
+
 class TestCandidateEvaluator:
     def test_link_sorting(self) -> None:
         """
@@ -231,18 +242,8 @@ class TestCandidateEvaluator:
             Tag("pyT", "TEST", "any"),
             Tag("pyT", "none", "any"),
         ]
-        specifier = SpecifierSet()
-        evaluator = CandidateEvaluator(
-            "my-project",
-            supported_tags=valid_tags,
-            specifier=specifier,
-        )
-        sort_key = evaluator._sort_key
-        results = sorted(links, key=sort_key, reverse=True)
-        results2 = sorted(reversed(links), key=sort_key, reverse=True)
 
-        assert links == results, results
-        assert links == results2, results2
+        _assert_candidate_order(links, valid_tags)
 
     def test_link_sorting_wheels_with_build_tags(self) -> None:
         """Verify build tags affect sorting."""
@@ -299,17 +300,8 @@ class TestCandidateEvaluator:
             Tag("py3", "abi3", "linux_i386"),
             Tag("py3", "any", "none"),
         ]
-        evaluator = CandidateEvaluator(
-            "my-project",
-            supported_tags=valid_tags,
-            specifier=SpecifierSet(),
-        )
-        sort_key = evaluator._sort_key
-        results = sorted(links, key=sort_key, reverse=True)
-        results2 = sorted(reversed(links), key=sort_key, reverse=True)
 
-        assert links == results, results
-        assert links == results2, results2
+        _assert_candidate_order(links, valid_tags)
 
 
 def test_finder_priority_file_over_page(data: TestData) -> None:
@@ -334,33 +326,36 @@ def test_finder_priority_file_over_page(data: TestData) -> None:
     assert found.link.url.startswith("file://")
 
 
-def test_finder_priority_nonegg_over_eggfragments() -> None:
-    """Test PackageFinder prefers non-egg links over "#egg=" links"""
+@pytest.mark.parametrize("egg_first", [False, True])
+def test_finder_priority_nonegg_over_eggfragments(egg_first: bool) -> None:
+    archive = "http://foo/bar-1.0.tar.gz"
+    egg = "http://foo/bar.py#egg=bar-1.0"
+    finder = make_test_finder([egg, archive] if egg_first else [archive, egg])
     req = install_req_from_line("bar==1.0")
-    links = ["http://foo/bar.py#egg=bar-1.0", "http://foo/bar-1.0.tar.gz"]
-    name = req.name
-    assert name == "bar"
+    assert req.name == "bar"
 
-    finder = make_test_finder(links)
-    all_versions = finder.find_all_candidates(name)
-    assert all_versions[0].link.url.endswith("tar.gz")
-    assert all_versions[1].link.url.endswith("#egg=bar-1.0")
-
+    versions = finder.find_all_candidates(req.name)
     found = finder.find_requirement(req, False)
 
+    assert [candidate.link.url for candidate in versions] == [archive, egg]
     assert found is not None
-    assert found.link.url.endswith("tar.gz")
+    assert found.link.url == archive
 
-    links.reverse()
 
-    finder = make_test_finder(links)
-    all_versions = finder.find_all_candidates(name)
-    assert all_versions[0].link.url.endswith("tar.gz")
-    assert all_versions[1].link.url.endswith("#egg=bar-1.0")
-    found = finder.find_requirement(req, False)
+def test_finder_checks_each_url_once_as_it_reads_the_links() -> None:
+    finder = make_test_finder()
+    evaluator = finder.make_link_evaluator("pkg")
+    url = "https://example.org/pkg-1.tar.gz"
 
-    assert found is not None
-    assert found.link.url.endswith("tar.gz")
+    def links() -> Iterable[Link]:
+        yield Link(url, requires_python="<1")
+
+        # The first link must already have been checked before reading the next.
+        assert finder.requires_python_skipped_reasons()
+        yield Link(url)
+
+    # The duplicate cannot replace the first link's Python restriction.
+    assert not finder.evaluate_links(evaluator, links())
 
 
 def test_finder_only_installs_stable_releases(data: TestData) -> None:

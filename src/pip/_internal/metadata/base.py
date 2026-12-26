@@ -384,7 +384,9 @@ class BaseDistribution(Protocol):
     def _metadata_impl(self) -> email.message.Message:
         raise NotImplementedError()
 
-    @functools.cached_property
+    _cached_metadata: email.message.Message | None = None
+
+    @property
     def metadata(self) -> email.message.Message:
         """Metadata of distribution parsed from e.g. METADATA or PKG-INFO.
 
@@ -393,9 +395,12 @@ class BaseDistribution(Protocol):
         :raises NoneMetadataError: If the metadata file is available, but does
             not contain valid metadata.
         """
-        metadata = self._metadata_impl()
-        self._add_egg_info_requires(metadata)
-        return metadata
+        if self._cached_metadata is None:
+            metadata = self._metadata_impl()
+            self._add_egg_info_requires(metadata)
+            self._cached_metadata = metadata
+
+        return self._cached_metadata
 
     @property
     def metadata_dict(self) -> dict[str, Any]:
@@ -416,9 +421,8 @@ class BaseDistribution(Protocol):
     @property
     def raw_name(self) -> str:
         """Value of "Name:" in distribution metadata."""
-        # The metadata should NEVER be missing the Name: key, but if it somehow
-        # does, fall back to the known canonical name.
-        return self.metadata.get("Name", self.canonical_name)
+        name = self.metadata.get("Name")
+        return self.canonical_name if name is None else name
 
     @property
     def requires_python(self) -> SpecifierSet:

@@ -28,6 +28,17 @@ def test_subdirectory_fragment(tmp_path: Path) -> None:
     assert wc.get_path_for_link(link1) != wc.get_path_for_link(link2)
 
 
+def test_cache_miss_does_not_scan_supported_tags(tmp_path: Path) -> None:
+    class UnusedTags(list[Tag]):
+        def __iter__(self) -> NoReturn:
+            raise AssertionError("No wheel needs a compatibility check")
+
+    cache = SimpleWheelCache(str(tmp_path))
+    link = Link("https://example.org/demo.tar.gz")
+
+    assert cache.get(link, "demo", UnusedTags()) is link
+
+
 def test_wheel_name_filter(tmpdir: Path) -> None:
     """
     Test the wheel cache filters on wheel name when several wheels

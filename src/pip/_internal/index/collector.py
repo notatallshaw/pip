@@ -209,10 +209,11 @@ def with_cached_index_content(fn: ParseLinks) -> ParseLinks:
         return list(fn(cacheable_page.page))
 
     @functools.wraps(fn)
-    def wrapper_wrapper(page: IndexContent) -> list[Link]:
+    def wrapper_wrapper(page: IndexContent) -> Iterable[Link]:
         if page.cache_link_parsing:
             return wrapper(CacheablePageContent(page))
-        return list(fn(page))
+
+        return fn(page)
 
     return wrapper_wrapper
 

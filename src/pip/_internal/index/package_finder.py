@@ -8,14 +8,13 @@ import functools
 import itertools
 import logging
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
 )
 
 from pip._vendor.packaging import specifiers
-from pip._vendor.packaging.tags import Tag
 from pip._vendor.packaging.utils import NormalizedName, canonicalize_name
 from pip._vendor.packaging.version import InvalidVersion, _BaseVersion
 from pip._vendor.packaging.version import parse as parse_version
@@ -437,11 +436,9 @@ class CandidateEvaluator:
         if specifier is None:
             specifier = specifiers.SpecifierSet()
 
-        supported_tags = target_python.get_sorted_tags()
-
         return cls(
             project_name=project_name,
-            supported_tags=supported_tags,
+            target_python=target_python,
             specifier=specifier,
             prefer_binary=prefer_binary,
             release_control=release_control,
@@ -451,28 +448,19 @@ class CandidateEvaluator:
     def __init__(
         self,
         project_name: str,
-        supported_tags: list[Tag],
+        target_python: TargetPython,
         specifier: specifiers.BaseSpecifier,
         prefer_binary: bool = False,
         release_control: ReleaseControl | None = None,
         hashes: Hashes | None = None,
     ) -> None:
-        """
-        :param supported_tags: The PEP 425 tags supported by the target
-            Python in order of preference (most preferred first).
-        """
         self._release_control = release_control
         self._hashes = hashes
         self._prefer_binary = prefer_binary
         self._project_name = project_name
         self._specifier = specifier
-        self._supported_tags = supported_tags
-        # Since the index of the tag in the _supported_tags list is used
-        # as a priority, precompute a map from tag to index/priority to be
-        # used in wheel.find_most_preferred_tag.
-        self._wheel_tag_preferences = {
-            tag: idx for idx, tag in enumerate(supported_tags)
-        }
+        self._supported_tags = target_python.get_sorted_tags()
+        self._wheel_tag_preferences = target_python.get_tag_priorities()
 
     def get_applicable_candidates(
         self,
@@ -794,21 +782,22 @@ class PackageFinder:
             uploaded_prior_to=self._uploaded_prior_to,
         )
 
-    def _sort_links(self, links: Iterable[Link]) -> list[Link]:
-        """
-        Returns elements of links in order, non-egg links first, egg links
-        second, while eliminating duplicates
-        """
-        eggs, no_eggs = [], []
-        seen: set[Link] = set()
+    def _sort_links(self, links: Iterable[Link]) -> Iterator[Link]:
+        """Yield each URL once, leaving links with egg fragments until last."""
+        # Keep only the URL for deduplication so skipped links can be released.
+        seen: set[str] = set()
+        eggs = []
         for link in links:
-            if link not in seen:
-                seen.add(link)
-                if link.egg_fragment:
-                    eggs.append(link)
-                else:
-                    no_eggs.append(link)
-        return no_eggs + eggs
+            if link.url in seen:
+                continue
+
+            seen.add(link.url)
+            if link.egg_fragment:
+                eggs.append(link)
+            else:
+                yield link
+
+        yield from eggs
 
     def _log_skipped_link(self, link: Link, result: LinkType, detail: str) -> None:
         # Put the link at the end so the reason is more visible and because
@@ -869,15 +858,9 @@ class PackageFinder:
         if index_response is None:
             return []
 
-        page_links = list(parse_links(index_response))
-
+        page_links = parse_links(index_response)
         with indent_log():
-            package_links = self.evaluate_links(
-                link_evaluator,
-                links=page_links,
-            )
-
-        return package_links
+            return self.evaluate_links(link_evaluator, page_links)
 
     def found_no_candidates(self, project_name: str) -> bool:
         """Only report an empty search if we actually looked up the project."""

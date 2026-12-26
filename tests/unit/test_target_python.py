@@ -126,3 +126,15 @@ class TestTargetPython:
         }
         actual = target_python.get_unsorted_tags()
         assert actual == {Tag("py2", "none", "any"), Tag("py3", "none", "any")}
+
+    def test_tag_priorities_follow_the_selected_target(self) -> None:
+        windows = TargetPython(platforms=["win_amd64"])
+        linux = TargetPython(platforms=["linux_x86_64"])
+
+        priorities = windows.get_tag_priorities()
+
+        assert priorities == {
+            tag: index for index, tag in enumerate(windows.get_sorted_tags())
+        }
+        assert windows.get_tag_priorities() is priorities
+        assert linux.get_tag_priorities() != priorities
