@@ -1317,6 +1317,7 @@ use_new_feature: Callable[..., Option] = partial(
     choices=[
         "fast-deps",
         "inprocess-build-deps",
+        "nab",
         "venv-isolation",
     ]
     + ALWAYS_ENABLED_FEATURES,
