@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import email.message
+import logging
 import os
 import shutil
 import sys
@@ -136,6 +137,22 @@ class TestRequirementSet:
                 ignore_requires_python=False,
                 force_reinstall=False,
             )
+
+    def test_log_preparing_link_after_logs_are_enabled(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        parent = install_req_from_line("parent")
+        req = install_req_from_line(
+            "demo @ https://example.org/demo-1-py3-none-any.whl", comes_from=parent
+        )
+        with self._basic_resolver(make_test_finder()) as resolver:
+            with caplog.at_level(logging.WARNING):
+                resolver.preparer._log_preparing_link(req)
+
+            with caplog.at_level(logging.INFO):
+                resolver.preparer._log_preparing_link(req)
+
+        assert any("demo" in line and "parent" in line for line in caplog.messages)
 
     def test_no_reuse_existing_build_dir(self, data: TestData) -> None:
         """Test prepare_files raise exception with previous build dir"""
@@ -780,6 +797,29 @@ class TestInstallRequirement:
             req = install_req_from_line(line, comes_from="")
             assert str(req.markers) == str(Marker(markers))
             assert not req.match_markers()
+
+    def test_parent_path_beyond_recursion_limit(self) -> None:
+        source = "-r requirements.txt (line 1)"
+        req = install_req_from_line("root", comes_from=source)
+        depth = sys.getrecursionlimit() + 1
+        for _ in range(depth):
+            req = InstallRequirement(get_requirement("child"), comes_from=req)
+
+        path = "->".join(["child"] * (depth - 1) + ["root", source])
+        assert str(req) == f"child (from {path})"
+
+    def test_parent_path_stops_at_a_cycle(self) -> None:
+        root = install_req_from_line("root")
+        child = install_req_from_line("child", comes_from=root)
+        root.comes_from = child
+
+        assert str(child) == "child (from root)"
+
+    def test_parent_path_redacts_direct_urls(self) -> None:
+        parent = install_req_from_line("parent @ https://user:password@example.org/pkg")
+        req = install_req_from_line("child", comes_from=parent)
+
+        assert str(req) == "child (from parent @ https://user:****@example.org/pkg)"
 
     def test_format_without_marker_keeps_comes_from(self) -> None:
         ireq = InstallRequirement(
