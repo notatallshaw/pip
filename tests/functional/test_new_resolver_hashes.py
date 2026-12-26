@@ -1,5 +1,6 @@
 import collections
 import hashlib
+from pathlib import Path
 
 import pytest
 
@@ -8,10 +9,11 @@ from tests.lib import (
     create_basic_sdist_for_package,
     create_basic_wheel_for_package,
 )
+from tests.lib.wheel import make_wheel
 
 _FindLinks = collections.namedtuple(
     "_FindLinks",
-    "index_html sdist_hash wheel_hash",
+    "index_html sdist_hash wheel_hash sdist_sha384",
 )
 
 
@@ -19,7 +21,8 @@ def _create_find_links(script: PipTestEnvironment) -> _FindLinks:
     sdist_path = create_basic_sdist_for_package(script, "base", "0.1.0")
     wheel_path = create_basic_wheel_for_package(script, "base", "0.1.0")
 
-    sdist_hash = hashlib.sha256(sdist_path.read_bytes()).hexdigest()
+    sdist = sdist_path.read_bytes()
+    sdist_hash = hashlib.sha256(sdist).hexdigest()
     wheel_hash = hashlib.sha256(wheel_path.read_bytes()).hexdigest()
 
     index_html = script.scratch_path / "index.html"
@@ -29,7 +32,9 @@ def _create_find_links(script: PipTestEnvironment) -> _FindLinks:
         <a href="{wheel_path.as_uri()}#sha256={wheel_hash}">{wheel_path.stem}</a>
         """.strip())
 
-    return _FindLinks(index_html, sdist_hash, wheel_hash)
+    return _FindLinks(
+        index_html, sdist_hash, wheel_hash, hashlib.sha384(sdist).hexdigest()
+    )
 
 
 @pytest.mark.parametrize(
@@ -144,6 +149,22 @@ def test_new_resolver_hash_intersect(
     )
 
     assert message.format(name="base") in result.stdout, str(result)
+
+
+def test_index_can_rank_files_with_one_of_two_required_algorithms(
+    script: PipTestEnvironment,
+) -> None:
+    # The index advertises only SHA-256. Both digests identify the source archive.
+    links = _create_find_links(script)
+    requirements = script.scratch_path / "requirements.txt"
+    requirements.write_text(
+        f"base==0.1.0 --hash=sha256:{links.sdist_hash}\n"
+        f"base==0.1.0 --hash=sha384:{links.sdist_sha384}\n"
+    )
+
+    script.pip_install_local("-r", requirements, find_links=links.index_html)
+
+    script.assert_installed(base="0.1.0")
 
 
 def test_new_resolver_hash_intersect_from_constraint(
@@ -269,10 +290,7 @@ def test_new_resolver_hash_intersect_empty_from_constraint(
         expect_error=True,
     )
 
-    message = (
-        "Hashes are required in --require-hashes mode, but they are missing "
-        "from some requirements."
-    )
+    message = "THESE PACKAGES DO NOT MATCH THE HASHES FROM THE REQUIREMENTS FILE."
     assert message in result.stderr, str(result)
 
 
@@ -443,3 +461,149 @@ def test_new_resolver_hash_with_extras(script: PipTestEnvironment) -> None:
         child="0.1.0",
         extra="0.1.0",
     )
+
+
+@pytest.mark.parametrize("direct", [False, True])
+@pytest.mark.parametrize("constraint", [False, True])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_conflicting_hashes_always_reject_the_wheel(
+    script: PipTestEnvironment, direct: bool, constraint: bool, reverse: bool
+) -> None:
+    wheel = create_basic_wheel_for_package(script, "dep", "1")
+    digest = hashlib.sha256(wheel.read_bytes()).hexdigest()
+    source = f"dep @ {wheel.as_uri()}" if direct else "dep==1"
+    first, second = (digest, "0" * 64) if reverse else ("0" * 64, digest)
+    path = script.scratch_path / "requirements.txt"
+    path.write_text(f"{source} --hash=sha256:{first}\n")
+    other = script.scratch_path / "other.txt"
+    other.write_text(f"{source} --hash=sha256:{second}\n")
+
+    result = script.pip_install_local(
+        "-r",
+        path,
+        "-c" if constraint else "-r",
+        other,
+        find_links=script.scratch_path,
+        expect_error=True,
+    )
+
+    assert "THESE PACKAGES DO NOT MATCH THE HASHES" in result.stderr
+    script.assert_not_installed("dep")
+
+
+@pytest.mark.parametrize("constraint_input", ["dep==1", "dep @ {url}"])
+@pytest.mark.parametrize("correct", [True, False])
+def test_sdist_checks_hashes_from_both_inputs(
+    script: PipTestEnvironment, constraint_input: str, correct: bool
+) -> None:
+    source = create_basic_sdist_for_package(script, "dep", "1")
+    content = source.read_bytes()
+    digest = hashlib.sha512(content).hexdigest() if correct else "0" * 128
+    constraint = script.scratch_path / "constraints.txt"
+    name = constraint_input.format(url=source.as_uri())
+    constraint.write_text(f"{name} --hash=sha512:{digest}\n")
+    requirement = script.scratch_path / "requirements.txt"
+    requirement.write_text(
+        f"{source.as_uri()} --hash=sha256:{hashlib.sha256(content).hexdigest()}\n"
+    )
+
+    result = script.pip_install_local(
+        "-c",
+        constraint,
+        "-r",
+        requirement,
+        find_links=script.scratch_path,
+        expect_error=not correct,
+    )
+
+    if correct:
+        script.assert_installed(dep="1")
+    else:
+        assert "THESE PACKAGES DO NOT MATCH THE HASHES" in result.stderr
+        script.assert_not_installed("dep")
+
+
+def test_constraint_hash_checks_the_source_of_a_cached_built_wheel(
+    script: PipTestEnvironment,
+) -> None:
+    supplied = create_basic_sdist_for_package(script, "dep", "1")
+    cache = script.scratch_path / "cache"
+    script.pip(
+        "wheel",
+        "--no-index",
+        "--no-deps",
+        "--no-build-isolation",
+        "--cache-dir",
+        str(cache),
+        str(supplied),
+    )
+    assert list(cache.rglob("dep-1-*.whl"))
+    digest = hashlib.sha256(supplied.read_bytes()).hexdigest()
+    constraints = script.scratch_path / "constraints.txt"
+    constraints.write_text(f"dep @ {supplied.as_uri()} --hash=sha256:{digest}\n")
+
+    script.pip_install_local(
+        "--ignore-installed",
+        "-c",
+        str(constraints),
+        "--cache-dir",
+        str(cache),
+        supplied.as_uri(),
+        find_links=script.scratch_path,
+    )
+
+    script.assert_installed(dep="1")
+    script.pip("check")
+
+
+@pytest.mark.parametrize("correct_hash", [False, True])
+def test_root_fragment_does_not_widen_input_checksum_intersection(
+    script: PipTestEnvironment, *, correct_hash: bool
+) -> None:
+    supplied = Path(make_wheel("dep", "1").save_to_dir(script.scratch_path))
+    content = supplied.read_bytes()
+    sha256 = hashlib.sha256(content).hexdigest()
+    sha512 = hashlib.sha512(content).hexdigest()
+    wrong = "0" * 128
+    requirements = script.scratch_path / "requirements.txt"
+    requirements.write_text(
+        f"dep @ {supplied.as_uri()}#sha256={sha256} "
+        f"--hash=sha512:{sha512} --hash=sha512:{wrong}\n"
+    )
+    constraints = script.scratch_path / "constraints.txt"
+    constraints.write_text(
+        f"dep @ {supplied.as_uri()}#sha512={sha512 if correct_hash else wrong}\n"
+    )
+
+    result = script.pip_install_local(
+        "--ignore-installed",
+        "-c",
+        str(constraints),
+        "-r",
+        str(requirements),
+        find_links=script.scratch_path,
+        expect_error=not correct_hash,
+    )
+
+    if correct_hash:
+        script.assert_installed(dep="1")
+    else:
+        assert "THESE PACKAGES DO NOT MATCH THE HASHES" in result.stderr
+        script.assert_not_installed("dep")
+
+
+def test_selected_dependency_fragment_is_checked(script: PipTestEnvironment) -> None:
+    supplied = create_basic_wheel_for_package(script, "dep", "1")
+    create_basic_wheel_for_package(
+        script, "app", "1", depends=[f"dep @ {supplied.as_uri()}#sha256={'0' * 64}"]
+    )
+
+    result = script.pip_install_local(
+        "app",
+        f"dep @ {supplied.as_uri()}",
+        find_links=script.scratch_path,
+        expect_error=True,
+    )
+
+    assert "THESE PACKAGES DO NOT MATCH THE HASHES" in result.stderr
+    script.assert_not_installed("app", "dep")

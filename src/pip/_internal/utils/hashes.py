@@ -22,75 +22,79 @@ STRONG_HASHES = ["sha256", "sha384", "sha512"]
 
 
 class Hashes:
-    """A wrapper that builds multiple hashes at once and checks them against
-    known-good values
-
-    """
+    """Accept any digest on one input line and require a match for every line."""
 
     def __init__(self, hashes: dict[str, list[str]] | None = None) -> None:
-        """
-        :param hashes: A dict of algorithm names pointing to lists of allowed
-            hex digests
-        """
-        allowed = {}
-        if hashes is not None:
-            for alg, keys in hashes.items():
-                # Make sure values are always sorted (to ease equality checks)
-                allowed[alg] = [k.lower() for k in sorted(keys)]
-        self._allowed = allowed
+        self._groups: tuple[dict[str, list[str]], ...] = ()
+        if hashes:
+            allowed = {
+                algorithm: sorted(value.lower() for value in values)
+                for algorithm, values in hashes.items()
+            }
+            self._groups = (allowed,)
 
     def __and__(self, other: Hashes) -> Hashes:
         if not isinstance(other, Hashes):
             return NotImplemented
-
-        # If either of the Hashes object is entirely empty (i.e. no hash
-        # specified at all), all hashes from the other object are allowed.
         if not other:
             return self
         if not self:
             return other
 
-        # Otherwise only hashes that present in both objects are allowed.
-        new = {}
-        for alg, values in other._allowed.items():
-            if alg not in self._allowed:
-                continue
-            new[alg] = [v for v in values if v in self._allowed[alg]]
-        return Hashes(new)
+        # Keep each set of alternatives once. Repeating a line must not
+        # give its matching files a higher priority.
+        combined = Hashes()
+        combined._groups = self._groups + tuple(
+            group for group in other._groups if group not in self._groups
+        )
+        return combined
 
     @property
     def digest_count(self) -> int:
-        return sum(len(digests) for digests in self._allowed.values())
+        """Count the remaining candidate digests per algorithm."""
+        if len(self._groups) == 1:
+            return sum(map(len, self._groups[0].values()))
+
+        allowed: dict[str, set[str]] = {}
+        for group in self._groups:
+            for name, values in group.items():
+                if name in allowed:
+                    allowed[name].intersection_update(values)
+                else:
+                    allowed[name] = set(values)
+
+        return sum(map(len, allowed.values()))
 
     def is_hash_allowed(self, hash_name: str, hex_digest: str) -> bool:
-        """Return whether the given hex digest is allowed."""
-        return hex_digest in self._allowed.get(hash_name, [])
+        return bool(self) and all(
+            hex_digest in group.get(hash_name, ()) for group in self._groups
+        )
 
     def check_against_chunks(self, chunks: Iterable[bytes]) -> None:
-        """Check good hashes against ones built from iterable of chunks of
-        data.
-
-        Raise HashMismatch if none match.
-
-        """
+        """Read the archive once, computing each requested digest once."""
         gots = {}
-        for hash_name in self._allowed.keys():
-            try:
-                gots[hash_name] = hashlib.new(hash_name)
-            except (ValueError, TypeError):
-                raise InstallationError(f"Unknown hash name: {hash_name}")
+        for group in self._groups:
+            for algorithm in group:
+                if algorithm in gots:
+                    continue
+
+                try:
+                    gots[algorithm] = hashlib.new(algorithm)
+                except (ValueError, TypeError):
+                    raise InstallationError(f"Unknown hash name: {algorithm}")
 
         for chunk in chunks:
-            for hash in gots.values():
-                hash.update(chunk)
+            for digest in gots.values():
+                digest.update(chunk)
 
-        for hash_name, got in gots.items():
-            if got.hexdigest() in self._allowed[hash_name]:
-                return
-        self._raise(gots)
+        for group in self._groups:
+            if not any(
+                gots[name].hexdigest() in values for name, values in group.items()
+            ):
+                self._raise(group, gots)
 
-    def _raise(self, gots: dict[str, _Hash]) -> NoReturn:
-        raise HashMismatch(self._allowed, gots)
+    def _raise(self, allowed: dict[str, list[str]], gots: dict[str, _Hash]) -> NoReturn:
+        raise HashMismatch(allowed, gots)
 
     def check_against_file(self, file: BinaryIO) -> None:
         """Check good hashes against a file-like object
@@ -104,30 +108,39 @@ class Hashes:
         with open(path, "rb") as file:
             return self.check_against_file(file)
 
+    def match_count(self, hashes: Mapping[str, str]) -> int:
+        """Count distinct matching lines, giving no preference to a known mismatch."""
+        matches = 0
+        for group in self._groups:
+            if any(hashes.get(name) in values for name, values in group.items()):
+                matches += 1
+            elif group.keys() <= hashes.keys():
+                # The index lists every algorithm on this line and none match.
+                return 0
+
+        return matches
+
     def has_one_of(self, hashes: Mapping[str, str]) -> bool:
-        """Return whether any of the given hashes are allowed."""
-        for hash_name, hex_digest in hashes.items():
-            if self.is_hash_allowed(hash_name, hex_digest):
-                return True
-        return False
+        """A cached archive needs a matching digest on every input line."""
+        return bool(self) and self.match_count(hashes) == len(self._groups)
 
     def __bool__(self) -> bool:
-        """Return whether I know any known-good hashes."""
-        return bool(self._allowed)
+        return bool(self._groups)
 
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, Hashes):
             return NotImplemented
-        return self._allowed == other._allowed
+
+        return self._groups == other._groups
 
     def __hash__(self) -> int:
+        if not self._groups:
+            return hash(())
+
         return hash(
-            ",".join(
-                sorted(
-                    ":".join((alg, digest))
-                    for alg, digest_list in self._allowed.items()
-                    for digest in digest_list
-                )
+            tuple(
+                tuple((name, tuple(values)) for name, values in sorted(group.items()))
+                for group in self._groups
             )
         )
 
@@ -146,5 +159,5 @@ class MissingHashes(Hashes):
         # empty list, it will never match, so an error will always raise.
         super().__init__(hashes={FAVORITE_HASH: []})
 
-    def _raise(self, gots: dict[str, _Hash]) -> NoReturn:
+    def _raise(self, allowed: dict[str, list[str]], gots: dict[str, _Hash]) -> NoReturn:
         raise HashMissing(gots[FAVORITE_HASH].hexdigest())

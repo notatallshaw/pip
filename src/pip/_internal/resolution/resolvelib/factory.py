@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import contextlib
-import copy
 import functools
 import logging
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
@@ -23,6 +22,7 @@ from pip._vendor.rich.markup import escape
 from pip._internal.cache import CacheEntry, WheelCache
 from pip._internal.exceptions import (
     DistributionNotFound,
+    HashError,
     InstallationError,
     InvalidInstalledPackage,
     MetadataInconsistent,
@@ -109,6 +109,7 @@ class Factory:
         self._force_reinstall = force_reinstall
         self._ignore_requires_python = ignore_requires_python
 
+        self._input_options: dict[str, Constraint] = {}
         self._invalid_versions: set[tuple[NormalizedName, Version, bool]] = set()
         self._build_failures: Cache[InstallationError] = {}
         self._link_candidate_cache: Cache[LinkCandidate] = {}
@@ -203,6 +204,82 @@ class Factory:
             return base
         return self._make_extras_candidate(base, extras, comes_from=template)
 
+    def input_hashes(
+        self, name: NormalizedName | None, link: Link, template: InstallRequirement
+    ) -> Hashes | None:
+        """Combine hashes declared for this source before preparing the distribution."""
+        if name is not None:
+            policy = self._input_options.get(name)
+        else:
+            # An unnamed archive may be named by a matching URL constraint.
+            policies = [
+                value
+                for value in self._input_options.values()
+                if value.links and value.allows_link(link)
+            ]
+            if len(policies) != 1:
+                return None
+
+            policy = policies[0]
+
+        if policy is None or not policy.hashes or not policy.allows_link(link):
+            return None
+
+        # Named inputs already participated in the intersection.
+        if template.name is not None:
+            return policy.hashes
+
+        return policy.hashes & template.hashes(trust_internet=False)
+
+    def check_source_hashes(
+        self, candidate: LinkCandidate, requirement: InstallRequirement
+    ) -> None:
+        """Check hashes learned after choosing the archive for preparation."""
+        link = requirement.link
+        if link is None or link.is_vcs or link.is_existing_dir():
+            return
+
+        prepared = candidate.get_install_requirement()
+        if requirement.name is None:
+            # Metadata can reveal a constraint on an initially unnamed archive.
+            hashes = self.input_hashes(candidate.project_name, link, requirement)
+            if not hashes or hashes == prepared.input_hashes:
+                return
+        elif not requirement.user_supplied and link.hash:
+            # Dependency URLs can supply another digest of the same file.
+            hashes = link.as_hashes()
+            if prepared.input_hashes == hashes or (
+                prepared.input_hashes is None and link == candidate.source_link
+            ):
+                return
+        else:
+            return
+
+        if prepared.needs_more_preparation:
+            self.preparer.prepare_linked_requirements_more([prepared])
+            prepared.needs_more_preparation = False
+
+        if prepared.is_wheel_from_cache:
+            info = prepared.download_info
+            if (
+                info
+                and info.archive_info
+                and info.archive_info.hashes
+                and hashes.has_one_of(info.archive_info.hashes)
+            ):
+                return
+
+            raise InstallationError(f"Could not verify the source archive for {link}")
+
+        if prepared.local_file_path is None:
+            raise InstallationError(f"No archive available to verify hashes for {link}")
+
+        try:
+            hashes.check_against_path(prepared.local_file_path)
+        except HashError as error:
+            error.req = requirement
+            raise
+
     def _make_base_candidate_from_link(
         self,
         link: Link,
@@ -258,16 +335,19 @@ class Factory:
                     )
                     self._build_failures[link] = e
                     return None
-            return self._link_candidate_cache[link]
+
+            candidate = self._link_candidate_cache[link]
+            if template.is_direct:
+                self.check_source_hashes(candidate, template)
+
+            return candidate
 
     def _iter_found_candidates(
         self,
         ireqs: Sequence[InstallRequirement],
         specifier: SpecifierSet,
-        hashes: Hashes,
         prefers_installed: bool,
         incompatible_ids: set[int],
-        constraint_hash_options: dict[str, list[str]] | None = None,
     ) -> Iterable[Candidate]:
         if not ireqs:
             return ()
@@ -278,23 +358,12 @@ class Factory:
         # Hopefully the Project model can correct this mismatch in the future.
         template = ireqs[0]
         assert template.req, "Candidates found on index must be PEP 508"
-        if (
-            constraint_hash_options
-            and not template.hash_options
-            and any(constraint_hash_options.values())
-        ):
-            template = copy.copy(template)
-            template.hash_options = {
-                k: list(v) for k, v in constraint_hash_options.items()
-            }
-        assert template.req  # to prevent mypy from being confused by the copy
         name = canonicalize_name(template.req.name)
 
         extras: frozenset[str] = frozenset()
         for ireq in ireqs:
             assert ireq.req, "Candidates found on index must be PEP 508"
             specifier &= ireq.req.specifier
-            hashes &= ireq.hashes(trust_internet=False)
             extras |= frozenset(ireq.extras)
 
         def _get_installed_candidate() -> Candidate | None:
@@ -327,10 +396,11 @@ class Factory:
             return candidate
 
         def iter_index_candidate_infos() -> Iterator[IndexCandidateInfo]:
+            options = self._input_options.get(name)
             result = self._finder.find_best_candidate(
                 project_name=name,
                 specifier=specifier,
-                hashes=hashes,
+                hashes=options.hashes if options is not None else Hashes(),
             )
             icans = result.applicable_candidates
 
@@ -492,10 +562,8 @@ class Factory:
             return self._iter_found_candidates(
                 ireqs,
                 constraint.specifier,
-                constraint.hashes,
                 prefers_installed,
                 incompat_ids,
-                constraint.hash_options,
             )
 
         return (
@@ -563,7 +631,10 @@ class Factory:
         self, root_ireqs: list[InstallRequirement]
     ) -> CollectedRootRequirements:
         collected = CollectedRootRequirements([], {}, {})
-        for i, ireq in enumerate(root_ireqs):
+
+        # All active checksums must be known before preparing a direct URL,
+        # including those declared later in the same requirements file.
+        for ireq in root_ireqs:
             if ireq.constraint:
                 # Ensure we only accept valid constraints
                 problem = check_invalid_constraint_type(ireq)
@@ -577,19 +648,35 @@ class Factory:
                     collected.constraints[name] &= ireq
                 else:
                     collected.constraints[name] = Constraint.from_ireq(ireq)
+
+        self._input_options = collected.constraints.copy()
+        for ireq in root_ireqs:
+            if ireq.constraint or (ireq.link is None and not ireq.hash_options):
+                continue
+            if ireq.name is None or not ireq.match_markers():
+                continue
+
+            name = canonicalize_name(ireq.name)
+            if name in self._input_options:
+                self._input_options[name] &= ireq
             else:
-                reqs = list(
-                    self._make_requirements_from_install_req(
-                        ireq,
-                        requested_extras=(),
-                    )
-                )
-                if not reqs:
-                    continue
-                template = reqs[0]
-                if ireq.user_supplied and template.name not in collected.user_requested:
-                    collected.user_requested[template.name] = i
-                collected.requirements.extend(reqs)
+                self._input_options[name] = Constraint.from_ireq(ireq)
+
+        for i, ireq in enumerate(root_ireqs):
+            if ireq.constraint:
+                continue
+
+            reqs = list(
+                self._make_requirements_from_install_req(ireq, requested_extras=())
+            )
+            if not reqs:
+                continue
+
+            template = reqs[0]
+            if ireq.user_supplied and template.name not in collected.user_requested:
+                collected.user_requested[template.name] = i
+            collected.requirements.extend(reqs)
+
         # Put requirements with extras at the end of the root requires. This does not
         # affect resolvelib's picking preference but it does affect its initial criteria
         # population: by putting extras at the end we enable the candidate finder to
@@ -636,14 +723,7 @@ class Factory:
         return RequiresPythonRequirement(specifier, self._python_candidate)
 
     def get_wheel_cache_entry(self, link: Link, name: str | None) -> CacheEntry | None:
-        """Look up the link in the wheel cache.
-
-        If ``preparer.require_hashes`` is True, don't use the wheel cache,
-        because cached wheels, always built locally, have different hashes
-        than the files downloaded from the index server and thus throw false
-        hash mismatches. Furthermore, cached wheels at present have
-        nondeterministic contents due to file modification times.
-        """
+        """Look up the cached wheel. The preparer checks its source hashes."""
         if self._wheel_cache is None:
             return None
         return self._wheel_cache.get_cache_entry(

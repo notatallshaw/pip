@@ -27,6 +27,7 @@ from pip._internal.req.constructors import (
 )
 from pip._internal.req.req_install import InstallRequirement
 from pip._internal.utils.direct_url_helpers import direct_url_from_link
+from pip._internal.utils.hashes import Hashes
 from pip._internal.utils.misc import normalize_version_info
 
 from .base import Candidate, Requirement, format_name
@@ -64,9 +65,10 @@ def make_install_req_from_link(
     version: Version | None = None,
     *,
     source_link: Link,
+    input_hashes: Hashes | None = None,
 ) -> InstallRequirement:
     assert not template.editable, "template is editable"
-    if version is not None and template.req and template.hash_options:
+    if version is not None and template.req and (template.hash_options or input_hashes):
         # When hashes are provided via constraints for an unpinned requirement,
         # the resulting install requirement must appear pinned so that the
         # hash-checking logic does not reject it as HashUnpinned.
@@ -81,12 +83,13 @@ def make_install_req_from_link(
         comes_from=template.comes_from,
         isolated=template.isolated,
         constraint=template.constraint,
+        source_link=source_link,
         hash_options=template.hash_options,
         config_settings=template.config_settings,
     )
     ireq.original_link = template.original_link
     ireq.link = link
-    ireq.set_source_link(source_link)
+    ireq.input_hashes = input_hashes
     ireq.extras = template.extras
     return ireq
 
@@ -271,7 +274,7 @@ class _InstallRequirementBackedCandidate(Candidate):
         for r in requires:
             yield from self._factory.make_requirements_from_spec(str(r), self._ireq)
 
-    def get_install_requirement(self) -> InstallRequirement | None:
+    def get_install_requirement(self) -> InstallRequirement:
         return self._ireq
 
 
@@ -310,6 +313,7 @@ class LinkCandidate(_InstallRequirementBackedCandidate):
             template,
             version=version,
             source_link=source_link,
+            input_hashes=factory.input_hashes(name, source_link, template),
         )
 
         if cache_entry is not None:

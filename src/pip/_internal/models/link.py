@@ -585,13 +585,18 @@ class Link:
     def has_hash(self) -> bool:
         return bool(self._hashes)
 
+    def hash_match_count(self, hashes: Hashes | None) -> int:
+        """Rank a link by matching inputs unless a known digest rules it out."""
+        return hashes.match_count(self._hashes) if hashes else 0
+
     def is_hash_allowed(self, hashes: Hashes | None) -> bool:
         """
         Return True if the link has a hash and it is allowed by `hashes`.
         """
         if hashes is None:
             return False
-        return any(hashes.is_hash_allowed(k, v) for k, v in self._hashes.items())
+
+        return hashes.has_one_of(self._hashes)
 
 
 class _CleanResult(NamedTuple):
@@ -626,7 +631,7 @@ class _CleanResult(NamedTuple):
     hashes: dict[str, str]
 
 
-def _clean_link(link: Link) -> _CleanResult:
+def _clean_link(link: Link, *, ignore_hashes: bool = False) -> _CleanResult:
     parsed = link._parsed_url
     netloc = parsed.netloc.rsplit("@", 1)[-1]
     # According to RFC 8089, an empty host in file: means localhost.
@@ -648,10 +653,12 @@ def _clean_link(link: Link) -> _CleanResult:
         parsed=parsed._replace(netloc=netloc, query="", fragment=""),
         query=urllib.parse.parse_qs(parsed.query),
         subdirectory=subdirectory,
-        hashes=hashes,
+        hashes={} if ignore_hashes else hashes,
     )
 
 
 @functools.cache
-def links_equivalent(link1: Link, link2: Link) -> bool:
-    return _clean_link(link1) == _clean_link(link2)
+def links_equivalent(link1: Link, link2: Link, *, ignore_hashes: bool = False) -> bool:
+    return _clean_link(link1, ignore_hashes=ignore_hashes) == _clean_link(
+        link2, ignore_hashes=ignore_hashes
+    )

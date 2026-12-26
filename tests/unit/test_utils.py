@@ -5,6 +5,7 @@ util tests
 
 from __future__ import annotations
 
+import hashlib
 import os
 import shutil
 import stat
@@ -469,6 +470,24 @@ class TestHashes:
         cache = {}
         cache[Hashes({"sha256": ["ab", "cd"]})] = 42
         assert cache[Hashes({"sha256": ["ab", "cd"]})] == 42
+
+    def test_each_input_needs_one_matching_digest(self) -> None:
+        data = b"sample"
+        sha256 = hashlib.sha256(data).hexdigest()
+        sha384 = hashlib.sha384(data).hexdigest()
+        first = Hashes({"sha256": [sha256.upper()], "sha384": ["wrong"]})
+        second = Hashes({"sha384": [sha384]})
+        combined = first & second
+
+        combined.check_against_chunks([data])
+
+        assert combined.match_count({"sha256": sha256}) == 1
+        assert (combined & first).match_count({"sha256": sha256}) == 1
+        assert combined.match_count({"sha256": sha256, "sha384": "wrong"}) == 0
+        assert combined.has_one_of({"sha256": sha256, "sha384": sha384})
+        assert not combined.has_one_of({"sha256": sha256})
+        with pytest.raises(HashMismatch):
+            (combined & Hashes({"sha512": ["wrong"]})).check_against_chunks([data])
 
     def test_has_one_of(self) -> None:
         hashes = Hashes({"sha256": ["abcd", "efgh"], "sha384": ["ijkl"]})
