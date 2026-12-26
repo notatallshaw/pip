@@ -8,9 +8,10 @@ from typing import TYPE_CHECKING
 from pip._internal.exceptions._base import InstallationError
 
 if TYPE_CHECKING:
-    from hashlib import _Hash
+    from collections.abc import Mapping
 
     from pip._internal.req.req_install import InstallRequirement
+    from pip._internal.utils.hashes import SupportsHexDigest
 
 
 class HashErrors(InstallationError):
@@ -175,12 +176,13 @@ class HashMismatch(HashError):
         "someone may have tampered with them."
     )
 
-    def __init__(self, allowed: dict[str, list[str]], gots: dict[str, _Hash]) -> None:
+    def __init__(
+        self, allowed: dict[str, list[str]], gots: Mapping[str, SupportsHexDigest]
+    ) -> None:
         """
         :param allowed: A dict of algorithm names pointing to lists of allowed
             hex digests
-        :param gots: A dict of algorithm names pointing to hashes we
-            actually got from the files under suspicion
+        :param gots: Computed hashes keyed by algorithm name.
         """
         self.allowed = allowed
         self.gots = gots

@@ -9,7 +9,11 @@ from pip._internal.utils.misc import read_chunks
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
-    from hashlib import _Hash
+    from typing import Protocol
+
+    class SupportsHexDigest(Protocol):
+        def hexdigest(self) -> str: ...
+
 
 # The recommended hash algo of the moment. Change this whenever the state of
 # the art changes; it won't hurt backward compatibility.
@@ -89,7 +93,7 @@ class Hashes:
                 return
         self._raise(gots)
 
-    def _raise(self, gots: dict[str, _Hash]) -> NoReturn:
+    def _raise(self, gots: Mapping[str, SupportsHexDigest]) -> NoReturn:
         raise HashMismatch(self._allowed, gots)
 
     def check_against_file(self, file: BinaryIO) -> None:
@@ -146,5 +150,5 @@ class MissingHashes(Hashes):
         # empty list, it will never match, so an error will always raise.
         super().__init__(hashes={FAVORITE_HASH: []})
 
-    def _raise(self, gots: dict[str, _Hash]) -> NoReturn:
+    def _raise(self, gots: Mapping[str, SupportsHexDigest]) -> NoReturn:
         raise HashMissing(gots[FAVORITE_HASH].hexdigest())
