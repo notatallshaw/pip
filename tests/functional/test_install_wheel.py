@@ -897,3 +897,17 @@ def test_named_remote_wheel_with_a_different_project_reports_an_installation_err
         result.stderr
     )
     assert "Traceback" not in result.stderr
+
+
+@pytest.mark.parametrize("specifier", ["dep==1.0", "dep===1.0"])
+def test_exact_version_text_distinguishes_the_installed_file(
+    script: PipTestEnvironment, specifier: str
+) -> None:
+    installed = create_basic_wheel_for_package(script, "dep", "1")
+    script.pip("install", "--no-index", installed)
+    installed.unlink()
+    create_basic_wheel_for_package(script, "dep", "1.0")
+
+    script.pip_install_local(specifier, find_links=script.scratch_path)
+
+    script.assert_installed(dep="1.0" if "===" in specifier else "1")

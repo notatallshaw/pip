@@ -419,3 +419,40 @@ def test_rejected_source_keeps_the_index_artifact_in_the_report(
     assert selected["dep"]["requested"]
     assert selected["dep"]["requested_extras"] == ["feature"]
     assert not result.get_created_direct_url("dep")
+
+
+@pytest.mark.parametrize("label", ["1", "1.0"])
+def test_index_metadata_can_replace_the_installed_file_at_the_same_version(
+    script: PipTestEnvironment, label: str
+) -> None:
+    installed = create_basic_wheel_for_package(
+        script,
+        "dep",
+        "1",
+        depends=["missing"],
+        extra_files={"dep/label.py": "value = 'installed'"},
+    )
+    script.pip("install", "--no-index", "--no-deps", installed)
+    installed.unlink()
+    replacement = create_basic_wheel_for_package(
+        script, "dep", label, extra_files={"dep/label.py": "value = 'replacement'"}
+    )
+    roots: list[str | Path] = ["dep"]
+    if label != "1":
+        roots.append(
+            create_basic_wheel_for_package(script, "other", "2", depends=["dep===1.0"])
+        )
+    report_path = script.scratch_path / "report.json"
+
+    result = script.pip_install_local(
+        "--report", report_path, *roots, find_links=script.scratch_path
+    )
+
+    dep = _install_dict(json.loads(report_path.read_text()))["dep"]
+    assert dep["download_info"]["url"] == replacement.as_uri()
+    assert not dep["is_direct"]
+    assert not result.get_created_direct_url("dep")
+    label_file = script.site_packages_path / "dep" / "label.py"
+    assert label_file.read_text(encoding="utf-8") == "value = 'replacement'"
+    script.assert_installed(dep=label)
+    script.pip("check")

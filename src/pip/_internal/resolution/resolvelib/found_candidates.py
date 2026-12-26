@@ -26,16 +26,16 @@ def _iter_built(
     prefers_installed: bool,
 ) -> Iterator[Candidate]:
     """Yield the installed distribution once, first or in version order."""
+    # If the installed copy conflicts, an index file at the same version
+    # may still have compatible dependencies.
     versions_found: set[_BaseVersion] = set()
     if installed is not None and prefers_installed:
         yield installed
-        versions_found.add(installed.version)
         installed = None
 
     for version, build in infos:
         if installed is not None and installed.version >= version:
             yield installed
-            versions_found.add(installed.version)
             installed = None
 
         if version in versions_found:

@@ -1,3 +1,4 @@
+import json
 import shutil
 
 import pytest
@@ -8,6 +9,11 @@ from tests.lib import (
     create_basic_wheel_for_package,
     create_test_package,
     create_test_package_with_setup,
+)
+from tests.lib.server import (
+    file_response,
+    make_mock_server,
+    server_running,
 )
 from tests.lib.wheel import make_wheel
 
@@ -182,3 +188,52 @@ def test_editable_input_does_not_override_a_different_directory(
     )
 
     script.assert_not_installed("app", "dep")
+
+
+@pytest.mark.parametrize("explicit", [False, True], ids=["discovered", "supplied"])
+def test_same_version_replacement_respects_how_the_source_was_requested(
+    script: PipTestEnvironment, explicit: bool
+) -> None:
+    wheel = create_basic_wheel_for_package(script, "dep", "1.0")
+    script.pip("install", "--no-index", wheel)
+
+    source = script.scratch_path / "direct"
+    source.mkdir()
+    replacement = create_basic_wheel_for_package(
+        script, "dep", "1.0", depends=["child==1.0"]
+    )
+    replacement = replacement.rename(source / replacement.name)
+    create_basic_wheel_for_package(script, "child", "1.0")
+    create_basic_wheel_for_package(
+        script, "app", "1.0", depends=[f"dep @ {replacement.as_uri()}"]
+    )
+
+    script.pip_install_local(
+        replacement if explicit else "dep", "app", find_links=script.scratch_path
+    )
+
+    script.assert_installed(app="1.0", dep="1.0", child="1.0")
+    origin = script.site_packages_path / "dep-1.0.dist-info" / "direct_url.json"
+    assert json.loads(origin.read_text())["url"] == (
+        wheel.as_uri() if explicit else replacement.as_uri()
+    )
+
+
+def test_same_version_dependency_from_a_remote_wheel(
+    script: PipTestEnvironment,
+) -> None:
+    installed = create_basic_wheel_for_package(script, "dep", "1", depends=["missing"])
+    script.pip("install", "--no-index", "--no-deps", installed)
+
+    replacement = create_basic_wheel_for_package(script, "dep", "1")
+    server = make_mock_server()
+    server.mock.return_value = file_response(replacement)
+    url = f"http://{server.host}:{server.port}/{replacement.name}"
+    app = create_basic_wheel_for_package(script, "app", "1", depends=[f"dep @ {url}"])
+
+    with server_running(server):
+        script.pip("install", "--no-index", app)
+
+    origin = script.site_packages_path / "dep-1.dist-info" / "direct_url.json"
+    assert json.loads(origin.read_text())["url"] == url
+    script.pip("check")
