@@ -4,6 +4,7 @@ import contextlib
 import functools
 import logging
 import os
+from collections.abc import Iterator
 from typing import TYPE_CHECKING, cast
 
 from pip._vendor.packaging.utils import canonicalize_name
@@ -227,104 +228,79 @@ class Resolver(BaseResolver):
 def get_topological_weights(
     graph: DirectedGraph[str | None], requirement_keys: set[str]
 ) -> dict[str | None, int]:
-    """Assign weights to each node based on how "deep" they are.
-
-    This implementation may change at any point in the future without prior
-    notice.
-
-    We first simplify the dependency graph by pruning any leaves and giving them
-    the highest weight: a package without any dependencies should be installed
-    first. This is done again and again in the same way, giving ever less weight
-    to the newly found leaves. The loop stops when no leaves are left: all
-    remaining packages have at least one dependency left in the graph.
-
-    Then we continue with the remaining graph, by taking the length for the
-    longest path to any node from root, ignoring any paths that contain a single
-    node twice (i.e. cycles). This is done through a depth-first search through
-    the graph, while keeping track of the path to the node.
-
-    Cycles in the graph result would result in node being revisited while also
-    being on its own path. In this case, take no action. This helps ensure we
-    don't get stuck in a cycle.
-
-    When assigning weight, the longer path (i.e. larger length) is preferred.
-
-    We are only interested in the weights of packages that are in the
-    requirement_keys.
-    """
-    path: set[str | None] = set()
-    weights: dict[str | None, list[int]] = {}
-
-    def visit(node: str | None) -> None:
-        if node in path:
-            # We hit a cycle, so we'll break it here.
-            return
-
-        # The walk is exponential and for pathologically connected graphs (which
-        # are the ones most likely to contain cycles in the first place) it can
-        # take until the heat-death of the universe. To counter this we limit
-        # the number of attempts to visit (i.e. traverse through) any given
-        # node. We choose a value here which gives decent enough coverage for
-        # fairly well behaved graphs, and still limits the walk complexity to be
-        # linear in nature.
-        cur_weights = weights.get(node, [])
-        if len(cur_weights) >= 5:
-            return
-
-        # Time to visit the children!
-        path.add(node)
-        for child in graph.iter_children(node):
-            visit(child)
-        path.remove(node)
-
-        if node not in requirement_keys:
-            return
-
-        cur_weights.append(len(path))
-        weights[node] = cur_weights
-
-    # Simplify the graph, pruning leaves that have no dependencies. This is
-    # needed for large graphs (say over 200 packages) because the `visit`
-    # function is slower for large/densely connected graphs, taking minutes.
-    # See https://github.com/pypa/pip/issues/10557
-    # We repeat the pruning step until we have no more leaves to remove.
-    while True:
-        leaves = set()
-        for key in graph:
-            if key is None:
-                continue
-            for _child in graph.iter_children(key):
-                # This means we have at least one child
-                break
-            else:
-                # No child.
-                leaves.add(key)
-        if not leaves:
-            # We are done simplifying.
-            break
-        # Calculate the weight for the leaves.
+    """Peel off leaves, then order the remaining cycles and their dependents."""
+    weights: dict[str | None, int] = {}
+    leaves = {
+        node
+        for node in graph
+        if node is not None and next(graph.iter_children(node), None) is None
+    }
+    while leaves:
         weight = len(graph) - 1
+        next_leaves: set[str] = set()
         for leaf in leaves:
-            if leaf not in requirement_keys:
-                continue
-            weights[leaf] = [weight]
-        # Remove the leaves from the graph, making it simpler.
-        for leaf in leaves:
+            if leaf in requirement_keys:
+                weights[leaf] = weight
+
+            # Only parents of a removed leaf can lose their last dependency.
+            parents = list(graph.iter_parents(leaf))
             graph.remove(leaf)
+            for parent in parents:
+                if (
+                    parent is not None
+                    and next(graph.iter_children(parent), None) is None
+                ):
+                    next_leaves.add(parent)
+        leaves = next_leaves
 
-    # Visit the remaining graph, this will only have nodes to handle if the
-    # graph had a cycle in it, which the pruning step above could not handle.
-    # `None` is guaranteed to be the root node by resolvelib.
-    visit(None)
+    if len(weights) < len(requirement_keys):
+        for weight, node in enumerate(_order_cycles(graph), start=1):
+            if node in requirement_keys:
+                weights[node] = weight
 
-    # Sanity check: all requirement keys should be in the weights,
-    # and no other keys should be in the weights.
-    difference = set(weights.keys()).difference(requirement_keys)
-    assert not difference, difference
+    return weights
 
-    # Now give back all the weights, choosing the largest ones from what we
-    # accumulated.
-    return {node: max(wgts) for (node, wgts) in weights.items()}
+
+def _order_cycles(graph: DirectedGraph[str | None]) -> Iterator[str]:
+    """Group mutually dependent packages in dependent-first order."""
+    # Kosaraju's first pass records finish order without recursing on long paths.
+    finished = []
+    visited: set[str | None] = {None}
+    stack: list[tuple[str | None, Iterator[str | None]]] = [
+        (None, graph.iter_children(None))
+    ]
+    while stack:
+        node, children = stack[-1]
+        for child in children:
+            if child not in visited:
+                visited.add(child)
+                stack.append((child, graph.iter_children(child)))
+                break
+        else:
+            stack.pop()
+            if node is not None:
+                finished.append(node)
+
+    # In reverse finish order, following parent edges reaches exactly one
+    # unassigned component. Keep traversal order within each component.
+    groups: list[list[str]] = []
+    group_for: dict[str, list[str]] = {}
+    for node in reversed(finished):
+        if node not in group_for:
+            group: list[str] = []
+            groups.append(group)
+            group_for[node] = group
+            pending = [node]
+            while pending:
+                for parent in graph.iter_parents(pending.pop()):
+                    if parent is not None and parent not in group_for:
+                        group_for[parent] = group
+                        pending.append(parent)
+
+        group_for[node].append(node)
+
+    for group in groups:
+        yield from group
 
 
 def _req_set_item_sorter(
