@@ -499,8 +499,8 @@ class TestExternallyManagedEnvironment:
         assert str(exc.context) == self.default_text
 
     @pytest.mark.skipif(
-        sys.platform == "win32",
-        reason="Localization disabled on Windows",
+        not hasattr(locale, "LC_MESSAGES"),
+        reason="Message localization requires LC_MESSAGES",
     )
     @pytest.mark.parametrize(
         "config, expected",
@@ -553,13 +553,10 @@ class TestExternallyManagedEnvironment:
 
         with caplog.at_level(logging.WARNING, "pip._internal.exceptions"):
             exc = ExternallyManagedEnvironment.from_config(marker)
+
         assert not caplog.records
         assert str(exc.context) == expected
 
-    @pytest.mark.skipif(
-        sys.platform != "win32",
-        reason="Non-Windows should implement localization",
-    )
     @pytest.mark.parametrize(
         "config",
         [
@@ -597,9 +594,11 @@ class TestExternallyManagedEnvironment:
     def test_config_canonical_no_localization(
         self,
         caplog: pytest.LogCaptureFixture,
+        monkeypatch: pytest.MonkeyPatch,
         marker: pathlib.Path,
         config: str,
     ) -> None:
+        monkeypatch.delattr(locale, "LC_MESSAGES", raising=False)
         marker.write_text(
             textwrap.dedent(config),
             encoding="utf8",
@@ -607,5 +606,6 @@ class TestExternallyManagedEnvironment:
 
         with caplog.at_level(logging.WARNING, "pip._internal.exceptions"):
             exc = ExternallyManagedEnvironment.from_config(marker)
+
         assert not caplog.records
         assert str(exc.context) == "最後"
