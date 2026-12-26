@@ -60,7 +60,7 @@ test = [
     "pytest-rerunfailures",
     "pytest-xdist",
     "pytest-subket",
-    "scripttest",
+    "scripttest >= 3.0",
     "setuptools",
     "virtualenv >= 20.0.28",
     "werkzeug",

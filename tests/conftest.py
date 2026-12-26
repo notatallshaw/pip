@@ -21,7 +21,7 @@ from enum import Enum
 from hashlib import sha256
 from pathlib import Path
 from textwrap import dedent
-from typing import TYPE_CHECKING, Any, AnyStr, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar
 from unittest.mock import patch
 from zipfile import ZipFile
 
@@ -636,31 +636,17 @@ def script_factory(
     def factory(
         tmpdir: Path,
         virtualenv: VirtualEnvironment | None = None,
-        environ: dict[AnyStr, AnyStr] | None = None,
+        environ: dict[str, str] | None = None,
     ) -> PipTestEnvironment:
-        kwargs = {}
-        if environ:
-            kwargs["environ"] = environ
         if virtualenv is None:
             virtualenv = virtualenv_factory(tmpdir.joinpath("venv"))
+
         return PipTestEnvironment(
-            # The base location for our test environment
             tmpdir,
-            # Tell the Test Environment where our virtualenv is located
             virtualenv=virtualenv,
-            # Do not ignore hidden files, they need to be checked as well
-            ignore_hidden=False,
-            # We are starting with an already empty directory
-            start_clear=False,
-            # We want to ensure no temporary files are left behind, so the
-            # PipTestEnvironment needs to capture and assert against temp
-            capture_temp=True,
-            assert_no_temp=True,
-            # Deprecated python versions produce an extra deprecation warning
+            environ=environ,
             pip_expect_warning=deprecated_python,
-            # Tell the Test Environment if we want to run pip via a zipapp
             zipapp=zipapp,
-            **kwargs,
         )
 
     return factory
