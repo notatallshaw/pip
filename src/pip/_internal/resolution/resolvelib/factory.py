@@ -32,7 +32,7 @@ from pip._internal.exceptions import (
 )
 from pip._internal.index.package_finder import PackageFinder
 from pip._internal.metadata import BaseDistribution, get_default_environment
-from pip._internal.models.link import Link
+from pip._internal.models.link import Link, links_equivalent
 from pip._internal.models.wheel import Wheel
 from pip._internal.operations.prepare import RequirementPreparer
 from pip._internal.req.constructors import (
@@ -57,6 +57,7 @@ from .candidates import (
     ExtrasCandidate,
     LinkCandidate,
     RequiresPythonCandidate,
+    SourceCandidate,
     as_base_candidate,
 )
 from .found_candidates import FoundCandidates, IndexCandidateInfo
@@ -112,8 +113,8 @@ class Factory:
         self._input_options: dict[str, Constraint] = {}
         self._invalid_versions: set[tuple[NormalizedName, Version, bool]] = set()
         self._build_failures: Cache[InstallationError] = {}
-        self._link_candidate_cache: Cache[LinkCandidate] = {}
-        self._editable_candidate_cache: Cache[EditableCandidate] = {}
+        self._source_candidates: dict[tuple[Link, bool, bool], SourceCandidate] = {}
+        self._input_sources: dict[NormalizedName, SourceCandidate] = {}
         self._installed_candidate_cache: dict[str, AlreadyInstalledCandidate] = {}
         self._extras_candidate_cache: dict[
             tuple[int, frozenset[NormalizedName]], ExtrasCandidate
@@ -286,61 +287,39 @@ class Factory:
         template: InstallRequirement,
         name: NormalizedName | None,
         version: Version | None,
-    ) -> BaseCandidate | None:
-        # TODO: Check already installed candidate, and use it if the link and
-        # editable flag match.
-
+    ) -> SourceCandidate | None:
         if link in self._build_failures:
-            # We already tried this candidate before, and it does not build.
-            # Don't bother trying again.
             return None
 
-        if template.editable:
-            if link not in self._editable_candidate_cache:
-                try:
-                    self._editable_candidate_cache[link] = EditableCandidate(
-                        link,
-                        template,
-                        factory=self,
-                        name=name,
-                        version=version,
-                    )
-                except (MetadataInconsistent, MetadataInvalid) as e:
-                    logger.info(
-                        "Discarding [blue underline]%s[/]: [yellow]%s[reset]",
-                        escape(str(link)),
-                        escape(str(e)),
-                        extra={"markup": True},
-                    )
-                    self._build_failures[link] = e
-                    return None
+        # A direct URL and a finder result can share a file but have different
+        # installation provenance. An editable is always a distinct preparation.
+        key = link, template.editable, template.is_direct
+        candidate = self._source_candidates.get(key)
+        if candidate is None:
+            build = EditableCandidate if template.editable else LinkCandidate
+            try:
+                candidate = build(
+                    link, template, factory=self, name=name, version=version
+                )
+            except (MetadataInconsistent, MetadataInvalid) as error:
+                if isinstance(error, MetadataInvalid) and not template.editable:
+                    raise
 
-            return self._editable_candidate_cache[link]
-        else:
-            if link not in self._link_candidate_cache:
-                try:
-                    self._link_candidate_cache[link] = LinkCandidate(
-                        link,
-                        template,
-                        factory=self,
-                        name=name,
-                        version=version,
-                    )
-                except MetadataInconsistent as e:
-                    logger.info(
-                        "Discarding [blue underline]%s[/]: [yellow]%s[reset]",
-                        escape(str(link)),
-                        escape(str(e)),
-                        extra={"markup": True},
-                    )
-                    self._build_failures[link] = e
-                    return None
+                logger.info(
+                    "Discarding [blue underline]%s[/]: [yellow]%s[reset]",
+                    escape(str(link)),
+                    escape(str(error)),
+                    extra={"markup": True},
+                )
+                self._build_failures[link] = error
+                return None
 
-            candidate = self._link_candidate_cache[link]
-            if template.is_direct:
-                self.check_source_hashes(candidate, template)
+            self._source_candidates[key] = candidate
 
-            return candidate
+        if isinstance(candidate, LinkCandidate) and template.is_direct:
+            self.check_source_hashes(candidate, template)
+
+        return candidate
 
     def _iter_found_candidates(
         self,
@@ -512,6 +491,9 @@ class Factory:
         explicit_candidates: set[Candidate] = set()
         ireqs: list[InstallRequirement] = []
         for req in requirements[identifier]:
+            if isinstance(req, UnsatisfiableRequirement):
+                return ()
+
             cand, ireq = req.get_candidate_lookup()
             if cand is not None:
                 explicit_candidates.add(cand)
@@ -559,6 +541,10 @@ class Factory:
         # If none of the requirements want an explicit candidate, we can ask
         # the finder for candidates.
         if not explicit_candidates:
+            # A rejected URL constraint never permits a different index file.
+            if constraint.links:
+                return ()
+
             return self._iter_found_candidates(
                 ireqs,
                 constraint.specifier,
@@ -592,40 +578,58 @@ class Factory:
                 ireq.name,
                 ireq.markers,
             )
-        elif not ireq.link:
+            return
+
+        link = ireq.link
+        if link is None:
             if ireq.extras and ireq.req is not None and ireq.req.specifier:
                 yield SpecifierWithoutExtrasRequirement(ireq)
             yield SpecifierRequirement(ireq)
+            return
+
+        name = canonicalize_name(ireq.name) if ireq.name else None
+        candidate = None
+        if name is not None and not ireq.user_supplied:
+            options = self._input_options.get(name)
+            candidate = self._input_sources.get(name)
+            if (options is not None and not options.allows_link(link)) or (
+                candidate is not None
+                and not links_equivalent(
+                    candidate.source_link, link, ignore_hashes=True
+                )
+            ):
+                yield UnsatisfiableRequirement(name, ireq.req)
+                return
+
+        self._fail_if_link_is_unsupported_wheel(link)
+        if candidate is not None:
+            # A dependency on a requested editable must retain its editable mode.
+            if isinstance(candidate, LinkCandidate):
+                self.check_source_hashes(candidate, ireq)
         else:
-            self._fail_if_link_is_unsupported_wheel(ireq.link)
-            # Always make the link candidate for the base requirement to make it
-            # available to `find_candidates` for explicit candidate lookup for any
-            # set of extras.
-            # The extras are required separately via a second requirement.
-            cand = self._make_base_candidate_from_link(
-                ireq.link,
+            candidate = self._make_base_candidate_from_link(
+                link,
                 template=install_req_drop_extras(ireq) if ireq.extras else ireq,
-                name=canonicalize_name(ireq.name) if ireq.name else None,
+                name=name,
                 version=None,
             )
-            if cand is None:
-                # There's no way we can satisfy a URL requirement if the underlying
-                # candidate fails to build. An unnamed URL must be user-supplied, so
-                # we fail eagerly. If the URL is named, an unsatisfiable requirement
-                # can make the resolver do the right thing, either backtrack (and
-                # maybe find some other requirement that's buildable) or raise a
-                # ResolutionImpossible eventually.
-                if not ireq.name:
-                    raise self._build_failures[ireq.link]
-                yield UnsatisfiableRequirement(canonicalize_name(ireq.name))
-            else:
-                # require the base from the link
-                yield self.make_requirement_from_candidate(cand)
-                if ireq.extras:
-                    # require the extras on top of the base candidate
-                    yield self.make_requirement_from_candidate(
-                        self._make_extras_candidate(cand, frozenset(ireq.extras))
-                    )
+            if candidate is None:
+                # An unnamed URL is a root input. For named requirements the
+                # resolver may still backtrack to another parent.
+                if name is None:
+                    raise self._build_failures[link]
+
+                yield UnsatisfiableRequirement(name)
+                return
+
+            if ireq.user_supplied:
+                self._input_sources[candidate.project_name] = candidate
+
+        yield self.make_requirement_from_candidate(candidate)
+        if ireq.extras:
+            yield self.make_requirement_from_candidate(
+                self._make_extras_candidate(candidate, frozenset(ireq.extras))
+            )
 
     def collect_root_requirements(
         self, root_ireqs: list[InstallRequirement]

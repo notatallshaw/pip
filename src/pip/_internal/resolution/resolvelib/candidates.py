@@ -37,11 +37,8 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-BaseCandidate = Union[
-    "AlreadyInstalledCandidate",
-    "EditableCandidate",
-    "LinkCandidate",
-]
+SourceCandidate = Union["EditableCandidate", "LinkCandidate"]
+BaseCandidate = Union["AlreadyInstalledCandidate", SourceCandidate]
 
 # Avoid conflicting with the PyPI package "Python".
 REQUIRES_PYTHON_IDENTIFIER = cast(NormalizedName, "<Python from Requires-Python>")
@@ -187,8 +184,10 @@ class _InstallRequirementBackedCandidate(Candidate):
         return False
 
     @property
-    def source_link(self) -> Link | None:
-        return self._ireq.source_link
+    def source_link(self) -> Link:
+        link = self._ireq.source_link
+        assert link is not None
+        return link
 
     @property
     def project_name(self) -> NormalizedName:
