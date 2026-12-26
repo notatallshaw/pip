@@ -1,22 +1,14 @@
 from __future__ import annotations
 
 import contextlib
-import functools
 import logging
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from typing import (
-    TYPE_CHECKING,
-    NamedTuple,
-    Protocol,
-    TypeVar,
-    cast,
-)
+from collections.abc import Collection, Iterable, Iterator, Sequence
+from typing import NamedTuple
 
 from pip._vendor.packaging.requirements import InvalidRequirement
 from pip._vendor.packaging.specifiers import SpecifierSet
 from pip._vendor.packaging.utils import NormalizedName, canonicalize_name
 from pip._vendor.packaging.version import InvalidVersion, Version
-from pip._vendor.resolvelib import ResolutionImpossible
 from pip._vendor.rich.markup import escape
 
 from pip._internal.cache import CacheEntry, WheelCache
@@ -49,7 +41,6 @@ from pip._internal.utils.hashes import Hashes
 from pip._internal.utils.packaging import get_requirement, requirement_without_marker
 from pip._internal.utils.virtualenv import running_under_virtualenv
 
-from .base import Candidate, Constraint, Requirement
 from .candidates import (
     AlreadyInstalledCandidate,
     BaseCandidate,
@@ -58,9 +49,8 @@ from .candidates import (
     LinkCandidate,
     RequiresPythonCandidate,
     SourceCandidate,
-    as_base_candidate,
 )
-from .found_candidates import FoundCandidates, IndexCandidateInfo
+from .models import Candidate, Constraint, Requirement
 from .requirements import (
     ExplicitRequirement,
     RequiresPythonRequirement,
@@ -69,17 +59,7 @@ from .requirements import (
     UnsatisfiableRequirement,
 )
 
-if TYPE_CHECKING:
-
-    class ConflictCause(Protocol):
-        requirement: RequiresPythonRequirement
-        parent: Candidate
-
-
 logger = logging.getLogger(__name__)
-
-C = TypeVar("C")
-Cache = dict[Link, C]
 
 
 class CollectedRootRequirements(NamedTuple):
@@ -101,20 +81,20 @@ class Factory:
         ignore_requires_python: bool,
         py_version_info: tuple[int, ...] | None = None,
     ) -> None:
-        self._finder = finder
+        self.finder = finder
         self.preparer = preparer
         self._wheel_cache = wheel_cache
-        self._python_candidate = RequiresPythonCandidate(py_version_info)
-        self._make_install_req_from_spec = make_install_req
+        self.python_candidate = RequiresPythonCandidate(py_version_info)
+        self.make_install_req_from_spec = make_install_req
         self._use_user_site = use_user_site
-        self._force_reinstall = force_reinstall
+        self.force_reinstall = force_reinstall
         self._ignore_requires_python = ignore_requires_python
 
-        self._input_options: dict[str, Constraint] = {}
+        self.input_options: dict[str, Constraint] = {}
         self._invalid_versions: set[tuple[NormalizedName, Version, bool]] = set()
-        self._build_failures: Cache[InstallationError] = {}
+        self._build_failures: dict[Link, InstallationError] = {}
         self._source_candidates: dict[tuple[Link, bool, bool], SourceCandidate] = {}
-        self._input_sources: dict[NormalizedName, SourceCandidate] = {}
+        self.input_sources: dict[NormalizedName, SourceCandidate] = {}
         self._installed_candidate_cache: dict[str, AlreadyInstalledCandidate] = {}
         self._extras_candidate_cache: dict[
             tuple[int, frozenset[NormalizedName]], ExtrasCandidate
@@ -123,27 +103,25 @@ class Factory:
 
         if not ignore_installed:
             env = get_default_environment()
-            self._installed_dists = {
+            self.installed_dists: dict[NormalizedName, BaseDistribution] = {
                 dist.canonical_name: dist
                 for dist in env.iter_installed_distributions(local_only=False)
             }
         else:
-            self._installed_dists = {}
-
-    @property
-    def force_reinstall(self) -> bool:
-        return self._force_reinstall
+            self.installed_dists = {}
 
     def _fail_if_link_is_unsupported_wheel(self, link: Link) -> None:
         if not link.is_wheel:
             return
+
         wheel = Wheel(link.filename)
-        if wheel.supported(self._finder.target_python.get_unsorted_tags()):
+        if wheel.supported(self.finder.target_python.get_unsorted_tags()):
             return
+
         msg = f"{link.filename} is not a supported wheel on this platform."
         raise UnsupportedWheel(msg)
 
-    def _make_extras_candidate(
+    def make_extras_candidate(
         self,
         base: BaseCandidate,
         extras: frozenset[str],
@@ -158,7 +136,18 @@ class Factory:
             self._extras_candidate_cache[cache_key] = candidate
         return candidate
 
-    def _make_candidate_from_dist(
+    def get_installed_version(self, name: NormalizedName) -> Version | None:
+        """Ignore installed distributions when the user requests a reinstall."""
+        if self.force_reinstall or name not in self.installed_dists:
+            return None
+
+        dist = self.installed_dists[name]
+        try:
+            return dist.version
+        except InvalidVersion as error:
+            raise InvalidInstalledPackage(dist=dist, invalid_exc=error)
+
+    def make_candidate_from_dist(
         self,
         dist: BaseDistribution,
         extras: frozenset[str],
@@ -171,7 +160,8 @@ class Factory:
             self._installed_candidate_cache[dist.canonical_name] = base
         if not extras:
             return base
-        return self._make_extras_candidate(base, extras, comes_from=template)
+
+        return self.make_extras_candidate(base, extras, comes_from=template)
 
     def prepare_index_candidate(
         self,
@@ -188,7 +178,7 @@ class Factory:
             return None
 
         try:
-            base = self._make_base_candidate_from_link(link, template, name, version)
+            base = self.make_base_candidate_from_link(link, template, name, version)
         except MetadataInvalid as e:
             logger.warning(
                 "Ignoring version %s of %s since it has invalid metadata:\n"
@@ -203,19 +193,20 @@ class Factory:
 
         if not extras or base is None:
             return base
-        return self._make_extras_candidate(base, extras, comes_from=template)
+
+        return self.make_extras_candidate(base, extras, comes_from=template)
 
     def input_hashes(
         self, name: NormalizedName | None, link: Link, template: InstallRequirement
     ) -> Hashes | None:
         """Combine hashes declared for this source before preparing the distribution."""
         if name is not None:
-            policy = self._input_options.get(name)
+            policy = self.input_options.get(name)
         else:
             # An unnamed archive may be named by a matching URL constraint.
             policies = [
                 value
-                for value in self._input_options.values()
+                for value in self.input_options.values()
                 if value.links and value.allows_link(link)
             ]
             if len(policies) != 1:
@@ -281,7 +272,7 @@ class Factory:
             error.req = requirement
             raise
 
-    def _make_base_candidate_from_link(
+    def make_base_candidate_from_link(
         self,
         link: Link,
         template: InstallRequirement,
@@ -321,130 +312,7 @@ class Factory:
 
         return candidate
 
-    def _iter_found_candidates(
-        self,
-        ireqs: Sequence[InstallRequirement],
-        specifier: SpecifierSet,
-        prefers_installed: bool,
-        incompatible_ids: set[int],
-    ) -> Iterable[Candidate]:
-        if not ireqs:
-            return ()
-
-        # The InstallRequirement implementation requires us to give it a
-        # "template". Here we just choose the first requirement to represent
-        # all of them.
-        # Hopefully the Project model can correct this mismatch in the future.
-        template = ireqs[0]
-        assert template.req, "Candidates found on index must be PEP 508"
-        name = canonicalize_name(template.req.name)
-
-        extras: frozenset[str] = frozenset()
-        for ireq in ireqs:
-            assert ireq.req, "Candidates found on index must be PEP 508"
-            specifier &= ireq.req.specifier
-            extras |= frozenset(ireq.extras)
-
-        def _get_installed_candidate() -> Candidate | None:
-            """Get the candidate for the currently-installed version."""
-            # If --force-reinstall is set, we want the version from the index
-            # instead, so we "pretend" there is nothing installed.
-            if self._force_reinstall:
-                return None
-            try:
-                installed_dist = self._installed_dists[name]
-            except KeyError:
-                return None
-
-            try:
-                # Don't use the installed distribution if its version
-                # does not fit the current dependency graph.
-                if not specifier.contains(installed_dist.version, prereleases=True):
-                    return None
-            except InvalidVersion as e:
-                raise InvalidInstalledPackage(dist=installed_dist, invalid_exc=e)
-
-            candidate = self._make_candidate_from_dist(
-                dist=installed_dist,
-                extras=extras,
-                template=template,
-            )
-            # The candidate is a known incompatibility. Don't use it.
-            if id(candidate) in incompatible_ids:
-                return None
-            return candidate
-
-        def iter_index_candidate_infos() -> Iterator[IndexCandidateInfo]:
-            options = self._input_options.get(name)
-            result = self._finder.find_best_candidate(
-                project_name=name,
-                specifier=specifier,
-                hashes=options.hashes if options is not None else Hashes(),
-            )
-            icans = result.applicable_candidates
-
-            # PEP 592: Yanked releases are ignored unless the specifier
-            # explicitly pins a version (via '==' or '===') that can be
-            # solely satisfied by a yanked release.
-            all_yanked = all(ican.link.is_yanked for ican in icans)
-
-            def is_pinned(specifier: SpecifierSet) -> bool:
-                for sp in specifier:
-                    if sp.operator == "===":
-                        return True
-                    if sp.operator != "==":
-                        continue
-                    if sp.version.endswith(".*"):
-                        continue
-                    return True
-                return False
-
-            pinned = is_pinned(specifier)
-
-            # PackageFinder returns earlier versions first, so we reverse.
-            for ican in reversed(icans):
-                if not (all_yanked and pinned) and ican.link.is_yanked:
-                    continue
-                func = functools.partial(
-                    self.prepare_index_candidate,
-                    link=ican.link,
-                    extras=extras,
-                    template=template,
-                    name=name,
-                    version=ican.version,
-                )
-                yield ican.version, func
-
-        return FoundCandidates(
-            iter_index_candidate_infos,
-            _get_installed_candidate(),
-            prefers_installed,
-            incompatible_ids,
-        )
-
-    def _iter_explicit_candidates_from_base(
-        self,
-        base_requirements: Iterable[Requirement],
-        extras: frozenset[str],
-    ) -> Iterator[Candidate]:
-        """Produce explicit candidates from the base given an extra-ed package.
-
-        :param base_requirements: Requirements known to the resolver. The
-            requirements are guaranteed to not have extras.
-        :param extras: The extras to inject into the explicit requirements'
-            candidates.
-        """
-        for req in base_requirements:
-            lookup_cand, _ = req.get_candidate_lookup()
-            if lookup_cand is None:  # Not explicit.
-                continue
-            # We've stripped extras from the identifier, and should always
-            # get a BaseCandidate here, unless there's a bug elsewhere.
-            base_cand = as_base_candidate(lookup_cand)
-            assert base_cand is not None, "no extras here"
-            yield self._make_extras_candidate(base_cand, extras)
-
-    def _iter_candidates_from_constraints(
+    def candidates_from_constraints(
         self,
         identifier: str,
         constraint: Constraint,
@@ -465,7 +333,7 @@ class Factory:
 
         for link in constraint.links:
             self._fail_if_link_is_unsupported_wheel(link)
-            base_candidate = self._make_base_candidate_from_link(
+            base_candidate = self.make_base_candidate_from_link(
                 link,
                 template=install_req_from_link_and_ireq(link, template),
                 name=canonicalize_name(base_identifier),
@@ -474,104 +342,14 @@ class Factory:
             if base_candidate is None:
                 continue
             if extras:
-                yield self._make_extras_candidate(base_candidate, extras)
+                yield self.make_extras_candidate(base_candidate, extras)
             else:
                 yield base_candidate
-
-    def find_candidates(
-        self,
-        identifier: str,
-        requirements: Mapping[str, Iterable[Requirement]],
-        incompatibilities: Mapping[str, Iterator[Candidate]],
-        constraint: Constraint,
-        prefers_installed: bool,
-        is_satisfied_by: Callable[[Requirement, Candidate], bool],
-    ) -> Iterable[Candidate]:
-        # Collect basic lookup information from the requirements.
-        explicit_candidates: set[Candidate] = set()
-        ireqs: list[InstallRequirement] = []
-        for req in requirements[identifier]:
-            if isinstance(req, UnsatisfiableRequirement):
-                return ()
-
-            cand, ireq = req.get_candidate_lookup()
-            if cand is not None:
-                explicit_candidates.add(cand)
-            if ireq is not None:
-                ireqs.append(ireq)
-
-        # If the current identifier contains extras, add requires and explicit
-        # candidates from entries from extra-less identifier.
-        with contextlib.suppress(InvalidRequirement):
-            parsed_requirement = get_requirement(identifier)
-            if parsed_requirement.name != identifier:
-                explicit_candidates.update(
-                    self._iter_explicit_candidates_from_base(
-                        requirements.get(parsed_requirement.name, ()),
-                        frozenset(parsed_requirement.extras),
-                    ),
-                )
-                for req in requirements.get(parsed_requirement.name, []):
-                    _, ireq = req.get_candidate_lookup()
-                    if ireq is not None:
-                        ireqs.append(ireq)
-
-        # Add explicit candidates from constraints. We only do this if there are
-        # known ireqs, which represent requirements not already explicit. If
-        # there are no ireqs, we're constraining already-explicit requirements,
-        # which is handled later when we return the explicit candidates.
-        if ireqs:
-            try:
-                explicit_candidates.update(
-                    self._iter_candidates_from_constraints(
-                        identifier,
-                        constraint,
-                        template=ireqs[0],
-                    ),
-                )
-            except UnsupportedWheel:
-                # If we're constrained to install a wheel incompatible with the
-                # target architecture, no candidates will ever be valid.
-                return ()
-
-        # Since we cache all the candidates, incompatibility identification
-        # can be made quicker by comparing only the id() values.
-        incompat_ids = {id(c) for c in incompatibilities.get(identifier, ())}
-
-        # If none of the requirements want an explicit candidate, we can ask
-        # the finder for candidates.
-        if not explicit_candidates:
-            # A rejected URL constraint never permits a different index file.
-            if constraint.links:
-                return ()
-
-            return self._iter_found_candidates(
-                ireqs,
-                constraint.specifier,
-                prefers_installed,
-                incompat_ids,
-            )
-
-        return (
-            c
-            for c in explicit_candidates
-            if id(c) not in incompat_ids
-            and constraint.is_satisfied_by(c)
-            and all(is_satisfied_by(req, c) for req in requirements[identifier])
-        )
 
     def _make_requirements_from_install_req(
         self, ireq: InstallRequirement, requested_extras: Iterable[str]
     ) -> Iterator[Requirement]:
-        """
-        Returns requirement objects associated with the given InstallRequirement. In
-        most cases this will be a single object but the following special cases exist:
-            - the InstallRequirement has markers that do not apply -> result is empty
-            - the InstallRequirement has both a constraint (or link) and extras
-                -> result is split in two requirement objects: one with the constraint
-                (or link) and one with the extra. This allows centralized constraint
-                handling for the base, resulting in fewer candidate rejections.
-        """
+        """Skip inactive markers and separate base restrictions from extras."""
         if not ireq.match_markers(requested_extras):
             logger.info(
                 "Ignoring %s: markers '%s' don't match your environment",
@@ -590,8 +368,8 @@ class Factory:
         name = canonicalize_name(ireq.name) if ireq.name else None
         candidate = None
         if name is not None and not ireq.user_supplied:
-            options = self._input_options.get(name)
-            candidate = self._input_sources.get(name)
+            options = self.input_options.get(name)
+            candidate = self.input_sources.get(name)
             if (options is not None and not options.allows_link(link)) or (
                 candidate is not None
                 and not links_equivalent(
@@ -607,7 +385,7 @@ class Factory:
             if isinstance(candidate, LinkCandidate):
                 self.check_source_hashes(candidate, ireq)
         else:
-            candidate = self._make_base_candidate_from_link(
+            candidate = self.make_base_candidate_from_link(
                 link,
                 template=install_req_drop_extras(ireq) if ireq.extras else ireq,
                 name=name,
@@ -623,12 +401,12 @@ class Factory:
                 return
 
             if ireq.user_supplied:
-                self._input_sources[candidate.project_name] = candidate
+                self.input_sources[candidate.project_name] = candidate
 
         yield self.make_requirement_from_candidate(candidate)
         if ireq.extras:
             yield self.make_requirement_from_candidate(
-                self._make_extras_candidate(candidate, frozenset(ireq.extras))
+                self.make_extras_candidate(candidate, frozenset(ireq.extras))
             )
 
     def collect_root_requirements(
@@ -646,6 +424,7 @@ class Factory:
                     raise InstallationError(problem)
                 if not ireq.match_markers():
                     continue
+
                 assert ireq.name, "Constraint must be named"
                 name = canonicalize_name(ireq.name)
                 if name in collected.constraints:
@@ -653,7 +432,7 @@ class Factory:
                 else:
                     collected.constraints[name] = Constraint.from_ireq(ireq)
 
-        self._input_options = collected.constraints.copy()
+        self.input_options = collected.constraints.copy()
         for ireq in root_ireqs:
             if ireq.constraint or (ireq.link is None and not ireq.hash_options):
                 continue
@@ -661,10 +440,10 @@ class Factory:
                 continue
 
             name = canonicalize_name(ireq.name)
-            if name in self._input_options:
-                self._input_options[name] &= ireq
+            if name in self.input_options:
+                self.input_options[name] &= ireq
             else:
-                self._input_options[name] = Constraint.from_ireq(ireq)
+                self.input_options[name] = Constraint.from_ireq(ireq)
 
         for i, ireq in enumerate(root_ireqs):
             if ireq.constraint:
@@ -681,14 +460,8 @@ class Factory:
                 collected.user_requested[template.name] = i
             collected.requirements.extend(reqs)
 
-        # Put requirements with extras at the end of the root requires. This does not
-        # affect resolvelib's picking preference but it does affect its initial criteria
-        # population: by putting extras at the end we enable the candidate finder to
-        # present resolvelib with a smaller set of candidates to resolvelib, already
-        # taking into account any non-transient constraints on the associated base. This
-        # means resolvelib will have fewer candidates to visit and reject.
-        # Python's list sort is stable, meaning relative order is kept for objects with
-        # the same key.
+        # Process base requirements first so their constraints narrow the
+        # choices for extras. Stable sorting preserves order within each group.
         collected.requirements.sort(key=lambda r: r.name != r.project_name)
         return collected
 
@@ -703,33 +476,24 @@ class Factory:
         comes_from: InstallRequirement | None,
         requested_extras: Iterable[str] = (),
     ) -> Iterator[Requirement]:
-        """
-        Returns requirement objects associated with the given specifier. In most cases
-        this will be a single object but the following special cases exist:
-            - the specifier has markers that do not apply -> result is empty
-            - the specifier has both a constraint and extras -> result is split
-                in two requirement objects: one with the constraint and one with the
-                extra. This allows centralized constraint handling for the base,
-                resulting in fewer candidate rejections.
-        """
-        ireq = self._make_install_req_from_spec(specifier, comes_from)
+        """Parse a dependency in the context of its parent requirement."""
+        ireq = self.make_install_req_from_spec(specifier, comes_from)
         return self._make_requirements_from_install_req(ireq, requested_extras)
 
     def make_requires_python_requirement(
         self,
         specifier: SpecifierSet,
     ) -> Requirement | None:
-        if self._ignore_requires_python:
+        if self._ignore_requires_python or not str(specifier):
             return None
-        # Don't bother creating a dependency for an empty Requires-Python.
-        if not str(specifier):
-            return None
-        return RequiresPythonRequirement(specifier, self._python_candidate)
+
+        return RequiresPythonRequirement(specifier, self.python_candidate)
 
     def get_wheel_cache_entry(self, link: Link, name: str | None) -> CacheEntry | None:
         """Look up the cached wheel. The preparer checks its source hashes."""
         if self._wheel_cache is None:
             return None
+
         return self._wheel_cache.get_cache_entry(
             link=link,
             package_name=name,
@@ -737,8 +501,7 @@ class Factory:
         )
 
     def get_dist_to_uninstall(self, candidate: Candidate) -> BaseDistribution | None:
-        # TODO: Are there more cases this needs to return True? Editable?
-        dist = self._installed_dists.get(candidate.project_name)
+        dist = self.installed_dists.get(candidate.project_name)
         if dist is None:  # Not installed, no uninstallation required.
             return None
 
@@ -762,27 +525,29 @@ class Factory:
                 f"sys.path precedence to {dist.raw_name} in {dist.location}"
             )
             raise InstallationError(message)
+
         return None
 
     def _report_requires_python_error(
-        self, causes: Sequence[ConflictCause]
+        self, causes: Sequence[tuple[RequiresPythonRequirement, Candidate]]
     ) -> UnsupportedPythonVersion:
         assert causes, "Requires-Python error reported with no cause"
 
-        version = self._python_candidate.version
+        version = self.python_candidate.version
 
         if len(causes) == 1:
-            specifier = str(causes[0].requirement.specifier)
+            requirement, parent = causes[0]
+            specifier = str(requirement.specifier)
             message = (
-                f"Package {causes[0].parent.name!r} requires a different "
+                f"Package {parent.name!r} requires a different "
                 f"Python: {version} not in {specifier!r}"
             )
             return UnsupportedPythonVersion(message)
 
         message = f"Packages require a different Python. {version} not in:"
-        for cause in causes:
-            package = cause.parent.format_for_error()
-            specifier = str(cause.requirement.specifier)
+        for requirement, parent in causes:
+            package = parent.format_for_error()
+            specifier = str(requirement.specifier)
             message += f"\n{specifier!r} (required by {package})"
         return UnsupportedPythonVersion(message)
 
@@ -795,8 +560,8 @@ class Factory:
         else:
             req_str = str(req)
         req_disp = req_str if parent is None else f"{req_str} (from {parent.name})"
-        cands = self._finder.find_all_candidates(req.project_name)
-        skipped_by_requires_python = self._finder.requires_python_skipped_reasons()
+        cands = self.finder.find_all_candidates(req.project_name)
+        skipped_by_requires_python = self.finder.requires_python_skipped_reasons()
 
         versions_set: set[Version] = set()
         yanked_versions_set: set[Version] = set()
@@ -827,8 +592,8 @@ class Factory:
         # Check if only final releases are allowed for this package
         version_type = "version"
         allows_pre = None
-        if self._finder.release_control is not None:
-            allows_pre = self._finder.release_control.allows_prereleases(
+        if self.finder.release_control is not None:
+            allows_pre = self.finder.release_control.allows_prereleases(
                 canonicalize_name(req.project_name)
             )
             if allows_pre is False:
@@ -871,33 +636,30 @@ class Factory:
 
     def get_installation_error(
         self,
-        e: ResolutionImpossible[Requirement, Candidate],
+        causes: Collection[tuple[Requirement, Candidate | None]],
         constraints: dict[str, Constraint],
     ) -> InstallationError:
-        assert e.causes, "Installation error reported with no cause"
+        assert causes, "Installation error reported with no cause"
 
         # If one of the things we can't solve is "we need Python X.Y",
         # that is what we report.
         requires_python_causes = [
-            cause
-            for cause in e.causes
-            if isinstance(cause.requirement, RequiresPythonRequirement)
-            and not cause.requirement.is_satisfied_by(self._python_candidate)
+            (req, parent)
+            for req, parent in causes
+            if isinstance(req, RequiresPythonRequirement)
+            and parent is not None
+            and not req.is_satisfied_by(self.python_candidate)
         ]
         if requires_python_causes:
-            # The comprehension above makes sure all Requirement instances are
-            # RequiresPythonRequirement, so let's cast for convenience.
-            return self._report_requires_python_error(
-                cast("Sequence[ConflictCause]", requires_python_causes),
-            )
+            return self._report_requires_python_error(requires_python_causes)
 
         # Otherwise, we have a set of causes which can't all be satisfied
         # at once.
 
         # The simplest case is when we have *one* cause that can't be
         # satisfied. We just report that case.
-        if len(e.causes) == 1:
-            req, parent = next(iter(e.causes))
+        if len(causes) == 1:
+            req, parent = next(iter(causes))
             if req.project_name not in constraints:
                 return self._report_single_requirement_conflict(req, parent)
 
@@ -917,10 +679,11 @@ class Factory:
                 return f"{parent.name}=={parent.version}"
             if isinstance(ireq.comes_from, InstallRequirement):
                 return str(ireq.comes_from.name)
+
             return str(ireq.comes_from)
 
         triggers = set()
-        for req, parent in e.causes:
+        for req, parent in causes:
             if parent is None:
                 # This is a root requirement, so we can report it directly
                 trigger = req.format_for_error()
@@ -940,8 +703,8 @@ class Factory:
         logger.critical(msg)
         msg = "\nThe conflict is caused by:"
 
-        projects = {req.project_name for req, _ in e.causes}
-        for req, parent in e.causes:
+        projects = {req.project_name for req, _ in causes}
+        for req, parent in causes:
             msg = msg + "\n    "
             if parent:
                 msg = msg + f"{parent.name} {parent.version} depends on "
@@ -956,9 +719,9 @@ class Factory:
         no_candidates = {
             name
             for name in projects
-            if name not in self._installed_dists
-            and name not in self._input_sources
-            and self._finder.found_no_candidates(name)
+            if name not in self.installed_dists
+            and name not in self.input_sources
+            and self.finder.found_no_candidates(name)
         }
         if no_candidates:
             msg = (

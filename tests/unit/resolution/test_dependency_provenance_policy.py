@@ -23,8 +23,8 @@ from pip._internal.req.constructors import (
     install_req_from_req_string,
 )
 from pip._internal.req.req_install import InstallRequirement
-from pip._internal.resolution.resolvelib.candidates import LinkCandidate
-from pip._internal.resolution.resolvelib.factory import Factory
+from pip._internal.resolution.candidates import LinkCandidate
+from pip._internal.resolution.factory import Factory
 
 from tests.lib.wheel import make_wheel
 
@@ -95,7 +95,7 @@ def _make_parent_candidate(
 
         monkeypatch.setattr(preparer, "_fetch_metadata_only", fetch_parent_metadata)
 
-    candidate = factory._make_base_candidate_from_link(
+    candidate = factory.make_base_candidate_from_link(
         source,
         install_req_from_line("parent==1.0"),
         canonicalize_name("parent"),

@@ -13,10 +13,11 @@ from pip._vendor.resolvelib.providers import AbstractProvider
 
 from pip._internal.req.req_install import InstallRequirement
 
-from .base import Candidate, Constraint, Requirement
-from .candidates import REQUIRES_PYTHON_IDENTIFIER
-from .factory import Factory
-from .requirements import ExplicitRequirement
+from ..candidates import REQUIRES_PYTHON_IDENTIFIER, ExtrasCandidate
+from ..factory import Factory
+from ..models import Candidate, Constraint, Requirement
+from ..requirements import ExplicitRequirement
+from .found_candidates import find_candidates
 
 if TYPE_CHECKING:
     from pip._vendor.resolvelib.providers import Preference
@@ -29,25 +30,6 @@ else:
     _ProviderBase = AbstractProvider
 
 _CONFLICT_PRIORITY_THRESHOLD = 5
-
-# Notes on the relationship between the provider, the factory, and the
-# candidate and requirement classes.
-#
-# The provider is a direct implementation of the resolvelib class. Its role
-# is to deliver the API that resolvelib expects.
-#
-# Rather than work with completely abstract "requirement" and "candidate"
-# concepts as resolvelib does, pip has concrete classes implementing these two
-# ideas. The API of Requirement and Candidate objects are defined in the base
-# classes, but essentially map fairly directly to the equivalent provider
-# methods. In particular, `find_matches` and `is_satisfied_by` are
-# requirement methods, and `get_dependencies` is a candidate method.
-#
-# The factory is the interface to pip's internal mechanisms. It is stateless,
-# and is created by the resolver and held as a property of the provider. It is
-# responsible for creating Requirement and Candidate objects, and provides
-# services to those objects (access to pip's finder and preparer).
-
 
 D = TypeVar("D")
 V = TypeVar("V")
@@ -289,7 +271,8 @@ class PipProvider(_ProviderBase):
             identifier,
             default=Constraint.empty(),
         )
-        return self._factory.find_candidates(
+        return find_candidates(
+            self._factory,
             identifier=identifier,
             requirements=requirements,
             constraint=constraint,
@@ -304,6 +287,11 @@ class PipProvider(_ProviderBase):
         return requirement.is_satisfied_by(candidate)
 
     def get_dependencies(self, candidate: Candidate) -> Iterable[Requirement]:
-        with_requires = not self._ignore_dependencies
-        # iter_dependencies() can perform nontrivial work so delay until needed.
-        return (r for r in candidate.iter_dependencies(with_requires) if r is not None)
+        # Resolvelib models an extra as a separate package. Bind its base
+        # even when --no-deps disables reading distribution dependencies.
+        if isinstance(candidate, ExtrasCandidate):
+            yield self._factory.make_requirement_from_candidate(candidate.base)
+
+        for requirement in candidate.iter_dependencies(not self._ignore_dependencies):
+            if requirement is not None:
+                yield requirement

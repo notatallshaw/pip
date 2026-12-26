@@ -1,56 +1,23 @@
 from __future__ import annotations
 
 import sys
-from typing import cast
-from unittest import mock
 
 import pytest
 
-from pip._vendor.packaging.utils import canonicalize_name
-from pip._vendor.resolvelib.resolvers import Result
-from pip._vendor.resolvelib.structs import DirectedGraph
-
-from pip._internal.index.package_finder import PackageFinder
-from pip._internal.operations.prepare import RequirementPreparer
 from pip._internal.req.constructors import install_req_from_line
 from pip._internal.req.req_set import RequirementSet
-from pip._internal.resolution.resolvelib.resolver import (
-    Resolver,
+from pip._internal.resolution.order import (
+    DependencyGraph,
     get_topological_weights,
+    installation_order,
 )
 
 
-@pytest.fixture
-def resolver(preparer: RequirementPreparer, finder: PackageFinder) -> Resolver:
-    resolver = Resolver(
-        preparer=preparer,
-        finder=finder,
-        wheel_cache=None,
-        make_install_req=mock.Mock(),
-        use_user_site=False,
-        ignore_dependencies=False,
-        only_dependencies=False,
-        ignore_installed=False,
-        ignore_requires_python=False,
-        force_reinstall=False,
-        upgrade_strategy="to-satisfy-only",
-    )
-    return resolver
-
-
-def _make_graph(
-    edges: list[tuple[str | None, str | None]],
-) -> DirectedGraph[str | None]:
-    """Build graph from edge declarations."""
-
-    graph: DirectedGraph[str | None] = DirectedGraph()
+def _make_graph(edges: list[tuple[str | None, str | None]]) -> DependencyGraph:
+    graph: DependencyGraph = {}
     for parent, child in edges:
-        parent = cast(str, canonicalize_name(parent)) if parent else None
-        child = cast(str, canonicalize_name(child)) if child else None
-        for v in (parent, child):
-            if v not in graph:
-                graph.add(v)
-        graph.connect(parent, child)
+        graph.setdefault(parent, []).append(child)
+        graph.setdefault(child, [])
     return graph
 
 
@@ -87,21 +54,17 @@ def _make_graph(
     ],
 )
 def test_new_resolver_get_installation_order(
-    resolver: Resolver,
     edges: list[tuple[str | None, str | None]],
     ordered_reqs: list[str],
 ) -> None:
     graph = _make_graph(edges)
 
-    # Mapping values and criteria are not used in test, so we stub them out.
-    mapping = {vertex: None for vertex in graph if vertex is not None}
-    resolver._result = Result(mapping, graph, criteria=None)  # type: ignore
-
     reqset = RequirementSet()
     for r in ordered_reqs:
         reqset.add_named_requirement(install_req_from_line(r))
 
-    ireqs = resolver.get_installation_order(reqset)
+    ireqs = installation_order(graph, reqset)
+
     req_strs = [str(r.req) for r in ireqs]
     assert req_strs == ordered_reqs
 

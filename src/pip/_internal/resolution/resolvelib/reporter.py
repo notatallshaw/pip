@@ -7,7 +7,8 @@ from typing import Any
 
 from pip._vendor.resolvelib.reporters import BaseReporter
 
-from .base import Candidate, Constraint, Requirement
+from ..models import Candidate, Constraint, Requirement
+from ..reporter import report_backtracking
 
 logger = getLogger(__name__)
 
@@ -17,26 +18,6 @@ class PipReporter(BaseReporter[Requirement, Candidate, str]):
         self.reject_count_by_package: defaultdict[str, int] = defaultdict(int)
         self._constraints = constraints or {}
 
-        # Only true after a second candidate of this package is rejected.
-        self._messages_at_reject_count = {
-            2: (
-                "pip is looking at multiple versions of {package_name} to "
-                "determine which version is compatible with other "
-                "requirements. This could take a while."
-            ),
-            8: (
-                "pip is still looking at multiple versions of {package_name} to "
-                "determine which version is compatible with other "
-                "requirements. This could take a while."
-            ),
-            13: (
-                "This is taking longer than usual. You might need to provide "
-                "the dependency resolver with stricter constraints to reduce "
-                "runtime. See https://pip.pypa.io/warnings/backtracking for "
-                "guidance. If you want to abort this run, press Ctrl + C."
-            ),
-        }
-
     def rejecting_candidate(self, criterion: Any, candidate: Candidate) -> None:
         """Report a candidate being rejected.
 
@@ -45,10 +26,9 @@ class PipReporter(BaseReporter[Requirement, Candidate, str]):
         """
         self.reject_count_by_package[candidate.name] += 1
 
-        count = self.reject_count_by_package[candidate.name]
-        if count in self._messages_at_reject_count:
-            message = self._messages_at_reject_count[count]
-            logger.info("INFO: %s", message.format(package_name=candidate.name))
+        report_backtracking(
+            candidate.name, self.reject_count_by_package[candidate.name]
+        )
 
         msg = "Will try a different candidate, due to conflict:"
         for req_info in criterion.information:
