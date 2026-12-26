@@ -247,11 +247,7 @@ class _InstallRequirementBackedCandidate(Candidate):
             e.req = self._ireq
             raise
         except InstallationSubprocessError as exc:
-            if isinstance(self._ireq.comes_from, InstallRequirement):
-                request_chain = self._ireq.comes_from.from_path()
-            else:
-                request_chain = self._ireq.comes_from
-
+            request_chain = self._ireq.parent_path()
             if request_chain is None:
                 request_chain = "directly requested"
 

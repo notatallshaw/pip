@@ -209,13 +209,9 @@ class InstallRequirement:
             else:
                 location = "<memory>"
             s += f" in {location}"
-        if self.comes_from:
-            if isinstance(self.comes_from, str):
-                comes_from: str | None = self.comes_from
-            else:
-                comes_from = self.comes_from.from_path()
-            if comes_from:
-                s += f" (from {comes_from})"
+        parent = self.parent_path()
+        if parent:
+            s += f" (from {parent})"
         return s
 
     def __repr__(self) -> str:
@@ -335,20 +331,26 @@ class InstallRequirement:
             good_hashes.setdefault(link.hash_name, []).append(link.hash)
         return Hashes(good_hashes)
 
-    def from_path(self) -> str | None:
-        """Format a nice indicator to show where this "comes from" """
-        if self.req is None:
-            return None
-        s = str(self.req)
-        if self.comes_from:
-            comes_from: str | None
-            if isinstance(self.comes_from, str):
-                comes_from = self.comes_from
-            else:
-                comes_from = self.comes_from.from_path()
-            if comes_from:
-                s += "->" + comes_from
-        return s
+    def parent_path(self) -> str | None:
+        """Describe the requirement or input that requested this package."""
+        current = self.comes_from
+        if not isinstance(current, InstallRequirement):
+            return current
+
+        parts = []
+        seen = {self}
+        while isinstance(current, InstallRequirement):
+            if current.req is None or current in seen:
+                break
+
+            seen.add(current)
+            parts.append(redact_auth_from_requirement(current.req))
+            current = current.comes_from
+
+        if isinstance(current, str) and current:
+            parts.append(current)
+
+        return "->".join(parts) if parts else None
 
     def ensure_build_location(
         self, build_dir: str, autodelete: bool, parallel_builds: bool

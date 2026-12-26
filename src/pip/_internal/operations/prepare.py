@@ -4,6 +4,7 @@
 # mypy: strict-optional=False
 from __future__ import annotations
 
+import logging
 import mimetypes
 import os
 import shutil
@@ -394,6 +395,10 @@ class RequirementPreparer:
 
     def _log_preparing_link(self, req: InstallRequirement) -> None:
         """Provide context for the requirement being prepared."""
+        # Formatting the requirement can walk its entire chain of parents.
+        if not logger.isEnabledFor(logging.INFO):
+            return
+
         if req.link.is_file and not req.is_wheel_from_cache:
             message = "Processing %s"
             information = str(display_path(req.link.file_path))
@@ -401,15 +406,9 @@ class RequirementPreparer:
             message = "Collecting %s"
             information = redact_auth_from_requirement(req.req) if req.req else str(req)
 
-        # If we used req.req, inject requirement source if available (this
-        # would already be included if we used req directly)
-        if req.req and req.comes_from:
-            if isinstance(req.comes_from, str):
-                comes_from: str | None = req.comes_from
-            else:
-                comes_from = req.comes_from.from_path()
-            if comes_from:
-                information += f" (from {comes_from})"
+        # Formatting req directly already includes its parents.
+        if req.req and (parent := req.parent_path()):
+            information += f" (from {parent})"
 
         if (message, information) != self._previous_requirement_header:
             self._previous_requirement_header = (message, information)
