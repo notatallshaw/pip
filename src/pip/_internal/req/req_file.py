@@ -127,10 +127,10 @@ class ParsedLine:
     def requirement(self) -> str | None:
         if self.args:
             return self.args
-        elif self.is_editable:
-            # We don't support multiple -e on one line
-            return self.opts.editables[0]
-        return None
+
+        # optparse appends each -e argument, but we only support one per line.
+        editables: list[str] = self.opts.editables
+        return editables[0] if editables else None
 
 
 def parse_requirements(

@@ -55,8 +55,6 @@ from pip._internal.utils.urls import url_to_path
 if TYPE_CHECKING:
     from ssl import SSLContext
 
-    from pip._vendor.urllib3 import ProxyManager
-
 
 logger = logging.getLogger(__name__)
 
@@ -262,7 +260,7 @@ class _SSLContextAdapterMixin:
             **pool_kwargs,
         )
 
-    def proxy_manager_for(self, proxy: str, **proxy_kwargs: Any) -> ProxyManager:
+    def proxy_manager_for(self, proxy: str, **proxy_kwargs: Any) -> urllib3.PoolManager:
         # Proxy manager replaces the pool manager, so inject our SSL
         # context here too. https://github.com/pypa/pip/issues/13288
         if self._ssl_context is not None:
@@ -270,7 +268,12 @@ class _SSLContextAdapterMixin:
             if self._use_ssl_context_for_proxy:
                 # Leave this unset when urllib3 must apply a custom proxy CA bundle.
                 proxy_kwargs.setdefault("proxy_ssl_context", self._ssl_context)
-        return super().proxy_manager_for(proxy, **proxy_kwargs)  # type: ignore[misc]
+
+        # Requests returns either an HTTP or a SOCKS proxy manager as Any.
+        manager: urllib3.PoolManager = super().proxy_manager_for(  # type: ignore[misc]
+            proxy, **proxy_kwargs
+        )
+        return manager
 
 
 class HTTPAdapter(_SSLContextAdapterMixin, _BaseHTTPAdapter):

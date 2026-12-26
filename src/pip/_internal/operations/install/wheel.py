@@ -445,7 +445,10 @@ class PipScriptMaker(ScriptMaker):
         self, specification: str, options: dict[str, Any] | None = None
     ) -> list[str]:
         _raise_for_invalid_entrypoint(specification, self.target_dir)
-        return super().make(specification, options)
+
+        # distlib returns the paths of the scripts it wrote.
+        filenames: list[str] = super().make(specification, options)
+        return filenames
 
 
 class _WheelInstallRecord:
