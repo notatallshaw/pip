@@ -43,9 +43,12 @@ class SubprocessBuildEnvironmentInstaller:
         self,
         finder: PackageFinder,
         build_constraints: list[str] | None = None,
+        *,
+        use_nab: bool = False,
     ) -> None:
         self.finder = finder
         self._build_constraints = build_constraints or []
+        self._use_nab = use_nab
 
     def install(
         self,
@@ -135,6 +138,9 @@ class SubprocessBuildEnvironmentInstaller:
         for constraint_file in self._build_constraints:
             args.extend(["--build-constraint", constraint_file])
 
+        if self._use_nab:
+            args.append("--use-feature=nab")
+
         if finder.uploaded_prior_to:
             args.extend(["--uploaded-prior-to", finder.uploaded_prior_to.isoformat()])
         args.append("--")
@@ -177,11 +183,13 @@ class InprocessBuildEnvironmentInstaller:
         build_tracker: BuildTracker,
         wheel_cache: WheelCache,
         build_constraints: Sequence[InstallRequirement] = (),
+        use_nab: bool = False,
         verbosity: int = 0,
     ) -> None:
         from pip._internal.operations.prepare import RequirementPreparer
 
         self._finder = finder
+        self._use_nab = use_nab
         self._build_constraints = build_constraints
         self._wheel_cache = wheel_cache
         self._level = 0
@@ -310,12 +318,11 @@ class InprocessBuildEnvironmentInstaller:
 
     def _make_resolver(self) -> BaseResolver:
         """Create a new resolver for one time use."""
-        # Legacy installer never used the legacy resolver so create a
-        # resolvelib resolver directly. Yuck.
         from pip._internal.req.constructors import install_req_from_req_string
-        from pip._internal.resolution.resolvelib.resolver import Resolver
+        from pip._internal.resolution.base import get_resolver
 
-        return Resolver(
+        resolver = get_resolver("nab" if self._use_nab else "resolvelib")
+        return resolver(
             make_install_req=install_req_from_req_string,
             # Inherited state.
             preparer=self._preparer,

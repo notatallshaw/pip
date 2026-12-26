@@ -5,6 +5,22 @@ process of determining which version of a dependency to install is known as
 dependency resolution. This behaviour can be disabled by passing
 {any}`--no-deps` to {any}`pip install`.
 
+## Try the experimental nab resolver
+
+To try a different search algorithm, run
+`python -m pip install --use-feature=nab tea`. Omit the option to return to
+the default resolver. You can also use this option with `pip download`,
+`pip wheel` and `pip lock`.
+
+Nab remembers incompatible combinations of package versions so it can
+skip them when backtracking. The two resolvers may choose different valid
+versions. For example, an exact pin in a selected dependency can allow
+nab to choose a yanked release even when you requested a range.
+
+If a dependency needs a file that is only available by URL, put the URL in
+your requirements or constraints. Pip may otherwise report a conflict
+before it reads the dependency that supplies the URL.
+
 ## How it works
 
 When a user does a `pip install` (e.g. `pip install tea`), pip needs to work
