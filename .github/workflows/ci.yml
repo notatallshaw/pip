@@ -117,6 +117,34 @@ jobs:
       - run: python -m nox -s vendoring
       - run: git diff --exit-code
 
+  typecheck:
+    name: typecheck / ${{ matrix.python }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # Check both ends of pip's supported Python range.
+        python: ["3.10", "3.15"]
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+
+      - run: python -m pip install nox
+      - id: prepare
+        run: python -m nox -s typecheck --install-only
+
+      # Report every platform even when an earlier check fails.
+      - run: python -m nox -s typecheck --no-install -- --platform linux
+      - if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        run: python -m nox -s typecheck --no-install -- --platform win32
+      - if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        run: python -m nox -s typecheck --no-install -- --platform darwin
+
   tests-unix:
     name: tests / ${{ matrix.python.version || matrix.python }} / ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
@@ -316,6 +344,7 @@ jobs:
       - tests-unix
       - tests-windows
       - tests-zipapp
+      - typecheck
       - vendoring
 
     runs-on: ubuntu-latest

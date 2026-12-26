@@ -196,24 +196,7 @@ def typecheck(session: nox.Session) -> None:
         "typecheck",
     )
 
-    mypy_cmd = [
-        "mypy",
-        "--config-file=tests/typing/pyproject.toml",
-    ]
-    if session.posargs:
-        # Allow passing specific files/directories to be checked.
-        mypy_cmd.extend(session.posargs)
-    else:
-        # Otherwise, run against all important files.
-        mypy_cmd.extend(
-            [
-                "src/pip",
-                "tests",
-                "tools",
-                "noxfile.py",
-            ]
-        )
-    session.run(*mypy_cmd)
+    session.run("mypy", "--config-file=tests/typing/pyproject.toml", *session.posargs)
 
 
 @nox.session
