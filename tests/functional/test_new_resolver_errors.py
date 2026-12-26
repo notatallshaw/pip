@@ -3,6 +3,7 @@ import sys
 
 from tests.lib import (
     PipTestEnvironment,
+    create_basic_sdist_for_package,
     create_basic_wheel_for_package,
     create_test_package_with_setup,
 )
@@ -234,3 +235,49 @@ def test_extra_conflict_shows_the_base_constraint(script: PipTestEnvironment) ->
     assert "The user requested pkg[a,b]" in result.stdout
     assert "The user requested (constraint) pkg>=2" in result.stdout
     assert "no matching distributions" not in result.stdout
+
+
+def test_preferred_wheel_reports_the_dependency_conflict(
+    script: PipTestEnvironment,
+) -> None:
+    for version in ("1", "2"):
+        create_basic_wheel_for_package(script, "runtime", version)
+    for build, dependency in ((1, "runtime==1"), (2, "runtime>=2")):
+        make_wheel(
+            name="app",
+            version="1",
+            metadata_updates={"Requires-Dist": [dependency]},
+            wheel_metadata_updates={"Tag": ["py3-none-any"]},
+        ).save_to(script.scratch_path / f"app-1-{build}-py3-none-any.whl")
+
+    result = script.pip_install_local(
+        "--dry-run",
+        "app",
+        "runtime==1",
+        find_links=script.scratch_path,
+        expect_error=True,
+    )
+
+    assert "ResolutionImpossible" in result.stderr, str(result)
+    assert "app 1 depends on runtime>=2" in result.stdout
+    assert "The user requested runtime==1" in result.stdout
+
+
+def test_shared_dependency_conflict_avoids_an_older_source_build(
+    script: PipTestEnvironment,
+) -> None:
+    for version in ("1", "2"):
+        create_basic_wheel_for_package(script, "runtime", version)
+        create_basic_wheel_for_package(script, "library", version)
+    create_basic_wheel_for_package(script, "plugin", "5", depends=["runtime<2"])
+    for version in ("4", "3", "2"):
+        create_basic_wheel_for_package(
+            script, "plugin", version, depends=["library<2", "runtime<2"]
+        )
+    create_basic_sdist_for_package(script, "plugin", "1", fails_build=True)
+
+    script.pip_install_local(
+        "runtime", "library", "plugin", find_links=script.scratch_path
+    )
+
+    script.assert_installed(runtime="1", library="2", plugin="5")

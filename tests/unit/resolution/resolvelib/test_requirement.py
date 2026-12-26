@@ -5,8 +5,9 @@ import pytest
 
 from pip._vendor.resolvelib import BaseReporter, Resolver
 
-from pip._internal.resolution.resolvelib.base import Candidate, Constraint, Requirement
-from pip._internal.resolution.resolvelib.factory import Factory
+from pip._internal.resolution.factory import Factory
+from pip._internal.resolution.models import Candidate, Constraint, Requirement
+from pip._internal.resolution.resolvelib.found_candidates import find_candidates
 from pip._internal.resolution.resolvelib.provider import PipProvider
 
 from tests.lib import TestData
@@ -83,7 +84,8 @@ def test_new_resolver_correct_number_of_matches(
         reqs = list(factory.make_requirements_from_spec(spec, comes_from=None))
         assert len(reqs) == 1
         req = reqs[0]
-        matches = factory.find_candidates(
+        matches = find_candidates(
+            factory,
             req.name,
             {req.name: [req]},
             {},
@@ -102,7 +104,8 @@ def test_new_resolver_candidates_match_requirement(
         reqs = list(factory.make_requirements_from_spec(spec, comes_from=None))
         assert len(reqs) == 1
         req = reqs[0]
-        candidates = factory.find_candidates(
+        candidates = find_candidates(
+            factory,
             req.name,
             {req.name: [req]},
             {},

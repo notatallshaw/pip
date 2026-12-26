@@ -17,7 +17,7 @@ from hashlib import sha256
 from io import BytesIO, StringIO
 from pathlib import Path
 from textwrap import dedent
-from typing import Any, AnyStr, Literal, Protocol, cast
+from typing import Any, AnyStr, Protocol, cast
 from urllib.request import pathname2url
 from zipfile import ZipFile
 
@@ -36,12 +36,11 @@ from pip._internal.models.search_scope import SearchScope
 from pip._internal.models.selection_prefs import SelectionPreferences
 from pip._internal.models.target_python import TargetPython
 from pip._internal.network.session import PipSession
+from pip._internal.resolution.base import ResolverVariant as ResolverVariant
 
 from tests.lib.filesystem import create_file
 from tests.lib.venv import VirtualEnvironment
 from tests.lib.wheel import make_wheel
-
-ResolverVariant = Literal["resolvelib", "legacy"]
 
 DATA_DIR = pathlib.Path(__file__).parent.parent.joinpath("data").resolve()
 SRC_DIR = pathlib.Path(__file__).resolve().parent.parent.parent

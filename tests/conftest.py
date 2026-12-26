@@ -21,7 +21,7 @@ from enum import Enum
 from hashlib import sha256
 from pathlib import Path
 from textwrap import dedent
-from typing import TYPE_CHECKING, Any, AnyStr, ClassVar
+from typing import TYPE_CHECKING, Any, AnyStr, ClassVar, get_args
 from unittest.mock import patch
 from zipfile import ZipFile
 
@@ -48,6 +48,7 @@ from tests.lib import (
     CertFactory,
     InMemoryPip,
     PipTestEnvironment,
+    ResolverVariant,
     ScriptFactory,
     TestData,
 )
@@ -76,7 +77,7 @@ def pytest_addoption(parser: Parser) -> None:
         "--resolver",
         action="store",
         default="resolvelib",
-        choices=["resolvelib", "legacy"],
+        choices=get_args(ResolverVariant),
         help="use given resolver in tests",
     )
     parser.addoption(
@@ -204,7 +205,7 @@ def _shard_collected_items(config: Config, items: list[pytest.Function]) -> None
 
 
 @pytest.fixture(scope="session", autouse=True)
-def resolver_variant(request: pytest.FixtureRequest) -> Iterator[str]:
+def resolver_variant(request: pytest.FixtureRequest) -> Iterator[ResolverVariant]:
     """Set environment variable to make pip default to the correct resolver."""
     resolver = request.config.getoption("--resolver")
 

@@ -4,6 +4,7 @@ from pathlib import Path
 import pytest
 
 from tests.lib import PipTestEnvironment, create_basic_wheel_for_package
+from tests.lib.wheel import make_wheel
 
 
 @pytest.fixture
@@ -151,3 +152,33 @@ def test_install_only_deps_incompatible_with_legacy_resolver(
     )
     assert "--use-deprecated legacy-resolver" in result.stderr
     assert "--only-dep" in result.stderr
+
+
+def test_no_deps_rejects_conflict_without_reading_url_dependencies(
+    script: PipTestEnvironment,
+) -> None:
+    index = script.scratch_path / "index"
+    index.mkdir()
+    supplied = create_basic_wheel_for_package(script, "dep", "3")
+    make_wheel(name="dep", version="1").save_to(index / "dep-1-py3-none-any.whl")
+    make_wheel(
+        name="bridge",
+        version="1",
+        metadata_updates={
+            "Metadata-Version": "2.2",
+            "Requires-Dist": f"dep @ {supplied.as_uri()}",
+        },
+    ).save_to(index / "bridge-1-py3-none-any.whl")
+
+    result = script.pip_install_local(
+        "-v",
+        "--no-deps",
+        "dep>=3",
+        "bridge",
+        find_links=index,
+        build_isolation=True,
+        expect_error=True,
+    )
+
+    assert "No matching distribution found for dep>=3" in result.stderr
+    script.assert_not_installed("dep", "bridge")

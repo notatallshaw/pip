@@ -755,7 +755,7 @@ class InstallCommand(RequirementCommand):
             if conflicts is not None:
                 self._warn_about_conflicts(
                     conflicts,
-                    resolver_variant=self.determine_resolver_variant(options),
+                    legacy_resolver=preparer.legacy_resolver,
                 )
             if summary := installed_packages_summary(installed, env):
                 write_output(summary)
@@ -853,21 +853,20 @@ class InstallCommand(RequirementCommand):
             return None
 
     def _warn_about_conflicts(
-        self, conflict_details: ConflictDetails, resolver_variant: str
+        self, conflict_details: ConflictDetails, *, legacy_resolver: bool
     ) -> None:
         package_set, (missing, conflicting) = conflict_details
         if not missing and not conflicting:
             return
 
         parts: list[str] = []
-        if resolver_variant == "legacy":
+        if legacy_resolver:
             parts.append(
                 "pip's legacy dependency resolver does not consider dependency "
                 "conflicts when selecting packages. This behaviour is the "
                 "source of the following dependency conflicts."
             )
         else:
-            assert resolver_variant == "resolvelib"
             parts.append(
                 "pip's dependency resolver does not currently take into account "
                 "all the packages that are installed. This behaviour is the "
@@ -896,7 +895,7 @@ class InstallCommand(RequirementCommand):
                     requirement=req,
                     dep_name=dep_name,
                     dep_version=dep_version,
-                    you=("you" if resolver_variant == "resolvelib" else "you'll"),
+                    you="you'll" if legacy_resolver else "you",
                 )
                 parts.append(message)
 

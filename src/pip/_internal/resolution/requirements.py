@@ -10,7 +10,7 @@ from pip._internal.req.constructors import install_req_drop_extras
 from pip._internal.req.req_install import InstallRequirement
 from pip._internal.utils.misc import redact_auth_from_requirement
 
-from .base import Candidate, CandidateLookup, Requirement, format_name
+from .models import Candidate, CandidateLookup, Requirement, format_name
 
 
 class ExplicitRequirement(Requirement):
@@ -121,31 +121,14 @@ class SpecifierWithoutExtrasRequirement(SpecifierRequirement):
     """
 
     def __init__(self, ireq: InstallRequirement) -> None:
-        assert ireq.link is None, "This is a link, not a specifier"
-        self._ireq = install_req_drop_extras(ireq)
-        self._equal_cache: str | None = None
-        self._hash: int | None = None
-        self._extras = frozenset(canonicalize_name(e) for e in self._ireq.extras)
-
-    @property
-    def _equal(self) -> str:
-        if self._equal_cache is not None:
-            return self._equal_cache
-
-        self._equal_cache = str(self._ireq)
-        return self._equal_cache
+        super().__init__(install_req_drop_extras(ireq))
 
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, SpecifierWithoutExtrasRequirement):
             return NotImplemented
         return self._equal == other._equal
 
-    def __hash__(self) -> int:
-        if self._hash is not None:
-            return self._hash
-
-        self._hash = hash(self._equal)
-        return self._hash
+    __hash__ = SpecifierRequirement.__hash__
 
 
 class RequiresPythonRequirement(Requirement):

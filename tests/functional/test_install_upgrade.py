@@ -14,6 +14,10 @@ from tests.lib import (
     pyversion,  # noqa: F401
 )
 from tests.lib.local_repos import local_checkout
+from tests.lib.server import (
+    make_mock_server,
+    server_running,
+)
 from tests.lib.wheel import make_wheel
 
 
@@ -182,7 +186,7 @@ def test_upgrade_with_newest_already_installed(
         "simple",
     )
     assert not result.files_created, "simple upgraded when it should not have"
-    if resolver_variant == "resolvelib":
+    if resolver_variant != "legacy":
         msg = "Requirement already satisfied"
     else:
         msg = "already up-to-date"
@@ -496,3 +500,97 @@ def test_excluded_installation_does_not_repeat_metadata_rejections_on_failure(
             == 1
         )
     script.assert_installed(app="1")
+
+
+def install_initial(
+    script: PipTestEnvironment, version: str, dependencies: list[str]
+) -> None:
+    """Install sample with metadata independent of the later finder listing."""
+    wheel = create_basic_wheel_for_package(
+        script, "sample", version, depends=dependencies
+    )
+    initial = script.scratch_path / "initial"
+    initial.mkdir()
+    wheel = wheel.rename(initial / wheel.name)
+    script.pip("install", "--no-index", "--no-deps", wheel)
+
+
+def test_unrequested_installed_local_version_keeps_its_dependencies(
+    script: PipTestEnvironment,
+) -> None:
+    install_initial(script, "1+local", ["child==1"])
+    create_basic_wheel_for_package(script, "sample", "1+local")
+    create_basic_wheel_for_package(script, "sample", "3")
+    create_basic_wheel_for_package(script, "child", "1")
+
+    script.pip_install_local("sample", find_links=script.scratch_path)
+
+    script.assert_installed(sample="1+local", child="1")
+
+
+def test_replace_an_installed_dependency_conflict(
+    script: PipTestEnvironment,
+) -> None:
+    install_initial(script, "1", ["child==9"])
+    create_basic_wheel_for_package(script, "sample", "2", depends=["child==1"])
+    create_basic_wheel_for_package(script, "child", "1")
+
+    script.pip_install_local("sample", "child==1", find_links=script.scratch_path)
+
+    script.assert_installed(sample="2", child="1")
+
+
+def test_backtracking_preserves_installed_only_version(
+    script: PipTestEnvironment,
+) -> None:
+    install_initial(script, "2", ["child==1"])
+    create_basic_wheel_for_package(script, "sample", "1", depends=["child==9"])
+    create_basic_wheel_for_package(script, "sample", "3", depends=["child==9"])
+    create_basic_wheel_for_package(script, "child", "1")
+
+    script.pip_install_local(
+        "--upgrade", "sample", "child==1", find_links=script.scratch_path
+    )
+
+    script.assert_installed(sample="2", child="1")
+
+
+def test_satisfied_installation_does_not_query_the_index(
+    script: PipTestEnvironment,
+) -> None:
+    install_initial(script, "1", [])
+    constraint = script.scratch_path / "constraints.txt"
+    constraint.write_text("unused==1\n")
+
+    server = make_mock_server()
+    with server_running(server):
+        script.pip(
+            "install",
+            "--index-url",
+            f"http://{server.host}:{server.port}/simple/",
+            "-c",
+            constraint,
+            "sample==1",
+        )
+
+    assert not server.mock.called
+    script.assert_installed(sample="1")
+
+
+def test_installed_extra_uses_the_same_base_with_a_transitive_request(
+    script: PipTestEnvironment,
+) -> None:
+    installed = create_basic_wheel_for_package(
+        script, "sample", "1", extras={"extra": ["child==1"]}
+    )
+    script.pip("install", "--no-index", installed)
+    create_basic_wheel_for_package(
+        script, "sample", "2", extras={"extra": ["child==2"]}
+    )
+    create_basic_wheel_for_package(script, "child", "1")
+    create_basic_wheel_for_package(script, "child", "2")
+    create_basic_wheel_for_package(script, "bridge", "1", depends=["sample>=1"])
+
+    script.pip_install_local("sample[extra]", "bridge", find_links=script.scratch_path)
+
+    script.assert_installed(sample="1", child="1", bridge="1")

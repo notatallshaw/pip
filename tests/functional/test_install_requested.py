@@ -1,6 +1,11 @@
 import pytest
 
-from tests.lib import PipTestEnvironment, TestData, TestPipResult
+from tests.lib import (
+    PipTestEnvironment,
+    TestData,
+    TestPipResult,
+    create_basic_wheel_for_package,
+)
 
 
 def _assert_requested_present(
@@ -151,3 +156,19 @@ def test_install_requested_from_cli_with_url_constraint(
     )
     # pip-test-package must have REQUESTED because it was provided on the command line
     _assert_requested_present(script, result, "pip_test_package", "0.1.1")
+
+
+def test_pinned_extra_root_keeps_requirement_file_chain(
+    script: PipTestEnvironment,
+) -> None:
+    create_basic_wheel_for_package(script, "app", "1", extras={"feature": ["child==1"]})
+    create_basic_wheel_for_package(script, "child", "1")
+    requirements = script.scratch_path / "requirements.txt"
+    requirements.write_text("app[feature]==1\n")
+
+    result = script.pip_install_local(
+        "-r", requirements, find_links=script.scratch_path
+    )
+
+    assert f"(from app[feature]==1->-r {requirements} (line 1))" in result.stdout
+    assert "app[feature]==1->app[feature]==1" not in result.stdout

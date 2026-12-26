@@ -14,8 +14,8 @@ from pip._internal.metadata.pkg_resources import Distribution as LegacyDistribut
 from pip._internal.models.link import Link
 from pip._internal.req.constructors import install_req_from_line
 from pip._internal.req.req_install import InstallRequirement
-from pip._internal.resolution.resolvelib.candidates import LinkCandidate
-from pip._internal.resolution.resolvelib.factory import Factory
+from pip._internal.resolution.candidates import LinkCandidate
+from pip._internal.resolution.factory import Factory
 
 from tests.lib.wheel import make_wheel
 
