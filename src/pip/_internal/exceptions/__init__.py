@@ -346,17 +346,12 @@ class ExternallyManagedEnvironment(DiagnosticPipError):
 
     @staticmethod
     def _iter_externally_managed_error_keys() -> Iterator[str]:
-        # LC_MESSAGES is in POSIX, but not the C standard. The most common
-        # platform that does not implement this category is Windows, where
-        # using other categories for console message localization is equally
-        # unreliable, so we fall back to the locale-less vendor message. This
-        # can always be re-evaluated when a vendor proposes a new alternative.
-        try:
-            category = locale.LC_MESSAGES
-        except AttributeError:
-            lang: str | None = None
-        else:
-            lang, _ = locale.getlocale(category)
+        # Platforms such as Windows lack LC_MESSAGES. Other locale categories
+        # do not reliably identify the language for console messages.
+        lang = None
+        if hasattr(locale, "LC_MESSAGES"):
+            lang, _ = locale.getlocale(locale.LC_MESSAGES)
+
         if lang is not None:
             yield f"Error-{lang}"
             for sep in ("-", "_"):
