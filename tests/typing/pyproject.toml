@@ -21,10 +21,6 @@ exclude = [
 ]
 
 [[tool.mypy.overrides]]
-module = "scripttest"  # v2.0.post1 doesn't yet ship with py.typed
-ignore_missing_imports = true
-
-[[tool.mypy.overrides]]
 module = "pip._internal.utils._jaraco_text"
 ignore_errors = true
 

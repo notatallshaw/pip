@@ -10,6 +10,7 @@ from typing import Any
 from unittest.mock import Mock
 
 import pytest
+from scripttest import FoundFile
 
 from pip._internal.req.constructors import install_req_from_line
 from pip._internal.utils.misc import rmtree
@@ -84,7 +85,11 @@ def test_basic_uninstall_with_scripts(script: PipTestEnvironment) -> None:
     result = script.easy_install("PyLogo", expect_stderr=True)
     easy_install_pth = script.site_packages / "easy-install.pth"
     pylogo = sys.platform == "win32" and "pylogo" or "PyLogo"
-    assert pylogo in result.files_updated[os.fspath(easy_install_pth)].bytes
+    updated = result.files_updated[easy_install_pth]
+
+    assert isinstance(updated, FoundFile)
+    assert pylogo in updated.bytes
+
     result2 = script.pip("uninstall", "pylogo", "-y")
     assert_all_changes(
         result,
@@ -388,7 +393,7 @@ def test_uninstall_editable_from_svn(script: PipTestEnvironment, tmpdir: Path) -
     )
     result.assert_installed("INITools")
     result2 = script.pip("uninstall", "-y", "initools")
-    assert script.venv / "src" / "initools" in result2.files_after
+    assert join(script.venv, "src", "initools") in result2.files_after
     assert_all_changes(
         result,
         result2,

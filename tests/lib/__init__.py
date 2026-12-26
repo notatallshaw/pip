@@ -17,7 +17,7 @@ from hashlib import sha256
 from io import BytesIO, StringIO
 from pathlib import Path
 from textwrap import dedent
-from typing import Any, AnyStr, Literal, Protocol, cast
+from typing import Any, Literal, Protocol
 from urllib.request import pathname2url
 from zipfile import ZipFile
 
@@ -230,8 +230,8 @@ class TestFailure(AssertionError):
 StrPath = str | pathlib.Path
 
 
-class FoundFiles(Mapping[StrPath, FoundFile]):
-    def __init__(self, paths: Mapping[str, FoundFile]) -> None:
+class FoundFiles(Mapping[StrPath, FoundDir | FoundFile]):
+    def __init__(self, paths: Mapping[str, FoundDir | FoundFile]) -> None:
         self._paths = {pathlib.Path(k): v for k, v in paths.items()}
 
     def __contains__(self, o: object) -> bool:
@@ -244,7 +244,7 @@ class FoundFiles(Mapping[StrPath, FoundFile]):
     def __len__(self) -> int:
         return len(self._paths)
 
-    def __getitem__(self, k: StrPath) -> FoundFile:
+    def __getitem__(self, k: StrPath) -> FoundDir | FoundFile:
         if isinstance(k, pathlib.Path):
             return self._paths[k]
         elif isinstance(k, str):
@@ -258,18 +258,19 @@ class FoundFiles(Mapping[StrPath, FoundFile]):
 class TestPipResult:
     __test__ = False
 
-    def __init__(self, impl: ProcResult, verbose: bool = False) -> None:
+    def __init__(self, impl: ProcResult, test_env: PipTestEnvironment) -> None:
         self._impl = impl
+        self.test_env = test_env
+        self.returncode: int = impl.returncode
+        self.files_before: _FilesState = impl.files_before
+        self.files_after: _FilesState = impl.files_after
 
-        if verbose:
+        if test_env.verbose:
             print(self.stdout)
             if self.stderr:
                 print("======= stderr ========")
                 print(self.stderr)
                 print("=======================")
-
-    def __getattr__(self, attr: str) -> Any:
-        return getattr(self._impl, attr)
 
     @property
     def stdout(self) -> str:
@@ -315,7 +316,7 @@ class TestPipResult:
                 and filename.parent.name.endswith(".dist-info")
                 and filename.parent.name.startswith(dist_info_prefix)
             ):
-                return pathlib.Path(self.test_env.base_path) / filename
+                return self.test_env.base_path / filename
         return None
 
     def get_created_direct_url(self, pkg: str) -> DirectUrl | None:
@@ -371,7 +372,11 @@ class TestPipResult:
                     f"{self}"
                 )
 
-        if pkg_dir and (pkg_dir in self.files_created) == (os.curdir in without_files):
+        # Local editable installs still need the direct URL check above.
+        if pkg_dir is None:
+            return
+
+        if (pkg_dir in self.files_created) == (os.curdir in without_files):
             maybe = "not " if os.curdir in without_files else ""
             files = sorted(p.as_posix() for p in self.files_created)
             raise TestFailure(textwrap.dedent(f"""
@@ -483,10 +488,45 @@ def _check_stderr(
             raise RuntimeError(msg)
 
 
-class PipTestEnvironment(TestFileEnvironment):
-    """
-    A specialized TestFileEnvironment for testing pip
-    """
+class _ScriptRunner(TestFileEnvironment):
+    """Track changes to the test workspace while running commands."""
+
+    def __init__(
+        self, base_path: Path, environ: dict[str, str], *, use_zipapp: bool
+    ) -> None:
+        self._use_zipapp = use_zipapp
+        super().__init__(
+            os.fspath(base_path),
+            environ=environ,
+            ignore_hidden=False,
+            # Preserve the scratch directory and any existing virtual environment.
+            start_clear=False,
+            capture_temp=True,
+            assert_no_temp=True,
+        )
+
+    def _ignore_file(self, fn: str) -> bool:
+        if fn.endswith(("__pycache__", ".pyc")):
+            return True
+
+        # Running from a zipapp extracts a temporary copy of cacert.pem.
+        if self._use_zipapp and fn.endswith("cacert.pem"):
+            return True
+
+        return super()._ignore_file(fn)
+
+    def _find_traverse(self, path: str, result: _FilesState) -> None:
+        # Record directory symlinks such as lib64 -> lib without walking files twice.
+        full = os.path.join(self.base_path, path)
+        if os.path.isdir(full) and os.path.islink(full):
+            if path != "tmp":
+                result[path] = FoundDir(self.base_path, path)
+        else:
+            super()._find_traverse(path, result)
+
+
+class PipTestEnvironment:
+    """Run commands in pip's test environment and check their results."""
 
     #
     # Attribute naming convention
@@ -502,14 +542,14 @@ class PipTestEnvironment(TestFileEnvironment):
 
     def __init__(
         self,
-        base_path: pathlib.Path,
-        *args: Any,
+        base_path: Path,
+        *,
         virtualenv: VirtualEnvironment,
+        environ: dict[str, str] | None = None,
         pip_expect_warning: bool = False,
         zipapp: str | None = None,
-        **kwargs: Any,
     ) -> None:
-        # Store paths related to the virtual environment
+        self.base_path = base_path
         self.venv_path = virtualenv.location
         self.lib_path = virtualenv.lib
         self.site_packages_path = virtualenv.site
@@ -531,15 +571,11 @@ class PipTestEnvironment(TestFileEnvironment):
                 os.path.relpath(self.bin_path, self.venv_path)
             )
 
-        # Create a Directory to use as a scratch pad
-        self.scratch_path = base_path.joinpath("scratch")
+        self.scratch_path = base_path / "scratch"
         self.scratch_path.mkdir()
+        self.cwd = self.scratch_path
 
-        # Set our default working directory
-        kwargs.setdefault("cwd", self.scratch_path)
-
-        # Setup our environment
-        environ = kwargs.setdefault("environ", os.environ.copy())
+        environ = environ or os.environ.copy()
         environ["PATH"] = os.pathsep.join(
             [os.fspath(self.bin_path), environ.get("PATH", "")],
         )
@@ -558,8 +594,7 @@ class PipTestEnvironment(TestFileEnvironment):
         # The name of an (optional) zipapp to use when running pip
         self.zipapp = zipapp
 
-        # Call the TestFileEnvironment __init__
-        super().__init__(base_path, *args, **kwargs)
+        self._runner = _ScriptRunner(base_path, environ, use_zipapp=bool(zipapp))
 
         self.base = Path()
         self.venv = self._relative_path(self.venv_path)
@@ -571,13 +606,12 @@ class PipTestEnvironment(TestFileEnvironment):
         self.user_bin = self._relative_path(self.user_bin_path)
         self.scratch = self._relative_path(self.scratch_path)
 
-        # Make sure temp_path is a Path object
-        self.temp_path: pathlib.Path = pathlib.Path(self.temp_path)
-        # Ensure the tmp dir exists, things break horribly if it doesn't
+        # With capture_temp, scripttest sets TMPDIR but leaves creation to us.
+        assert self._runner.temp_path is not None
+        self.temp_path = Path(self._runner.temp_path)
         self.temp_path.mkdir()
 
-        # create easy-install.pth in user_site, so we always have it updated
-        #   instead of created
+        # Ensure changes to easy-install.pth appear in files_updated.
         self.user_site_path.mkdir(parents=True)
         self.user_site_path.joinpath("easy-install.pth").touch()
 
@@ -585,26 +619,17 @@ class PipTestEnvironment(TestFileEnvironment):
         # A caller can supply a virtual environment outside the test directory.
         return Path(os.path.relpath(path, self.base_path))
 
-    def _ignore_file(self, fn: str) -> bool:
-        if fn.endswith(("__pycache__", ".pyc")):
-            result = True
-        elif self.zipapp and fn.endswith("cacert.pem"):
-            # Temporary copies of cacert.pem are extracted
-            # when running from a zipapp
-            result = True
-        else:
-            result = super()._ignore_file(fn)
-        return result
+    @property
+    def environ(self) -> dict[str, str]:
+        return self._runner.environ
 
-    def _find_traverse(self, path: str, result: dict[str, FoundDir]) -> None:
-        # Ignore symlinked directories to avoid duplicates in `run()`
-        # results because of venv `lib64 -> lib/` symlink on Linux.
-        full = os.path.join(self.base_path, path)
-        if os.path.isdir(full) and os.path.islink(full):
-            if not self.temp_path or path != "tmp":
-                result[path] = FoundDir(self.base_path, path)
-        else:
-            super()._find_traverse(path, result)
+    @environ.setter
+    def environ(self, environ: dict[str, str]) -> None:
+        # The completion tests replace the entire environment between commands.
+        self._runner.environ = environ
+
+    def assert_no_temp(self) -> None:
+        self._runner.assert_no_temp()
 
     def run(
         self,
@@ -676,12 +701,9 @@ class PipTestEnvironment(TestFileEnvironment):
         if allow_stderr_warning is None:
             allow_stderr_warning = allow_stderr_error
 
-        # Pass expect_stderr=True to allow any stderr.  We do this because
-        # we do our checking of stderr further on in check_stderr().
+        # Let _check_stderr distinguish pip warnings from errors after the run.
         kw["expect_stderr"] = True
-        # Ignore linter check
-        # B026 Star-arg unpacking after a keyword argument is strongly discouraged
-        result = super().run(cwd=cwd, *args, **kw)  # noqa: B026
+        result = self._runner.run(*args, cwd=cwd, **kw)
 
         if expect_error and not allow_error:
             if result.returncode == 0:
@@ -694,7 +716,7 @@ class PipTestEnvironment(TestFileEnvironment):
             allow_stderr_warning=allow_stderr_warning,
         )
 
-        return TestPipResult(result, verbose=self.verbose)
+        return TestPipResult(result, self)
 
     def pip(
         self,
@@ -879,17 +901,13 @@ def assert_all_changes(
     """
     __tracebackhide__ = True
 
-    start_files = start_state
-    end_files = end_state
     if isinstance(start_state, TestPipResult):
-        start_files = start_state.files_before
+        start_state = start_state.files_before
     if isinstance(end_state, TestPipResult):
-        end_files = end_state.files_after
-    start_files = cast(_FilesState, start_files)
-    end_files = cast(_FilesState, end_files)
+        end_state = end_state.files_after
 
-    diff = diff_states(start_files, end_files, ignore=expected_changes)
-    if list(diff.values()) != [{}, {}, {}]:
+    diff = diff_states(start_state, end_state, ignore=expected_changes)
+    if any(diff.values()):
         raise TestFailure(
             "Unexpected changes:\n"
             + "\n".join([k + ": " + ", ".join(v.keys()) for k, v in diff.items()])
@@ -1389,7 +1407,7 @@ class ScriptFactory(Protocol):
         self,
         tmpdir: pathlib.Path,
         virtualenv: VirtualEnvironment | None = None,
-        environ: dict[AnyStr, AnyStr] | None = None,
+        environ: dict[str, str] | None = None,
     ) -> PipTestEnvironment: ...
 
 

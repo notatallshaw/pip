@@ -125,6 +125,65 @@ def test_as_import(script: PipTestEnvironment) -> None:
 
 
 class TestPipTestEnvironment:
+    def test_run_tracks_workspace_changes(self, script: PipTestEnvironment) -> None:
+        script.environ["TEST_VALUE"] = "updated"
+        script.temporary_file("existing.txt", "old")
+        script.temporary_multiline_file(
+            "change.py",
+            """
+            import os
+            from pathlib import Path
+
+            Path(".hidden").mkdir()
+            Path(".hidden/new.txt").touch()
+            Path("existing.txt").write_text(os.environ["TEST_VALUE"])
+            Path("ignored.pyc").touch()
+            Path("cacert.pem").touch()
+            """,
+        )
+
+        result = script.run("python", "change.py")
+
+        assert result.test_env is script
+        assert result.files_created[script.scratch / ".hidden"].dir
+        assert result.files_created[script.scratch / ".hidden" / "new.txt"].file
+        result.did_update(script.scratch / "existing.txt")
+        result.did_not_create(script.scratch / "ignored.pyc")
+        assert (script.scratch_path / "existing.txt").read_text() == "updated"
+
+        certificate = script.scratch / "cacert.pem"
+        if script.zipapp:
+            result.did_not_create(certificate)
+        else:
+            result.did_create(certificate)
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="requires directory symlinks")
+    def test_run_records_directory_symlinks_once(
+        self, script: PipTestEnvironment
+    ) -> None:
+        script.temporary_multiline_file(
+            "link.py",
+            """
+            from pathlib import Path
+
+            Path("target").mkdir()
+            Path("target/file").touch()
+            Path("alias").symlink_to("target", target_is_directory=True)
+            """,
+        )
+
+        result = script.run("python", "link.py")
+
+        result.did_create(script.scratch / "target" / "file")
+        result.did_create(script.scratch / "alias")
+        result.did_not_create(script.scratch / "alias" / "file")
+
+    def test_run_rejects_leftover_temp_files(self, script: PipTestEnvironment) -> None:
+        (script.temp_path / "leftover").touch()
+
+        with pytest.raises(AssertionError, match="leftover"):
+            script.run("python", "-c", "pass")
+
     def run_stderr_with_prefix(
         self, script: PipTestEnvironment, prefix: str, **kwargs: Any
     ) -> None:
