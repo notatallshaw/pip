@@ -857,3 +857,26 @@ def test_wheel_with_unknown_subdir_in_data_dir_has_reasonable_error(
 
     result = script.pip("install", "--no-index", str(wheel_path), expect_error=True)
     assert "simple-0.1.0.data/unknown/hello.txt" in result.stderr
+
+
+def test_invalid_metadata_rejects_equivalent_version_text_in_the_same_group(
+    script: PipTestEnvironment,
+) -> None:
+    create_basic_wheel_for_package(script, "dep", "1")
+    rejected = script.scratch_path / "dep-2-2-py3-none-any.whl"
+    make_wheel(
+        name="dep", version="2", metadata_updates={"Requires-Dist": "broken>=?"}
+    ).save_to(rejected)
+    alternative = create_basic_wheel_for_package(script, "dep", "2.0")
+    alternative.rename(script.scratch_path / "dep-2.0-1-py3-none-any.whl")
+
+    result = script.pip_install_local(
+        "-v",
+        "dep",
+        find_links=script.scratch_path,
+        build_isolation=True,
+        allow_stderr_warning=True,
+    )
+
+    assert "Ignoring version 2 of dep since it has invalid metadata" in result.stderr
+    script.assert_installed(dep="1")

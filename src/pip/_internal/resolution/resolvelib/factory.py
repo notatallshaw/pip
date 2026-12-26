@@ -109,6 +109,7 @@ class Factory:
         self._force_reinstall = force_reinstall
         self._ignore_requires_python = ignore_requires_python
 
+        self._invalid_versions: set[tuple[NormalizedName, Version, bool]] = set()
         self._build_failures: Cache[InstallationError] = {}
         self._link_candidate_cache: Cache[LinkCandidate] = {}
         self._editable_candidate_cache: Cache[EditableCandidate] = {}
@@ -170,17 +171,34 @@ class Factory:
             return base
         return self._make_extras_candidate(base, extras, comes_from=template)
 
-    def _make_candidate_from_link(
+    def prepare_index_candidate(
         self,
         link: Link,
         extras: frozenset[str],
         template: InstallRequirement,
-        name: NormalizedName | None,
-        version: Version | None,
+        name: NormalizedName,
+        version: Version,
     ) -> Candidate | None:
-        base: BaseCandidate | None = self._make_base_candidate_from_link(
-            link, template, name, version
-        )
+        # Invalid release metadata rules out sibling files and extra views.
+        # Inconsistent filenames still allow another file for the same version.
+        key = name, version, link.is_yanked
+        if key in self._invalid_versions:
+            return None
+
+        try:
+            base = self._make_base_candidate_from_link(link, template, name, version)
+        except MetadataInvalid as e:
+            logger.warning(
+                "Ignoring version %s of %s since it has invalid metadata:\n"
+                "%s\n"
+                "Please use pip<24.1 if you need to use this version.",
+                version,
+                e.ireq.name,
+                e,
+            )
+            self._invalid_versions.add(key)
+            return None
+
         if not extras or base is None:
             return base
         return self._make_extras_candidate(base, extras, comes_from=template)
@@ -339,7 +357,7 @@ class Factory:
                 if not (all_yanked and pinned) and ican.link.is_yanked:
                     continue
                 func = functools.partial(
-                    self._make_candidate_from_link,
+                    self.prepare_index_candidate,
                     link=ican.link,
                     extras=extras,
                     template=template,
