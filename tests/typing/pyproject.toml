@@ -6,6 +6,7 @@
 # to replace the current [tool.mypy] section.
 
 [tool.mypy]
+files = ["src/pip", "tests", "tools", "noxfile.py"]
 mypy_path = ["src"]
 strict = true
 no_implicit_reexport = false

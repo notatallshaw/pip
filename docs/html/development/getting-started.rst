@@ -148,6 +148,30 @@ To use linters locally, run:
     readability problems.
 
 
+Type Checking
+=============
+
+The ``typecheck`` session runs :pypi:`mypy` on pip, its tests, and its
+development tools. By default, mypy checks the current Python version
+and platform.
+
+.. code-block:: console
+
+    $ nox -s typecheck
+
+CI runs the session on the oldest and newest supported Python versions.
+Each job checks Linux, Windows, and macOS using mypy's ``--platform`` option.
+This selects platform-specific code and type stubs. The installed
+dependencies still come from the host environment.
+
+Use ``-P`` to select installed Python versions and pass mypy options after
+``--``. This command checks the Windows code paths on both versions.
+
+.. code-block:: console
+
+    $ nox -s typecheck -P 3.10 3.15 -- --platform win32
+
+
 Running pip under a debugger
 ============================
 
