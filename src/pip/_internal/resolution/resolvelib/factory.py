@@ -869,21 +869,6 @@ class Factory:
             )
         return DistributionNotFound(f"No matching distribution found for {req_disp}")
 
-    def _has_any_candidates(self, project_name: str) -> bool:
-        """
-        Check if there are any candidates available for the project name.
-        """
-        return any(
-            self.find_candidates(
-                project_name,
-                requirements={project_name: []},
-                incompatibilities={},
-                constraint=Constraint.empty(),
-                prefers_installed=True,
-                is_satisfied_by=lambda r, c: True,
-            )
-        )
-
     def get_installation_error(
         self,
         e: ResolutionImpossible[Requirement, Candidate],
@@ -913,7 +898,7 @@ class Factory:
         # satisfied. We just report that case.
         if len(e.causes) == 1:
             req, parent = next(iter(e.causes))
-            if req.name not in constraints:
+            if req.project_name not in constraints:
                 return self._report_single_requirement_conflict(req, parent)
 
         # OK, we now have a list of requirements that can't all be
@@ -955,26 +940,26 @@ class Factory:
         logger.critical(msg)
         msg = "\nThe conflict is caused by:"
 
-        relevant_constraints = set()
+        projects = {req.project_name for req, _ in e.causes}
         for req, parent in e.causes:
-            if req.name in constraints:
-                relevant_constraints.add(req.name)
             msg = msg + "\n    "
             if parent:
                 msg = msg + f"{parent.name} {parent.version} depends on "
             else:
                 msg = msg + "The user requested "
             msg = msg + req.format_for_error()
-        for key in relevant_constraints:
+
+        for key in sorted(projects & constraints.keys()):
             constraint_text = f"{key}{constraints[key].format_for_error()}"
             msg += f"\n    The user requested (constraint) {constraint_text}"
 
-        # Check for causes that had no candidates
-        causes = set()
-        for req, _ in e.causes:
-            causes.add(req.name)
-
-        no_candidates = {c for c in causes if not self._has_any_candidates(c)}
+        no_candidates = {
+            name
+            for name in projects
+            if name not in self._installed_dists
+            and name not in self._input_sources
+            and self._finder.found_no_candidates(name)
+        }
         if no_candidates:
             msg = (
                 msg

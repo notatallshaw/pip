@@ -43,6 +43,7 @@ def test_new_resolver_conflict_requirements_file(
 
     message = "package versions have conflicting dependencies"
     assert message in result.stderr, str(result)
+    assert "no matching distributions" not in result.stdout
 
 
 def test_new_resolver_conflict_constraints_file(
@@ -219,3 +220,17 @@ def test_fixed_url_conflict_reports_both_requirements(
     assert "app 1 depends on dep" in result.stdout
     assert str(direct) in result.stdout
     assert other.as_uri() in result.stdout
+
+
+def test_extra_conflict_shows_the_base_constraint(script: PipTestEnvironment) -> None:
+    create_basic_wheel_for_package(script, "pkg", "1", extras={"a": [], "b": []})
+    constraints = script.scratch_path / "constraints.txt"
+    constraints.write_text("pkg>=2")
+
+    result = script.pip_install_local(
+        "-c", constraints, "pkg[a,b]", find_links=script.scratch_path, expect_error=True
+    )
+
+    assert "The user requested pkg[a,b]" in result.stdout
+    assert "The user requested (constraint) pkg>=2" in result.stdout
+    assert "no matching distributions" not in result.stdout

@@ -879,6 +879,10 @@ class PackageFinder:
 
         return package_links
 
+    def found_no_candidates(self, project_name: str) -> bool:
+        """Only report an empty search if we actually looked up the project."""
+        return self._all_candidates.get(project_name) == []
+
     def find_all_candidates(self, project_name: str) -> list[InstallationCandidate]:
         """Find all available InstallationCandidate for project_name
 
