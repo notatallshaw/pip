@@ -880,3 +880,20 @@ def test_invalid_metadata_rejects_equivalent_version_text_in_the_same_group(
 
     assert "Ignoring version 2 of dep since it has invalid metadata" in result.stderr
     script.assert_installed(dep="1")
+
+
+def test_named_remote_wheel_with_a_different_project_reports_an_installation_error(
+    script: PipTestEnvironment,
+) -> None:
+    result = script.pip(
+        "install",
+        "--no-index",
+        "other @ https://example.invalid/pkg-1-py3-none-any.whl",
+        expect_error=True,
+    )
+
+    assert result.returncode == 1
+    assert "Wheel pkg-1-py3-none-any.whl is for pkg, but other was requested." in (
+        result.stderr
+    )
+    assert "Traceback" not in result.stderr
