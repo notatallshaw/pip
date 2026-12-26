@@ -9,9 +9,8 @@ from pip._internal.req.req_set import RequirementSet
 if TYPE_CHECKING:
     from .legacy.resolver import Resolver as LegacyResolver
     from .nab.resolver import Resolver as NabResolver
-    from .resolvelib.resolver import Resolver as ResolvelibResolver
 
-ResolverVariant = Literal["resolvelib", "nab", "legacy"]
+ResolverVariant = Literal["nab", "legacy"]
 InstallRequirementProvider = Callable[
     [str, InstallRequirement | None], InstallRequirement
 ]
@@ -31,18 +30,13 @@ class BaseResolver:
 
 def get_resolver(
     variant: ResolverVariant,
-) -> type[LegacyResolver | ResolvelibResolver | NabResolver]:
+) -> type[LegacyResolver | NabResolver]:
     """Load only the resolver selected for this command."""
     if variant == "legacy":
         from .legacy.resolver import Resolver as LegacyResolver
 
         return LegacyResolver
 
-    if variant == "nab":
-        from .nab.resolver import Resolver as NabResolver
+    from .nab.resolver import Resolver as NabResolver
 
-        return NabResolver
-
-    from .resolvelib.resolver import Resolver as ResolvelibResolver
-
-    return ResolvelibResolver
+    return NabResolver

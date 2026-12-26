@@ -220,15 +220,9 @@ class RequirementCommand(IndexGroupCommand):
     def determine_resolver_variant(options: Values) -> ResolverVariant:
         """Determines which resolver should be used, based on the given options."""
         if "legacy-resolver" in options.deprecated_features_enabled:
-            if "nab" in options.features_enabled:
-                raise CommandError(
-                    "Cannot use --use-feature=nab with "
-                    "--use-deprecated=legacy-resolver."
-                )
-
             return "legacy"
 
-        return "nab" if "nab" in options.features_enabled else "resolvelib"
+        return "nab"
 
     @classmethod
     def make_requirement_preparer(
@@ -280,7 +274,6 @@ class RequirementCommand(IndexGroupCommand):
                 finder=finder,
                 build_tracker=build_tracker,
                 build_constraints=build_constraint_reqs,
-                use_nab=resolver_variant == "nab",
                 verbosity=verbosity,
                 wheel_cache=WheelCache(options.cache_dir),
             )
@@ -288,7 +281,6 @@ class RequirementCommand(IndexGroupCommand):
             env_installer = SubprocessBuildEnvironmentInstaller(
                 finder,
                 build_constraints=build_constraints,
-                use_nab=resolver_variant == "nab",
             )
 
         if not options.build_isolation:
