@@ -41,7 +41,9 @@ def test_standardized_filename_when_only_identity_is_needed(
     elif command == "install":
         args.extend(["--dry-run", "--ignore-installed"])
 
-    result = script.pip(*args, archive, allow_stderr_warning=command == "lock")
+    # A bare download with both flags has no project identity to resolve.
+    source = f"known-name @ {archive.as_uri()}" if command == "download" else archive
+    result = script.pip(*args, source, allow_stderr_warning=command == "lock")
 
     if command == "download":
         result.did_create(Path("scratch/downloaded/known_name-1.0.tar.gz"))
@@ -84,7 +86,7 @@ def test_filename_metadata_requires_both_flags_and_standard_filename(
         *flags,
         "--dest",
         "downloaded",
-        renamed,
+        f"known-name @ {renamed.as_uri()}",
         expect_error=True,
     )
 

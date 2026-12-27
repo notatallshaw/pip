@@ -185,7 +185,13 @@ def test_legacy_archive_without_trustworthy_metadata_uses_backend(
         script.scratch_path / filename
     )
 
-    result = script.pip("download", "--no-index", *flags, archive, expect_error=True)
+    result = script.pip(
+        "download",
+        "--no-index",
+        *flags,
+        f"demo-package @ {archive.as_uri()}",
+        expect_error=True,
+    )
 
     assert "legacy backend executed" in result.stderr
 
