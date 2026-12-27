@@ -5,6 +5,7 @@ import collections
 import logging
 import os
 import re
+import ssl
 import sys
 import textwrap
 from collections.abc import Iterator
@@ -14,6 +15,7 @@ from typing import Any, Protocol
 from unittest import mock
 
 import pytest
+from werkzeug.wrappers import Response
 
 import pip._internal.req.req_file  # this will be monkeypatched
 from pip._internal.exceptions import InstallationError, RequirementsFileParseError
@@ -34,7 +36,8 @@ from pip._internal.req.req_file import (
 )
 from pip._internal.req.req_install import InstallRequirement
 
-from tests.lib import TestData, make_test_finder
+from tests.lib import CertFactory, TestData, make_test_finder
+from tests.lib.server import make_mock_server, server_running
 
 
 @pytest.fixture
@@ -753,20 +756,25 @@ class TestOptionVariants:
 class TestParseRequirements:
     """tests for `parse_reqfile`"""
 
-    @pytest.mark.network
-    def test_remote_reqs_parse(self) -> None:
-        """
-        Test parsing a simple remote requirements file
-        """
-        # this requirements file just contains a comment previously this has
-        # failed in py3: https://github.com/pypa/pip/issues/760
-        for _ in parse_reqfile(
-            "https://raw.githubusercontent.com/pypa/"
-            "pip-test-package/master/"
-            "tests/req_just_comment.txt",
-            session=PipSession(),
-        ):
-            pass
+    def test_remote_reqs_parse(
+        self, session: PipSession, cert_factory: CertFactory
+    ) -> None:
+        """Parse a comment-only requirements file over HTTPS."""
+        cert = cert_factory()
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(cert)
+        session.verify = cert
+        session.trust_env = False
+
+        with make_mock_server(ssl_context=context) as server:
+            server.mock.return_value = Response("# just a comment\n")
+            url = f"https://localhost:{server.port}/requirements.txt"
+
+            with server_running(server):
+                requirements = list(parse_reqfile(url, session))
+
+        server.mock.assert_called_once()
+        assert requirements == []
 
     def test_multiple_appending_options(
         self, tmpdir: Path, finder: PackageFinder, options: mock.Mock
