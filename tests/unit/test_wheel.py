@@ -739,6 +739,7 @@ class TestInstallUnpackedWheel:
         wheel_path = make_wheel(
             "simple", "0.1.0", entry_points={entrypoint_type: [entrypoint]}
         ).save_to_dir(tmpdir)
+
         with pytest.raises(InstallationError):
             wheel.install_wheel(
                 "simple",
@@ -746,6 +747,8 @@ class TestInstallUnpackedWheel:
                 scheme=self.scheme,
                 req_description="simple",
             )
+
+        assert not (Path(self.scheme.purelib) / "simple-0.1.0.dist-info").exists()
 
     @pytest.mark.parametrize("bad_name", ["../../outside", "..", "."])
     @pytest.mark.parametrize("entry_point_type", ["console_scripts", "gui_scripts"])
