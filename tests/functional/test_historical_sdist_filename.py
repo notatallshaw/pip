@@ -32,7 +32,7 @@ def test_historical_filename_requires_modern_identity_metadata(
         "--ignore-requires-python",
         "--dest",
         "downloaded",
-        archive,
+        f"demo.package @ {archive.as_uri()}",
         expect_error=metadata_version != "2.2",
     )
 
