@@ -158,8 +158,8 @@ class InprocessBuildEnvironmentInstaller:
 
     This contains a stripped down version of the install command with
     only the logic necessary for installing build dependencies. The
-    finder, session, build tracker, and wheel cache are reused, but new
-    instances of everything else are created as needed.
+    session, build tracker, and wheel cache are reused. A separate finder
+    selects dependencies for the running interpreter.
 
     Options are inherited from the parent install command unless
     they don't make sense for build dependencies (in which case, they
@@ -182,6 +182,7 @@ class InprocessBuildEnvironmentInstaller:
         from pip._internal.distributions.sdist import SDIST_RESOLUTION_FIELDS
         from pip._internal.operations.prepare import RequirementPreparer
 
+        finder = finder.for_build_dependencies()
         self._finder = finder
         self._build_constraints = build_constraints
         self._wheel_cache = wheel_cache
@@ -192,7 +193,7 @@ class InprocessBuildEnvironmentInstaller:
             build_isolation_installer=self,
             # Inherited options or state.
             finder=finder,
-            session=finder._link_collector.session,
+            session=finder.session,
             build_dir=build_dir.path,
             build_tracker=build_tracker,
             verbosity=verbosity,
