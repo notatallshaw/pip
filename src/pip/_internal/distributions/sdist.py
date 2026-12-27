@@ -149,7 +149,7 @@ class SourceDistribution(AbstractDistribution):
     """
 
     @property
-    def build_tracker_id(self) -> str | None:
+    def build_tracker_id(self) -> str:
         """Identify this requirement uniquely by its link."""
         assert self.req.link
         return self.req.link.url_without_fragment
@@ -158,6 +158,18 @@ class SourceDistribution(AbstractDistribution):
         return self.req.get_dist()
 
     def prepare_distribution_metadata(
+        self,
+        build_env_installer: BuildEnvironmentInstaller,
+        build_isolation: BuildIsolationMode,
+        check_build_deps: bool,
+        allow_editables: bool,
+    ) -> None:
+        self.prepare_build_environment(
+            build_env_installer, build_isolation, check_build_deps, allow_editables
+        )
+        self.req.prepare_metadata(allow_editables)
+
+    def prepare_build_environment(
         self,
         build_env_installer: BuildEnvironmentInstaller,
         build_isolation: BuildIsolationMode,
@@ -197,7 +209,6 @@ class SourceDistribution(AbstractDistribution):
                 self._raise_conflicts("the backend dependencies", conflicting)
             if missing:
                 self._raise_missing_reqs(missing)
-        self.req.prepare_metadata(allow_editables)
 
     def _prepare_build_env(
         self,
