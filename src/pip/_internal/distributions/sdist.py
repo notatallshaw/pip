@@ -65,6 +65,18 @@ def read_sdist_metadata(
     source_dir: str, filename: str, required_fields: frozenset[str]
 ) -> BaseDistribution | None:
     """Read fixed metadata from the root of an unpacked source distribution."""
+    if not required_fields:
+        identity = parse_sdist_identity(filename)
+        if identity is not None:
+            name, version = identity
+            # The filename supplies identity when both checks are disabled.
+            contents = (
+                f"Metadata-Version: 2.2\nName: {name}\nVersion: {version}\n"
+                "Dynamic: Requires-Dist\nDynamic: Provides-Extra\n"
+                "Dynamic: Requires-Python\n"
+            ).encode()
+            return get_metadata_distribution(contents, filename, name)
+
     # PKG-INFO confirms identity for historical filename forms.
     identity = parse_sdist_identity(filename, require_normalized=False)
     if identity is None:
