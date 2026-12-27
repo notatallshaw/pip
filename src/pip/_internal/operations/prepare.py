@@ -800,7 +800,6 @@ class RequirementPreparer:
             local_file
             and not req.is_wheel
             and not link.subdirectory_fragment
-            and not self.check_build_deps
             and not self.legacy_resolver
         ):
             static_dist = self._get_static_sdist_metadata(req)
@@ -814,6 +813,8 @@ class RequirementPreparer:
                 req.static_sdist_metadata = static_dist
                 req.needs_build_preparation = True
                 req.update_metadata_requirement()
+                if self.check_build_deps:
+                    self.prepare_build_requirements([req])
                 return static_dist
 
         dist = _get_prepared_distribution(
