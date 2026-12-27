@@ -14,21 +14,19 @@ def parse_dependency_groups(groups: list[tuple[str, str]]) -> list[str]:
 
     Raises InstallationErrors if anything goes wrong.
     """
-    resolvers = _build_resolvers(path for (path, _) in groups)
-    return list(_resolve_all_groups(resolvers, groups))
+    return [req for req, _, _ in iter_dependency_groups(groups)]
 
 
-def _resolve_all_groups(
-    resolvers: dict[str, DependencyGroupResolver], groups: list[tuple[str, str]]
-) -> Iterator[str]:
-    """
-    Run all resolution, converting any error from `DependencyGroupResolver` into
-    an InstallationError.
-    """
+def iter_dependency_groups(
+    groups: list[tuple[str, str]],
+) -> Iterator[tuple[str, str, str]]:
+    """Yield each requirement with the file and group that selected it."""
+    resolvers = _build_resolvers(path for path, _ in groups)
     for path, groupname in groups:
         resolver = resolvers[path]
         try:
-            yield from (str(req) for req in resolver.resolve(groupname))
+            for req in resolver.resolve(groupname):
+                yield str(req), path, groupname
         except ExceptionGroup as eg:
             # Convert ExceptionGroup to a single InstallationError with all messages
             messages = [str(e) for e in eg.exceptions]
@@ -38,7 +36,7 @@ def _resolve_all_groups(
             ) from eg
 
 
-def _build_resolvers(paths: Iterable[str]) -> dict[str, Any]:
+def _build_resolvers(paths: Iterable[str]) -> dict[str, DependencyGroupResolver]:
     resolvers = {}
     for path in paths:
         if path in resolvers:

@@ -106,6 +106,31 @@ def test_install_pylock_with_implicit_project_group(
     script.assert_not_installed("intersection")
 
 
+def test_project_sources_with_a_lock_group(
+    script: PipTestEnvironment, selection_lock: Path
+) -> None:
+    wheel = Path(make_wheel("extra", "2").save_to_dir(script.scratch_path))
+    script.scratch_path.joinpath("pyproject.toml").write_text(
+        '[dependency-groups]\ntools = ["extra==2"]\n'
+        f'[develop.sources]\nextra = {{path = "{wheel.name}", group = "tools"}}\n',
+        encoding="utf-8",
+    )
+
+    script.pip(
+        "install",
+        "--no-index",
+        "--group",
+        f"{selection_lock}:dev",
+        "--group",
+        "tools",
+        "--no-require-hashes",
+        allow_stderr_warning=True,
+    )
+
+    script.assert_installed(always="1", switch="2", extra="2")
+    script.assert_not_installed("runtime", "intersection")
+
+
 @pytest.mark.parametrize("command", ["install", "download"])
 def test_pylock_group_rejects_target_interpreter(
     script: PipTestEnvironment, command: str
