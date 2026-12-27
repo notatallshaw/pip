@@ -12,10 +12,16 @@ attacks against package downloads.
 
 ## Using a specific certificate store
 
-The `--cert` option (and the corresponding `PIP_CERT` environment variable)
-allow users to specify a different certificate store/bundle for pip to use. It
-is also possible to use `REQUESTS_CA_BUNDLE` or `CURL_CA_BUNDLE` environment
-variables.
+Use `--cert` to specify a PEM-encoded CA bundle or an OpenSSL-compatible
+certificate directory. For a directory, run `openssl rehash` to generate the
+hashed filenames that OpenSSL expects.
+
+A custom CA source replaces pip's default roots for HTTPS connections.
+If you use an HTTPS proxy, the source must also include its issuing CA.
+
+Pip uses its `cert` configuration, including `PIP_CERT` and `--cert`, before
+checking `REQUESTS_CA_BUNDLE` and then `CURL_CA_BUNDLE`. In isolated mode,
+pip ignores these environment variables.
 
 If you need a specific certificate bundle, you can download the
 [Mozilla CA bundle provided by the curl project](https://curl.se/docs/caextract.html).

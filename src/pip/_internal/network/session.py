@@ -227,7 +227,7 @@ class LocalFSAdapter(BaseAdapter):
         pass
 
 
-class _SSLContextAdapterMixin:
+class _SSLContextAdapterMixin(_BaseHTTPAdapter):
     """Mixin to add the ``ssl_context`` constructor argument to HTTP adapters.
 
     The additional argument is forwarded directly to the pool manager. This allows us
@@ -246,6 +246,22 @@ class _SSLContextAdapterMixin:
         self._use_ssl_context_for_proxy = use_ssl_context_for_proxy
         super().__init__(**kwargs)
 
+    def build_connection_pool_key_attributes(
+        self,
+        request: PreparedRequest,
+        verify: bool | str,
+        cert: str | tuple[str, str] | None = None,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Keep nondefault verification separate from the supplied context."""
+        host_params, pool_kwargs = super().build_connection_pool_key_attributes(
+            request, verify, cert
+        )
+        if self._ssl_context is not None and verify is not True:
+            # urllib3 treats None as an instruction to remove the context
+            # inherited from the pool manager for this pool.
+            pool_kwargs["ssl_context"] = None
+        return host_params, pool_kwargs
+
     def init_poolmanager(
         self,
         connections: int,
@@ -255,7 +271,7 @@ class _SSLContextAdapterMixin:
     ) -> None:
         if self._ssl_context is not None:
             pool_kwargs.setdefault("ssl_context", self._ssl_context)
-        super().init_poolmanager(  # type: ignore[misc]
+        super().init_poolmanager(
             connections=connections,
             maxsize=maxsize,
             block=block,
@@ -270,10 +286,10 @@ class _SSLContextAdapterMixin:
             if self._use_ssl_context_for_proxy:
                 # Leave this unset when urllib3 must apply a custom proxy CA bundle.
                 proxy_kwargs.setdefault("proxy_ssl_context", self._ssl_context)
-        return super().proxy_manager_for(proxy, **proxy_kwargs)  # type: ignore[misc]
+        return super().proxy_manager_for(proxy, **proxy_kwargs)
 
 
-class HTTPAdapter(_SSLContextAdapterMixin, _BaseHTTPAdapter):
+class HTTPAdapter(_SSLContextAdapterMixin):
     pass
 
 
@@ -316,6 +332,7 @@ class PipSession(requests.Session):
         index_urls: list[str] | None = None,
         ssl_context: SSLContext | None = None,
         use_ssl_context_for_proxy: bool = True,
+        ignore_ca_bundle_env: bool = False,
         refresh_package: set[str] | None = None,
         **kwargs: Any,
     ) -> None:
@@ -331,6 +348,7 @@ class PipSession(requests.Session):
         # "" disables proxying; None means no --proxy was given.
         self.pip_proxy: str | None = None
         self.pip_no_proxy_env = False
+        self.pip_ignore_ca_bundle_env = ignore_ca_bundle_env
         self.refresh_package: set[str] = refresh_package or set()
 
         # Attach our User Agent to the request
@@ -411,6 +429,25 @@ class PipSession(requests.Session):
             handler with.
         """
         self.auth.index_urls = new_index_urls
+
+    def merge_environment_settings(
+        self,
+        url: str,
+        proxies: dict[str, str] | None,
+        stream: bool | None,
+        verify: bool | str | None,
+        cert: str | tuple[str, str] | None,
+    ) -> dict[str, Any]:
+        """Preserve pip's CA selection while letting Requests merge proxy settings."""
+        if verify is None:
+            verify = self.verify
+
+        settings = super().merge_environment_settings(
+            url, proxies, stream, verify, cert
+        )
+        if self.pip_ignore_ca_bundle_env:
+            settings["verify"] = verify
+        return settings
 
     def add_trusted_host(
         self, host: str, source: str | None = None, suppress_logging: bool = False
