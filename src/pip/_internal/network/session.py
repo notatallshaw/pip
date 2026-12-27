@@ -240,10 +240,15 @@ class _SSLContextAdapterMixin:
         *,
         ssl_context: SSLContext | None = None,
         use_ssl_context_for_proxy: bool = True,
+        proxy_ssl_context: SSLContext | None = None,
         **kwargs: Any,
     ) -> None:
         self._ssl_context = ssl_context
-        self._use_ssl_context_for_proxy = use_ssl_context_for_proxy
+        if proxy_ssl_context is None:
+            proxy_ssl_context = ssl_context
+        self._proxy_ssl_context = (
+            proxy_ssl_context if use_ssl_context_for_proxy else None
+        )
         super().__init__(**kwargs)
 
     def init_poolmanager(
@@ -267,9 +272,11 @@ class _SSLContextAdapterMixin:
         # context here too. https://github.com/pypa/pip/issues/13288
         if self._ssl_context is not None:
             proxy_kwargs.setdefault("ssl_context", self._ssl_context)
-            if self._use_ssl_context_for_proxy:
-                # Leave this unset when urllib3 must apply a custom proxy CA bundle.
-                proxy_kwargs.setdefault("proxy_ssl_context", self._ssl_context)
+
+        # The proxy handshake must not use the client's certificate. Leave the
+        # context unset when urllib3 needs to apply a custom proxy CA bundle.
+        if self._proxy_ssl_context is not None:
+            proxy_kwargs.setdefault("proxy_ssl_context", self._proxy_ssl_context)
         return super().proxy_manager_for(proxy, **proxy_kwargs)  # type: ignore[misc]
 
 
@@ -281,7 +288,20 @@ class CacheControlAdapter(_SSLContextAdapterMixin, _BaseCacheControlAdapter):
     pass
 
 
-class InsecureHTTPAdapter(HTTPAdapter):
+class _InsecureAdapterMixin(_BaseHTTPAdapter):
+    # For an HTTP origin the only TLS connection can be to a proxy. Requests
+    # applies the certificate both when choosing a pool and when configuring it.
+    def build_connection_pool_key_attributes(
+        self,
+        request: PreparedRequest,
+        verify: bool | str,
+        cert: str | tuple[str, str] | None = None,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        if request.url and urllib.parse.urlsplit(request.url).scheme == "http":
+            cert = None
+
+        return super().build_connection_pool_key_attributes(request, verify, cert)
+
     def cert_verify(
         self,
         conn: ConnectionPool,
@@ -289,18 +309,18 @@ class InsecureHTTPAdapter(HTTPAdapter):
         verify: bool | str,
         cert: str | tuple[str, str] | None,
     ) -> None:
+        if urllib.parse.urlsplit(url).scheme == "http":
+            cert = None
+
         super().cert_verify(conn=conn, url=url, verify=False, cert=cert)
 
 
-class InsecureCacheControlAdapter(CacheControlAdapter):
-    def cert_verify(
-        self,
-        conn: ConnectionPool,
-        url: str,
-        verify: bool | str,
-        cert: str | tuple[str, str] | None,
-    ) -> None:
-        super().cert_verify(conn=conn, url=url, verify=False, cert=cert)
+class InsecureHTTPAdapter(_InsecureAdapterMixin, HTTPAdapter):
+    pass
+
+
+class InsecureCacheControlAdapter(_InsecureAdapterMixin, CacheControlAdapter):
+    pass
 
 
 class PipSession(requests.Session):
@@ -316,6 +336,7 @@ class PipSession(requests.Session):
         index_urls: list[str] | None = None,
         ssl_context: SSLContext | None = None,
         use_ssl_context_for_proxy: bool = True,
+        proxy_ssl_context: SSLContext | None = None,
         refresh_package: set[str] | None = None,
         **kwargs: Any,
     ) -> None:
@@ -383,6 +404,7 @@ class PipSession(requests.Session):
                 max_retries=retries,
                 ssl_context=ssl_context,
                 use_ssl_context_for_proxy=use_ssl_context_for_proxy,
+                proxy_ssl_context=proxy_ssl_context,
             )
             self._trusted_host_adapter = InsecureCacheControlAdapter(
                 cache=SafeFileCache(cache),
@@ -393,6 +415,7 @@ class PipSession(requests.Session):
                 max_retries=retries,
                 ssl_context=ssl_context,
                 use_ssl_context_for_proxy=use_ssl_context_for_proxy,
+                proxy_ssl_context=proxy_ssl_context,
             )
             self._trusted_host_adapter = insecure_adapter
 
