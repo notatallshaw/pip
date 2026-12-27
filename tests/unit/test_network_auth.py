@@ -67,8 +67,7 @@ def test_get_credentials_parses_correctly(
     assert get(input_url) == (url, username, password)
     assert (
         # There are no credentials in the URL
-        (username is None and password is None)
-        or
+        (username is None and password is None) or
         # Credentials were found and "cached" appropriately
         auth.passwords["example.com"] == (username, password)
     )
@@ -542,12 +541,10 @@ class KeyringSubprocessResult(KeyringModuleV2):
         else:
             # Passwords are returned encoded with a newline appended
             self.returncode = 0
-            self.stdout = json.dumps(
-                {
-                    "username": creds.username,
-                    "password": creds.password,
-                }
-            ).encode("utf-8")
+            self.stdout = json.dumps({
+                "username": creds.username,
+                "password": creds.password,
+            }).encode("utf-8")
 
     def _set_subcommand(
         self,

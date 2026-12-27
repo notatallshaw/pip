@@ -83,14 +83,12 @@ def test_download_http_url__no_directory_traversal(
     session.resume_retries = 0
     resp = MockResponse(contents)
     resp.url = mock_url
-    resp.headers.update(
-        {
-            # Set the content-type to a random value to prevent
-            # mimetypes.guess_extension from guessing the extension.
-            "content-type": "random",
-            "content-disposition": 'attachment;filename="../out_dir_file"',
-        }
-    )
+    resp.headers.update({
+        # Set the content-type to a random value to prevent
+        # mimetypes.guess_extension from guessing the extension.
+        "content-type": "random",
+        "content-disposition": 'attachment;filename="../out_dir_file"',
+    })
     session.get.return_value = resp
     download = Downloader(session, progress_bar="on")
 

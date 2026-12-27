@@ -86,13 +86,11 @@ def make_metadata_file(
     if value is not _default:
         return File(path, ensure_binary(value))
 
-    metadata: CaseInsensitiveDict[HeaderValue] = CaseInsensitiveDict(
-        {
-            "Metadata-Version": "2.1",
-            "Name": name,
-            "Version": version,
-        }
-    )
+    metadata: CaseInsensitiveDict[HeaderValue] = CaseInsensitiveDict({
+        "Metadata-Version": "2.1",
+        "Name": name,
+        "Version": version,
+    })
     if updates is not _default:
         metadata.update(updates)
 
@@ -230,15 +228,13 @@ def wheel_name(
     abis: Iterable[str],
     platforms: Iterable[str],
 ) -> str:
-    stem = "-".join(
-        [
-            name,
-            version,
-            ".".join(pythons),
-            ".".join(abis),
-            ".".join(platforms),
-        ]
-    )
+    stem = "-".join([
+        name,
+        version,
+        ".".join(pythons),
+        ".".join(abis),
+        ".".join(platforms),
+    ])
     return f"{stem}.whl"
 
 

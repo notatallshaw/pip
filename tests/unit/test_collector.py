@@ -52,13 +52,11 @@ from tests.lib import (
     skip_needs_old_pathname2url_trailing_slash_behavior_win,
 )
 
-ACCEPT = ", ".join(
-    [
-        "application/vnd.pypi.simple.v1+json",
-        "application/vnd.pypi.simple.v1+html; q=0.1",
-        "text/html; q=0.01",
-    ]
-)
+ACCEPT = ", ".join([
+    "application/vnd.pypi.simple.v1+json",
+    "application/vnd.pypi.simple.v1+html; q=0.1",
+    "text/html; q=0.01",
+])
 
 
 @pytest.mark.parametrize(
@@ -94,21 +92,17 @@ def test_get_simple_response_archive_to_http_scheme(
     """
     session = mock.Mock(PipSession)
     session.refresh_package = set()
-    session.head.return_value = mock.Mock(
-        **{
-            "request.method": "HEAD",
-            "headers": {"Content-Type": content_type},
-        }
-    )
+    session.head.return_value = mock.Mock(**{
+        "request.method": "HEAD",
+        "headers": {"Content-Type": content_type},
+    })
 
     with pytest.raises(_NotAPIContent) as ctx:
         _get_simple_response(url, session=session)
 
-    session.assert_has_calls(
-        [
-            mock.call.head(url, allow_redirects=True),
-        ]
-    )
+    session.assert_has_calls([
+        mock.call.head(url, allow_redirects=True),
+    ])
     mock_raise_for_status.assert_called_once_with(session.head.return_value)
     assert ctx.value.args == (content_type, "HEAD")
 
@@ -158,12 +152,10 @@ def test_get_simple_response_archive_to_http_scheme_is_html(
     """
     session = mock.Mock(PipSession)
     session.refresh_package = set()
-    session.head.return_value = mock.Mock(
-        **{
-            "request.method": "HEAD",
-            "headers": {"Content-Type": "text/html"},
-        }
-    )
+    session.head.return_value = mock.Mock(**{
+        "request.method": "HEAD",
+        "headers": {"Content-Type": "text/html"},
+    })
     session.get.return_value = mock.Mock(headers={"Content-Type": "text/html"})
 
     resp = _get_simple_response(url, session=session)
@@ -205,11 +197,9 @@ def test_get_simple_response_no_head(
 
     # Mock the headers dict to ensure it is accessed.
     session.get.return_value = mock.Mock(
-        headers=mock.Mock(
-            **{
-                "get.return_value": "text/html",
-            }
-        )
+        headers=mock.Mock(**{
+            "get.return_value": "text/html",
+        })
     )
 
     resp = _get_simple_response(url, session=session)
@@ -242,11 +232,9 @@ def test_get_simple_response_dont_log_clear_text_password(
 
     # Mock the headers dict to ensure it is accessed.
     session.get.return_value = mock.Mock(
-        headers=mock.Mock(
-            **{
-                "get.return_value": "text/html",
-            }
-        )
+        headers=mock.Mock(**{
+            "get.return_value": "text/html",
+        })
     )
 
     caplog.set_level(logging.DEBUG)
@@ -488,53 +476,51 @@ def test_parse_links__requires_python(anchor_html: str, expected: str | None) ->
 # in test_download.py execute over both html and json indices with
 # a pytest.mark.parameterize decorator to ensure nothing slips through the cracks.
 def test_parse_links_json() -> None:
-    json_bytes = json.dumps(
-        {
-            "meta": {"api-version": "1.0"},
-            "name": "holygrail",
-            "files": [
-                {
-                    "filename": "holygrail-1.0.tar.gz",
-                    "url": "https://example.com/files/holygrail-1.0.tar.gz",
-                    "hashes": {"sha256": "sha256 hash", "blake2b": "blake2b hash"},
-                    "requires-python": ">=3.7",
-                    "yanked": "Had a vulnerability",
-                },
-                {
-                    "filename": "holygrail-1.0-py3-none-any.whl",
-                    "url": "/files/holygrail-1.0-py3-none-any.whl",
-                    "hashes": {"sha256": "sha256 hash", "blake2b": "blake2b hash"},
-                    "requires-python": ">=3.7",
-                    "dist-info-metadata": False,
-                },
-                # Same as above, but parsing core-metadata.
-                {
-                    "filename": "holygrail-1.0-py3-none-any.whl",
-                    "url": "/files/holygrail-1.0-py3-none-any.whl",
-                    "hashes": {"sha256": "sha256 hash", "blake2b": "blake2b hash"},
-                    "requires-python": ">=3.7",
-                    "core-metadata": {"sha512": "aabdd41"},
-                },
-                # Ensure fallback to dist-info-metadata works
-                {
-                    "filename": "holygrail-1.0-py3-none-any.whl",
-                    "url": "/files/holygrail-1.0-py3-none-any.whl",
-                    "hashes": {"sha256": "sha256 hash", "blake2b": "blake2b hash"},
-                    "requires-python": ">=3.7",
-                    "dist-info-metadata": {"sha512": "aabdd41"},
-                },
-                # Ensure that core-metadata gets priority.
-                {
-                    "filename": "holygrail-1.0-py3-none-any.whl",
-                    "url": "/files/holygrail-1.0-py3-none-any.whl",
-                    "hashes": {"sha256": "sha256 hash", "blake2b": "blake2b hash"},
-                    "requires-python": ">=3.7",
-                    "core-metadata": {"sha512": "aabdd41"},
-                    "dist-info-metadata": {"sha512": "this_is_wrong"},
-                },
-            ],
-        }
-    ).encode("utf8")
+    json_bytes = json.dumps({
+        "meta": {"api-version": "1.0"},
+        "name": "holygrail",
+        "files": [
+            {
+                "filename": "holygrail-1.0.tar.gz",
+                "url": "https://example.com/files/holygrail-1.0.tar.gz",
+                "hashes": {"sha256": "sha256 hash", "blake2b": "blake2b hash"},
+                "requires-python": ">=3.7",
+                "yanked": "Had a vulnerability",
+            },
+            {
+                "filename": "holygrail-1.0-py3-none-any.whl",
+                "url": "/files/holygrail-1.0-py3-none-any.whl",
+                "hashes": {"sha256": "sha256 hash", "blake2b": "blake2b hash"},
+                "requires-python": ">=3.7",
+                "dist-info-metadata": False,
+            },
+            # Same as above, but parsing core-metadata.
+            {
+                "filename": "holygrail-1.0-py3-none-any.whl",
+                "url": "/files/holygrail-1.0-py3-none-any.whl",
+                "hashes": {"sha256": "sha256 hash", "blake2b": "blake2b hash"},
+                "requires-python": ">=3.7",
+                "core-metadata": {"sha512": "aabdd41"},
+            },
+            # Ensure fallback to dist-info-metadata works
+            {
+                "filename": "holygrail-1.0-py3-none-any.whl",
+                "url": "/files/holygrail-1.0-py3-none-any.whl",
+                "hashes": {"sha256": "sha256 hash", "blake2b": "blake2b hash"},
+                "requires-python": ">=3.7",
+                "dist-info-metadata": {"sha512": "aabdd41"},
+            },
+            # Ensure that core-metadata gets priority.
+            {
+                "filename": "holygrail-1.0-py3-none-any.whl",
+                "url": "/files/holygrail-1.0-py3-none-any.whl",
+                "hashes": {"sha256": "sha256 hash", "blake2b": "blake2b hash"},
+                "requires-python": ">=3.7",
+                "core-metadata": {"sha512": "aabdd41"},
+                "dist-info-metadata": {"sha512": "this_is_wrong"},
+            },
+        ],
+    }).encode("utf8")
     page = IndexContent(
         json_bytes,
         "application/vnd.pypi.simple.v1+json",
@@ -870,12 +856,10 @@ def test_get_index_content_invalid_content_type(
 
     session = mock.Mock(PipSession)
     session.refresh_package = set()
-    session.get.return_value = mock.Mock(
-        **{
-            "request.method": "GET",
-            "headers": {"Content-Type": content_type},
-        }
-    )
+    session.get.return_value = mock.Mock(**{
+        "request.method": "GET",
+        "headers": {"Content-Type": content_type},
+    })
     assert _get_index_content(link, session=session) is None
     mock_raise_for_status.assert_called_once_with(session.get.return_value)
     assert (

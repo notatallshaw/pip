@@ -88,12 +88,10 @@ class SubprocessBuildEnvironmentInstaller:
             args.append("-v")
         for format_control in ("no_binary", "only_binary"):
             formats = getattr(finder.format_control, format_control)
-            args.extend(
-                (
-                    "--" + format_control.replace("_", "-"),
-                    ",".join(sorted(formats or {":none:"})),
-                )
-            )
+            args.extend((
+                "--" + format_control.replace("_", "-"),
+                ",".join(sorted(formats or {":none:"})),
+            ))
 
         if finder.release_control is not None:
             # Use ordered args to preserve the user's original command-line order

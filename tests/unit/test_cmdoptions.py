@@ -52,13 +52,11 @@ def test_pylock_rejects_target_restrictions(
 def test_project_groups_allow_target_restrictions(source: str) -> None:
     command = DownloadCommand(name="download", summary="")
     command.parser.set_defaults(dependency_groups=[])
-    options, _ = command.parse_args(
-        [
-            "--only-binary=:all:",
-            "--python-version=3.10",
-            f"--group={source}:dev",
-        ]
-    )
+    options, _ = command.parse_args([
+        "--only-binary=:all:",
+        "--python-version=3.10",
+        f"--group={source}:dev",
+    ])
 
     check_dist_restriction(options)
 

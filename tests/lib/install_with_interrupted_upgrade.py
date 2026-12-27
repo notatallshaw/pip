@@ -35,14 +35,12 @@ extra_args = (
     ["--target", sys.argv[3], "--upgrade"] if sys.argv[2] == "target" else sys.argv[3:]
 )
 sys.exit(
-    main(
-        [
-            "install",
-            "--no-index",
-            "--no-compile",
-            "--force-reinstall",
-            sys.argv[1],
-            *extra_args,
-        ]
-    )
+    main([
+        "install",
+        "--no-index",
+        "--no-compile",
+        "--force-reinstall",
+        sys.argv[1],
+        *extra_args,
+    ])
 )

@@ -93,9 +93,10 @@ def test_wheel_metadata_works() -> None:
     assert parse_version(version) == dist.version
     assert {canonicalize_name(e) for e in extras} == set(dist.iter_provided_extras())
     assert [require_a] == [str(r) for r in dist.iter_dependencies()]
-    assert [Requirement(require_a), Requirement(require_b)] == [
-        Requirement(str(r)) for r in dist.iter_dependencies(["also_b"])
-    ]
+    assert (
+        [Requirement(require_a), Requirement(require_b)]
+        == [Requirement(str(r)) for r in dist.iter_dependencies(["also_b"])]
+    )
     assert metadata.as_string() == dist.metadata.as_string()
     assert SpecifierSet(requires_python) == dist.requires_python
 

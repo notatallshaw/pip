@@ -406,13 +406,11 @@ class InstallRequirement:
             op = "==="
 
         self.req = get_requirement(
-            "".join(
-                [
-                    self.metadata["Name"],
-                    op,
-                    self.metadata["Version"],
-                ]
-            )
+            "".join([
+                self.metadata["Name"],
+                op,
+                self.metadata["Version"],
+            ])
         )
 
     def warn_on_mismatching_name(self) -> None:
