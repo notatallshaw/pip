@@ -25,7 +25,7 @@ from pip._internal.metadata.base import (
 from pip._internal.utils.misc import normalize_path
 from pip._internal.utils.packaging import get_requirement
 from pip._internal.utils.temp_dir import TempDirectory
-from pip._internal.utils.wheel import parse_wheel, read_wheel_metadata_file
+from pip._internal.utils.wheel import iter_wheel_metadata_files, parse_wheel
 
 from ._compat import (
     BadMetadata,
@@ -42,8 +42,7 @@ class WheelDistribution(importlib.metadata.Distribution):
     its implementation is too "lazy" for pip's needs (we can't keep the ZipFile
     handle open for the entire lifetime of the distribution object).
 
-    This implementation eagerly reads the entire metadata directory into the
-    memory instead, and operates from that.
+    This implementation loads the wheel metadata into memory, excluding RECORD.
     """
 
     def __init__(
@@ -62,14 +61,9 @@ class WheelDistribution(importlib.metadata.Distribution):
         location: str,
     ) -> WheelDistribution:
         info_dir, _ = parse_wheel(zf, name)
-        paths = (
-            (name, pathlib.PurePosixPath(name.split("/", 1)[-1]))
-            for name in zf.namelist()
-            if name.startswith(f"{info_dir}/")
-        )
         files = {
-            relpath: read_wheel_metadata_file(zf, fullpath)
-            for fullpath, relpath in paths
+            pathlib.PurePosixPath(path): contents
+            for path, contents in iter_wheel_metadata_files(zf, info_dir)
         }
         info_location = pathlib.PurePosixPath(location, info_dir)
         return cls(files, info_location)
@@ -192,6 +186,25 @@ class Distribution(BaseDistribution):
             yield child.name
 
     def read_text(self, path: InfoPath) -> str:
+        if str(path) == "RECORD" and isinstance(
+            self._info_location, (pathlib.Path, zipfile.Path)
+        ):
+            # Translating line endings would change filenames containing CR or CRLF.
+            try:
+                with self._info_location.joinpath("RECORD").open(
+                    encoding="utf-8", newline=""
+                ) as stream:
+                    return stream.read()
+            except (
+                FileNotFoundError,
+                IsADirectoryError,
+                KeyError,
+                NotADirectoryError,
+                PermissionError,
+            ):
+                # Let importlib handle missing or unreadable metadata.
+                pass
+
         content = self._dist.read_text(str(path))
         if content is None:
             raise FileNotFoundError(path)

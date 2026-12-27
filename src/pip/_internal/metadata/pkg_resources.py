@@ -24,7 +24,7 @@ from pip._internal.exceptions import (
 )
 from pip._internal.utils.egg_link import egg_link_path_from_location
 from pip._internal.utils.misc import display_path, normalize_path
-from pip._internal.utils.wheel import parse_wheel, read_wheel_metadata_file
+from pip._internal.utils.wheel import iter_wheel_metadata_files, parse_wheel
 
 from .base import (
     BaseDistribution,
@@ -140,11 +140,7 @@ class Distribution(BaseDistribution):
         try:
             with wheel.as_zipfile() as zf:
                 info_dir, _ = parse_wheel(zf, name)
-                metadata_dict = {
-                    path.split("/", 1)[-1]: read_wheel_metadata_file(zf, path)
-                    for path in zf.namelist()
-                    if path.startswith(f"{info_dir}/")
-                }
+                metadata_dict = dict(iter_wheel_metadata_files(zf, info_dir))
         except zipfile.BadZipFile as e:
             raise InvalidWheel(wheel.location, name) from e
         except UnsupportedWheel as e:

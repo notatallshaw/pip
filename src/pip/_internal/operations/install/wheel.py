@@ -6,34 +6,32 @@ import collections
 import compileall
 import contextlib
 import csv
-import importlib
+import hashlib
+import io
 import logging
 import os.path
 import re
-import shutil
 import sys
 import textwrap
 import warnings
 from base64 import urlsafe_b64encode
-from collections.abc import Callable, Generator, Iterable, Iterator, Sequence
+from collections.abc import Generator, Sequence
 from email.message import Message
+from importlib.util import cache_from_source
 from itertools import chain, filterfalse, starmap
 from pathlib import Path
-from typing import (
-    IO,
-    Any,
-    BinaryIO,
-    NewType,
-    Protocol,
-    cast,
-)
+from typing import IO, Any, BinaryIO
 from zipfile import ZipFile, ZipInfo
 
 from pip._vendor.distlib.scripts import ScriptMaker
 from pip._vendor.distlib.util import FileOperator, get_export_entry
 from pip._vendor.packaging.utils import canonicalize_name
 
-from pip._internal.exceptions import BlockedImportError, InstallationError
+from pip._internal.exceptions import (
+    BlockedImportError,
+    InstallationError,
+    UnsupportedWheel,
+)
 from pip._internal.locations import get_major_minor_version
 from pip._internal.metadata import (
     BaseDistribution,
@@ -43,67 +41,26 @@ from pip._internal.metadata import (
 from pip._internal.models.direct_url import DIRECT_URL_METADATA_NAME, DirectUrl
 from pip._internal.models.scheme import SCHEME_KEYS, Scheme
 from pip._internal.utils.filesystem import adjacent_tmp_file, replace
-from pip._internal.utils.misc import StreamWrapper, ensure_dir, hash_file, partition
+from pip._internal.utils.misc import (
+    FILE_CHUNK_SIZE,
+    StreamWrapper,
+    ensure_dir,
+    partition,
+)
 from pip._internal.utils.unpacking import (
     current_umask,
     is_within_directory,
     set_extracted_file_to_default_mode_plus_executable,
     zip_item_is_executable,
 )
-from pip._internal.utils.wheel import parse_wheel
-
-
-class File(Protocol):
-    src_record_path: RecordPath
-    dest_path: str
-    changed: bool
-
-    @property
-    def written(self) -> bool:
-        pass
-
-    def save(self) -> None:
-        pass
-
+from pip._internal.utils.wheel import WHEEL_READ_ERRORS, parse_wheel
 
 logger = logging.getLogger(__name__)
 
-RecordPath = NewType("RecordPath", str)
-InstalledCSVRow = tuple[RecordPath, str, int | str]
 
-
-def rehash(path: str, blocksize: int = 1 << 20) -> tuple[str, str]:
-    """Return (encoded_digest, length) for path using hashlib.sha256()"""
-    h, length = hash_file(path, blocksize)
-    digest = "sha256=" + urlsafe_b64encode(h.digest()).decode("latin1").rstrip("=")
-    return (digest, str(length))
-
-
-def csv_io_kwargs(mode: str) -> dict[str, Any]:
-    """Return keyword arguments to properly open a CSV file
-    in the given mode.
-    """
-    return {"mode": mode, "newline": "", "encoding": "utf-8"}
-
-
-def fix_script(path: str) -> bool:
-    """Replace #!python with #!/path/to/python
-    Return True if file was changed.
-    """
-    # XXX RECORD hashes will need to be updated
-    assert os.path.isfile(path)
-
-    with open(path, "rb") as script:
-        firstline = script.readline()
-        if not firstline.startswith(b"#!python"):
-            return False
-        exename = sys.executable.encode(sys.getfilesystemencoding())
-        firstline = b"#!" + exename + os.linesep.encode("ascii")
-        rest = script.read()
-    with open(path, "wb") as script:
-        script.write(firstline)
-        script.write(rest)
-    return True
+def _record_fields(digest: bytes, size: int) -> tuple[str, str]:
+    encoded = urlsafe_b64encode(digest).decode("ascii").rstrip("=")
+    return f"sha256={encoded}", str(size)
 
 
 def wheel_root_is_purelib(metadata: Message) -> bool:
@@ -197,76 +154,12 @@ def message_about_scripts_not_on_PATH(scripts: Sequence[str]) -> str | None:
     return "\n".join(msg_lines)
 
 
-def _normalized_outrows(
-    outrows: Iterable[InstalledCSVRow],
-) -> list[tuple[str, str, str]]:
-    """Normalize the given rows of a RECORD file.
-
-    Items in each row are converted into str. Rows are then sorted to make
-    the value more predictable for tests.
-
-    Each row is a 3-tuple (path, hash, size) and corresponds to a record of
-    a RECORD file (see PEP 376 and PEP 427 for details).  For the rows
-    passed to this function, the size can be an integer as an int or string,
-    or the empty string.
-    """
-    # Normally, there should only be one row per path, in which case the
-    # second and third elements don't come into play when sorting.
-    # However, in cases in the wild where a path might happen to occur twice,
-    # we don't want the sort operation to trigger an error (but still want
-    # determinism).  Since the third element can be an int or string, we
-    # coerce each element to a string to avoid a TypeError in this case.
-    # For additional background, see--
-    # https://github.com/pypa/pip/issues/5868
-    return sorted(
-        (record_path, hash_, str(size)) for record_path, hash_, size in outrows
-    )
-
-
-def _record_to_fs_path(record_path: RecordPath, lib_dir: str) -> str:
-    return os.path.join(lib_dir, record_path)
-
-
-def _fs_to_record_path(path: str, lib_dir: str) -> RecordPath:
-    # On Windows, do not handle relative paths if they belong to different
-    # logical disks
+def _fs_to_record_path(path: str, lib_dir: str) -> str:
+    # On Windows, paths on different drives must stay absolute.
     if os.path.splitdrive(path)[0].lower() == os.path.splitdrive(lib_dir)[0].lower():
         path = os.path.relpath(path, lib_dir)
 
-    path = path.replace(os.path.sep, "/")
-    return cast("RecordPath", path)
-
-
-def get_csv_rows_for_installed(
-    old_csv_rows: list[list[str]],
-    installed: dict[RecordPath, RecordPath],
-    changed: set[RecordPath],
-    generated: list[str],
-    lib_dir: str,
-) -> list[InstalledCSVRow]:
-    """
-    :param installed: A map from archive RECORD path to installation RECORD
-        path.
-    """
-    installed_rows: list[InstalledCSVRow] = []
-    for row in old_csv_rows:
-        if len(row) > 3:
-            logger.warning("RECORD line has more than three elements: %s", row)
-        old_record_path = cast("RecordPath", row[0])
-        new_record_path = installed.pop(old_record_path, old_record_path)
-        if new_record_path in changed:
-            digest, length = rehash(_record_to_fs_path(new_record_path, lib_dir))
-        else:
-            digest = row[1] if len(row) > 1 else ""
-            length = row[2] if len(row) > 2 else ""
-        installed_rows.append((new_record_path, digest, length))
-    for f in generated:
-        path = _fs_to_record_path(f, lib_dir)
-        digest, length = rehash(f)
-        installed_rows.append((path, digest, length))
-    return installed_rows + [
-        (installed_record_path, "", "") for installed_record_path in installed.values()
-    ]
+    return path.replace(os.path.sep, "/")
 
 
 def get_console_script_specs(console: dict[str, str]) -> list[str]:
@@ -344,60 +237,75 @@ def get_console_script_specs(console: dict[str, str]) -> list[str]:
     return scripts_to_generate
 
 
+def _is_data_scheme_path(member: ZipInfo) -> bool:
+    return member.filename.split("/", 1)[0].endswith(".data")
+
+
 class ZipBackedFile:
     def __init__(
-        self, src_record_path: RecordPath, dest_path: str, zip_file: ZipFile
+        self,
+        member: ZipInfo,
+        dest_path: str,
+        zip_file: ZipFile,
+        *,
+        is_script: bool = False,
     ) -> None:
-        self.src_record_path = src_record_path
+        self.member = member
         self.dest_path = dest_path
         self._zip_file = zip_file
-        self.changed = False
+        self.is_script = is_script
         self.written = False
 
-    def _getinfo(self) -> ZipInfo:
-        return self._zip_file.getinfo(self.src_record_path)
+    def _first_block(self, source: IO[bytes]) -> bytes:
+        if not self.is_script:
+            return source.read(FILE_CHUNK_SIZE)
 
-    def save(self) -> None:
-        # When we open the output file below, any existing file is truncated
-        # before we start writing the new contents. This is fine in most
-        # cases, but can cause a segfault if pip has loaded a shared
-        # object (e.g. from pyopenssl through its vendored urllib3)
-        # Since the shared object is mmap'd an attempt to call a
-        # symbol in it will then cause a segfault. Unlinking the file
-        # allows writing of new contents while allowing the process to
-        # continue to use the old copy.
-        if os.path.exists(self.dest_path):
+        line = source.readline(FILE_CHUNK_SIZE)
+        if not line.startswith(b"#!python"):
+            return line
+
+        # Discard the rest of a long shebang in bounded reads.
+        while line and not line.endswith(b"\n"):
+            line = source.readline(FILE_CHUNK_SIZE)
+
+        return b"#!" + os.fsencode(sys.executable) + os.linesep.encode("ascii")
+
+    def _open_destination(self) -> BinaryIO:
+        try:
+            return open(self.dest_path, "xb")
+        except FileExistsError:
+            # A loaded shared library can still be mapped into this process.
+            # Unlink it before writing a replacement to avoid truncating it.
             os.unlink(self.dest_path)
+            return open(self.dest_path, "xb")
 
-        zipinfo = self._getinfo()
+    def save(self) -> tuple[str, str]:
+        """Copy the file and hash the bytes installed, including any new shebang."""
+        try:
+            source = self._zip_file.open(self.member)
+        except RuntimeError as error:
+            # zipfile reports encryption and unsupported compression at open.
+            raise UnsupportedWheel(
+                f"Could not open {self.member.filename!r} in "
+                f"{self._zip_file.filename!r}: {error}"
+            ) from error
 
-        # optimization: the file is created by open(),
-        # skip the decompression when there is 0 bytes to decompress.
-        with open(self.dest_path, "wb") as dest:
-            self.written = True
-            if zipinfo.file_size > 0:
-                with self._zip_file.open(zipinfo) as f:
-                    blocksize = min(zipinfo.file_size, 1024 * 1024)
-                    shutil.copyfileobj(f, dest, blocksize)
+        with source:
+            # Read first so an initial read error leaves the destination intact.
+            block = self._first_block(source)
+            digest = hashlib.sha256()
+            size = 0
+            with self._open_destination() as dest:
+                self.written = True
+                while block:
+                    size += dest.write(block)
+                    digest.update(block)
+                    block = source.read(FILE_CHUNK_SIZE)
 
-        if zip_item_is_executable(zipinfo):
+        if zip_item_is_executable(self.member):
             set_extracted_file_to_default_mode_plus_executable(self.dest_path)
 
-
-class ScriptFile:
-    def __init__(self, file: File) -> None:
-        self._file = file
-        self.src_record_path = self._file.src_record_path
-        self.dest_path = self._file.dest_path
-        self.changed = False
-
-    @property
-    def written(self) -> bool:
-        return self._file.written
-
-    def save(self) -> None:
-        self._file.save()
-        self.changed = fix_script(self.dest_path)
+        return _record_fields(digest.digest(), size)
 
 
 class MissingCallableSuffix(InstallationError):
@@ -449,33 +357,71 @@ class PipScriptMaker(ScriptMaker):
 
 
 class _WheelInstallRecord:
-    """Track files and metadata needed to recover an interrupted installation."""
+    """Track the files pip writes for installation, recovery and rollback."""
 
     def __init__(self, info_dir: str, lib_dir: str) -> None:
         self.info_dir = info_dir
         self.lib_dir = lib_dir
-        self.installed: dict[RecordPath, RecordPath] = {}
-        self.generated: list[str] = []
-        self.script_fileop = FileOperator()
-        self.script_fileop.record = True
+        self.dest_info_dir = os.path.join(lib_dir, info_dir)
+        self.record_path = os.path.join(self.dest_info_dir, "RECORD")
+        self.file_mode = 0o666 & ~current_umask()
+
+        # A .data file can replace a file from the wheel root. Keep the last write.
+        self.files: dict[str, tuple[str, str]] = {}
         self.started = False
 
-    def written_paths(self) -> set[str]:
-        """Return the files written so far, including partial copies and scripts."""
-        paths = {os.path.join(self.lib_dir, path) for path in self.installed.values()}
-        paths.update(self.generated)
-        paths.update(self.script_fileop.files_written)
-        return paths
+    def record_bytes(self, path: str, contents: bytes) -> None:
+        self.files[path] = _record_fields(
+            hashlib.sha256(contents).digest(), len(contents)
+        )
+
+    def write_metadata(self, name: str, contents: bytes) -> None:
+        path = os.path.join(self.dest_info_dir, name)
+        if not contents and not os.path.lexists(path):
+            # A new empty marker is complete as soon as it exists.
+            Path(path).touch(exist_ok=False)
+        else:
+            with _generate_file(path, self.file_mode) as f:
+                f.write(contents)
+
+        self.record_bytes(path, contents)
+
+    def write_record(self, *, recovery: bool = False) -> None:
+        """Publish one row per destination, leaving partial files unhashed."""
+        rows = {
+            _fs_to_record_path(path, self.lib_dir): ("", "") if recovery else fields
+            for path, fields in self.files.items()
+        }
+        rows[_fs_to_record_path(self.record_path, self.lib_dir)] = ("", "")
+
+        with _generate_file(self.record_path, self.file_mode) as f:
+            stream = io.TextIOWrapper(f, encoding="utf-8", newline="")
+            try:
+                writer = csv.writer(stream)
+                writer.writerows((path, *rows[path]) for path in sorted(rows))
+            finally:
+                # Flush the CSV and keep the underlying file open for fsync.
+                stream.detach()
+
+
+class _ScriptFileOperator(FileOperator):
+    """Record distlib launchers as they are written, without reopening them."""
+
+    def __init__(self, install_record: _WheelInstallRecord) -> None:
+        super().__init__()
+        self._install_record = install_record
+
+    def write_binary_file(self, path: str, data: bytes) -> None:
+        super().write_binary_file(path, data)
+        self._install_record.record_bytes(path, data)
 
 
 @contextlib.contextmanager
-def _generate_file(
-    path: str, file_mode: int, **kwargs: Any
-) -> Generator[BinaryIO, None, None]:
+def _generate_file(path: str, file_mode: int) -> Generator[BinaryIO, None, None]:
     """Write metadata atomically with the requested permissions."""
     temporary_path = None
     try:
-        with adjacent_tmp_file(path, **kwargs) as f:
+        with adjacent_tmp_file(path) as f:
             temporary_path = f.name
             yield f
 
@@ -490,29 +436,16 @@ def _generate_file(
 
 def _write_recovery_record(wheel_zip: ZipFile, record: _WheelInstallRecord) -> None:
     """Write readable metadata and an uninstall record for files already written."""
-    info_dir, lib_dir = record.info_dir, record.lib_dir
-    file_mode = 0o666 & ~current_umask()
-
-    recovery_paths = {
-        _fs_to_record_path(path, lib_dir) for path in record.written_paths()
-    }
-
-    dest_info_dir = os.path.join(lib_dir, info_dir)
-    ensure_dir(dest_info_dir)
-    metadata_path = os.path.join(dest_info_dir, "METADATA")
-    with _generate_file(metadata_path, file_mode) as metadata_file:
-        metadata_file.write(wheel_zip.read(f"{info_dir}/METADATA"))
-    recovery_paths.add(_fs_to_record_path(metadata_path, lib_dir))
+    ensure_dir(record.dest_info_dir)
+    record.write_metadata("METADATA", wheel_zip.read(f"{record.info_dir}/METADATA"))
 
     # Uninstall must not infer wrappers that were never generated.
+    entry_points = os.path.join(record.dest_info_dir, "entry_points.txt")
     with contextlib.suppress(FileNotFoundError):
-        os.unlink(os.path.join(dest_info_dir, "entry_points.txt"))
+        os.unlink(entry_points)
+    record.files.pop(entry_points, None)
 
-    record_path = os.path.join(dest_info_dir, "RECORD")
-    recovery_paths.add(_fs_to_record_path(record_path, lib_dir))
-    with _generate_file(record_path, file_mode, **csv_io_kwargs("w")) as record_file:
-        writer = csv.writer(cast("IO[str]", record_file))
-        writer.writerows((path, "", "") for path in sorted(recovery_paths))
+    record.write_record(recovery=True)
 
 
 @contextlib.contextmanager
@@ -534,14 +467,12 @@ def _record_wheel_installation(
         if rollback_on_error:
             # Remove replacement files before the previous installation is restored.
             try:
-                for path in record.written_paths():
+                for path in record.files:
                     with contextlib.suppress(FileNotFoundError):
                         os.unlink(path)
 
                 # Empty dist-info directories still look like installed distributions.
-                for directory, _, _ in os.walk(
-                    os.path.join(lib_dir, info_dir), topdown=False
-                ):
+                for directory, _, _ in os.walk(record.dest_info_dir, topdown=False):
                     with contextlib.suppress(OSError):
                         os.rmdir(directory)
             except (OSError, BlockedImportError) as cleanup_error:
@@ -557,7 +488,7 @@ def _record_wheel_installation(
         except (OSError, BlockedImportError) as recovery_error:
             raise BlockedImportError(
                 f"Could not write recovery metadata for {name!r} at "
-                f"{os.path.join(lib_dir, info_dir)!r}: {recovery_error}\n{error}"
+                f"{record.dest_info_dir!r}: {recovery_error}\n{error}"
             ) from recovery_error
 
         raise BlockedImportError(
@@ -575,7 +506,7 @@ def _compile_wheel_file(path: str) -> bool:
         return False
 
 
-def _install_wheel(  # noqa: C901, PLR0915 function is too long
+def _install_wheel(
     name: str,
     wheel_zip: ZipFile,
     wheel_path: str,
@@ -588,41 +519,21 @@ def _install_wheel(  # noqa: C901, PLR0915 function is too long
     *,
     record: _WheelInstallRecord,
 ) -> None:
-    """Install a wheel.
+    """Install a wheel and record the files written to the target scheme.
 
     :param name: Name of the project to install
-    :param wheel_zip: open ZipFile for wheel being installed
-    :param scheme: Distutils scheme dictating the install directories
+    :param wheel_zip: Open ZIP archive for the wheel
+    :param wheel_path: Path to the wheel archive
+    :param scheme: Installation directories for the wheel
     :param pycompile: Whether to byte-compile installed Python files
     :param warn_script_location: Whether to check that scripts are installed
         into a directory on PATH
+    :param direct_url: Origin to record in direct_url.json, if any
+    :param requested: Whether to create the REQUESTED marker
     :param script_executable: Python executable to use for console scripts
-    :raises UnsupportedWheel:
-        * when the directory holds an unpacked wheel with incompatible
-          Wheel-Version
-        * when the .dist-info dir does not match the wheel
+    :param record: Files tracked for installation, recovery and rollback
+    :raises UnsupportedWheel: If zipfile rejects a wheel member
     """
-    info_dir, lib_dir = record.info_dir, record.lib_dir
-
-    # Record details of the files moved
-    #   installed = files copied from the wheel to the destination
-    #   changed = files changed while installing (scripts #! line typically)
-    #   generated = scripts and installation metadata generated during the install
-    installed = record.installed
-    changed: set[RecordPath] = set()
-    generated = record.generated
-
-    def record_installed(
-        srcfile: RecordPath, destfile: str, modified: bool = False
-    ) -> None:
-        """Map archive RECORD paths to installation RECORD paths."""
-        newpath = _fs_to_record_path(destfile, lib_dir)
-        installed[srcfile] = newpath
-        if modified:
-            changed.add(newpath)
-
-    def is_dir_path(path: RecordPath) -> bool:
-        return path.endswith("/")
 
     def assert_no_path_traversal(dest_dir_path: str, target_path: str) -> None:
         if not is_within_directory(dest_dir_path, target_path):
@@ -634,81 +545,57 @@ def _install_wheel(  # noqa: C901, PLR0915 function is too long
                 message.format(wheel_path, target_path, dest_dir_path)
             )
 
-    def root_scheme_file_maker(
-        zip_file: ZipFile, dest: str
-    ) -> Callable[[RecordPath], File]:
-        def make_root_scheme_file(record_path: RecordPath) -> File:
-            normed_path = os.path.normpath(record_path)
-            dest_path = os.path.join(dest, normed_path)
-            assert_no_path_traversal(dest, dest_path)
-            return ZipBackedFile(record_path, dest_path, zip_file)
+    def make_root_scheme_file(member: ZipInfo) -> ZipBackedFile:
+        dest_path = os.path.join(record.lib_dir, os.path.normpath(member.filename))
+        assert_no_path_traversal(record.lib_dir, dest_path)
+        return ZipBackedFile(member, dest_path, wheel_zip)
 
-        return make_root_scheme_file
+    scheme_paths = {key: getattr(scheme, key) for key in SCHEME_KEYS}
 
-    def data_scheme_file_maker(
-        zip_file: ZipFile, scheme: Scheme
-    ) -> Callable[[RecordPath], File]:
-        scheme_paths = {key: getattr(scheme, key) for key in SCHEME_KEYS}
+    def make_data_scheme_file(member: ZipInfo) -> ZipBackedFile:
+        path = member.filename
+        normed_path = os.path.normpath(path)
+        try:
+            _, scheme_key, dest_subpath = normed_path.split(os.path.sep, 2)
+        except ValueError:
+            message = (
+                f"Unexpected file in {wheel_path}: {path!r}. .data directory"
+                " contents should be named like: '<scheme key>/<path>'."
+            )
+            raise InstallationError(message)
 
-        def make_data_scheme_file(record_path: RecordPath) -> File:
-            normed_path = os.path.normpath(record_path)
-            try:
-                _, scheme_key, dest_subpath = normed_path.split(os.path.sep, 2)
-            except ValueError:
-                message = (
-                    f"Unexpected file in {wheel_path}: {record_path!r}. .data directory"
-                    " contents should be named like: '<scheme key>/<path>'."
-                )
-                raise InstallationError(message)
+        try:
+            scheme_path = scheme_paths[scheme_key]
+        except KeyError:
+            valid_scheme_keys = ", ".join(sorted(scheme_paths))
+            message = (
+                f"Unknown scheme key used in {wheel_path}: {scheme_key} "
+                f"(for file {path!r}). .data directory contents "
+                f"should be in subdirectories named with a valid scheme "
+                f"key ({valid_scheme_keys})"
+            )
+            raise InstallationError(message)
 
-            try:
-                scheme_path = scheme_paths[scheme_key]
-            except KeyError:
-                valid_scheme_keys = ", ".join(sorted(scheme_paths))
-                message = (
-                    f"Unknown scheme key used in {wheel_path}: {scheme_key} "
-                    f"(for file {record_path!r}). .data directory contents "
-                    f"should be in subdirectories named with a valid scheme "
-                    f"key ({valid_scheme_keys})"
-                )
-                raise InstallationError(message)
+        dest_path = os.path.join(scheme_path, dest_subpath)
+        assert_no_path_traversal(scheme_path, dest_path)
+        return ZipBackedFile(
+            member, dest_path, wheel_zip, is_script=scheme_key == "scripts"
+        )
 
-            dest_path = os.path.join(scheme_path, dest_subpath)
-            assert_no_path_traversal(scheme_path, dest_path)
-            return ZipBackedFile(record_path, dest_path, zip_file)
-
-        return make_data_scheme_file
-
-    def is_data_scheme_path(path: RecordPath) -> bool:
-        return path.split("/", 1)[0].endswith(".data")
-
-    paths = cast(list[RecordPath], wheel_zip.namelist())
-    file_paths = filterfalse(is_dir_path, paths)
-    root_scheme_paths, data_scheme_paths = partition(is_data_scheme_path, file_paths)
-
-    make_root_scheme_file = root_scheme_file_maker(wheel_zip, lib_dir)
-    files: Iterator[File] = map(make_root_scheme_file, root_scheme_paths)
-
-    def is_script_scheme_path(path: RecordPath) -> bool:
-        parts = path.split("/", 2)
-        return len(parts) > 2 and parts[0].endswith(".data") and parts[1] == "scripts"
-
-    other_scheme_paths, script_scheme_paths = partition(
-        is_script_scheme_path, data_scheme_paths
+    # Keep each ZipInfo because a name lookup selects only the last duplicate.
+    members = (member for member in wheel_zip.infolist() if not member.is_dir())
+    root_members, data_members = partition(_is_data_scheme_path, members)
+    other_files, script_files = partition(
+        lambda file: file.is_script, map(make_data_scheme_file, data_members)
     )
 
-    make_data_scheme_file = data_scheme_file_maker(wheel_zip, scheme)
-    other_scheme_files = map(make_data_scheme_file, other_scheme_paths)
-    files = chain(files, other_scheme_files)
-
-    # Get the defined entry points
     distribution = get_wheel_distribution(
         FilesystemWheel(wheel_path),
         canonicalize_name(name),
     )
     console, gui = get_entrypoints(distribution)
 
-    def is_entrypoint_wrapper(file: File) -> bool:
+    def is_entrypoint_wrapper(file: ZipBackedFile) -> bool:
         # EP, EP.exe and EP-script.py are scripts generated for
         # entry point EP by setuptools
         path = file.dest_path
@@ -724,71 +611,62 @@ def _install_wheel(  # noqa: C901, PLR0915 function is too long
         # Ignore setuptools-generated scripts
         return matchname in console or matchname in gui
 
-    script_scheme_files: Iterator[File] = map(
-        make_data_scheme_file, script_scheme_paths
+    files = chain(
+        map(make_root_scheme_file, root_members),
+        other_files,
+        filterfalse(is_entrypoint_wrapper, script_files),
     )
-    script_scheme_files = filterfalse(is_entrypoint_wrapper, script_scheme_files)
-    script_scheme_files = map(ScriptFile, script_scheme_files)
-    files = chain(files, script_scheme_files)
 
     # File saves may unlink old files before creating replacements.
     record.started = True
     existing_parents = set()
+    record_path = os.path.normcase(record.record_path)
     for file in files:
-        # directory creation is lazy and after file filtering
-        # to ensure we don't install empty dirs; empty dirs can't be
-        # uninstalled.
+        # Only publish pip's RECORD, even if a .data file maps to the same path.
+        if os.path.normcase(file.dest_path) == record_path:
+            continue
+
+        # Create directories only for files we install. Empty directories
+        # have no RECORD entry to remove on uninstall.
         parent_dir = os.path.dirname(file.dest_path)
         if parent_dir not in existing_parents:
             ensure_dir(parent_dir)
             existing_parents.add(parent_dir)
 
         try:
-            file.save()
+            record.files[file.dest_path] = file.save()
+        except WHEEL_READ_ERRORS as error:
+            if file.written:
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(file.dest_path)
+
+            raise UnsupportedWheel(
+                f"Could not read {file.member.filename!r} from {wheel_path!r}: {error}"
+            ) from error
         except BlockedImportError:
             if file.written:
-                record_installed(file.src_record_path, file.dest_path, True)
+                record.files[file.dest_path] = ("", "")
             raise
 
-        record_installed(file.src_record_path, file.dest_path, file.changed)
-
-    def pyc_source_file_paths() -> Generator[str, None, None]:
-        # We de-duplicate installation paths, since there can be overlap (e.g.
-        # file in .data maps to same location as file in wheel root).
-        # Sorting installation paths makes it easier to reproduce and debug
-        # issues related to permissions on existing files.
-        for installed_path in sorted(set(installed.values())):
-            full_installed_path = os.path.join(lib_dir, installed_path)
-            if not os.path.isfile(full_installed_path):
-                continue
-            if not full_installed_path.endswith(".py"):
-                continue
-            yield full_installed_path
-
-    def pyc_output_path(path: str) -> str:
-        """Return the path the pyc file would have been written to."""
-        return importlib.util.cache_from_source(path)
-
-    # Compile all of the pyc files for the installed files
     if pycompile:
         with contextlib.redirect_stdout(
             StreamWrapper.from_stream(sys.stdout)
         ) as stdout:
             with warnings.catch_warnings():
                 warnings.filterwarnings("ignore")
-                for path in pyc_source_file_paths():
-                    success = _compile_wheel_file(path)
-                    if success:
-                        pyc_path = pyc_output_path(path)
+                # Compile each destination once, after any .data replacements.
+                for path in sorted(record.files):
+                    if not path.endswith(".py") or not os.path.isfile(path):
+                        continue
+
+                    if _compile_wheel_file(path):
+                        pyc_path = cache_from_source(path)
                         assert os.path.exists(pyc_path)
-                        pyc_record_path = cast(
-                            "RecordPath", pyc_path.replace(os.path.sep, "/")
-                        )
-                        record_installed(pyc_record_path, pyc_path)
+                        record.files[pyc_path] = ("", "")
         logger.debug(stdout.getvalue())
 
     # Track scripts even if generation fails before returning their paths.
-    maker = PipScriptMaker(None, scheme.scripts, fileop=record.script_fileop)
+    maker = PipScriptMaker(None, scheme.scripts, fileop=_ScriptFileOperator(record))
 
     # Embed the target environment's interpreter in console-script launchers
     # rather than the one running pip, so an in-process install into another
@@ -816,60 +694,22 @@ def _install_wheel(  # noqa: C901, PLR0915 function is too long
     gui_scripts_to_generate = list(starmap("{} = {}".format, gui.items()))
 
     generated_console_scripts = maker.make_multiple(scripts_to_generate)
-    generated.extend(generated_console_scripts)
-
-    generated.extend(maker.make_multiple(gui_scripts_to_generate, {"gui": True}))
+    maker.make_multiple(gui_scripts_to_generate, {"gui": True})
 
     if warn_script_location:
         msg = message_about_scripts_not_on_PATH(generated_console_scripts)
         if msg is not None:
             logger.warning(msg)
 
-    generated_file_mode = 0o666 & ~current_umask()
-    dest_info_dir = os.path.join(lib_dir, info_dir)
-
-    # Record pip as the installer
-    installer_path = os.path.join(dest_info_dir, "INSTALLER")
-    with _generate_file(installer_path, generated_file_mode) as installer_file:
-        installer_file.write(b"pip\n")
-    generated.append(installer_path)
-
-    # Record the PEP 610 direct URL reference
+    record.write_metadata("INSTALLER", b"pip\n")
     if direct_url is not None:
-        direct_url_path = os.path.join(dest_info_dir, DIRECT_URL_METADATA_NAME)
-        with _generate_file(direct_url_path, generated_file_mode) as direct_url_file:
-            direct_url_file.write(direct_url.to_json().encode("utf-8"))
-        generated.append(direct_url_path)
-
-    # Record the REQUESTED file
+        record.write_metadata(
+            DIRECT_URL_METADATA_NAME, direct_url.to_json().encode("utf-8")
+        )
     if requested:
-        requested_path = os.path.join(dest_info_dir, "REQUESTED")
-        with open(requested_path, "wb"):
-            pass
-        generated.append(requested_path)
+        record.write_metadata("REQUESTED", b"")
 
-    record_text = distribution.read_text("RECORD")
-    record_rows = list(csv.reader(record_text.splitlines()))
-
-    # RECORD generation consumes its input; recovery still needs the journal.
-    rows = get_csv_rows_for_installed(
-        record_rows,
-        installed=installed.copy(),
-        changed=changed,
-        generated=generated,
-        lib_dir=lib_dir,
-    )
-
-    # Record details of all files installed
-    record_path = os.path.join(dest_info_dir, "RECORD")
-
-    with _generate_file(
-        record_path, generated_file_mode, **csv_io_kwargs("w")
-    ) as record_file:
-        # Explicitly cast to typing.IO[str] as a workaround for the mypy error:
-        # "writer" has incompatible type "BinaryIO"; expected "_Writer"
-        writer = csv.writer(cast("IO[str]", record_file))
-        writer.writerows(_normalized_outrows(rows))
+    record.write_record()
 
 
 @contextlib.contextmanager

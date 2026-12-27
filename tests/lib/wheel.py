@@ -33,6 +33,23 @@ HeaderValue = str | list[str]
 File = namedtuple("File", ["name", "contents"])
 Record = namedtuple("Record", ["path", "digest", "size"])
 
+RECORD_FILENAMES = (
+    "plain.dat",
+    "comma,name.dat",
+    'quote"name.dat',
+    "we\nird.dat",
+    "we\rird.dat",
+    "we\r\nird.dat",
+    "we\vird.dat",
+    "we\fird.dat",
+    "we\x1cird.dat",
+    "we\x1dird.dat",
+    "we\x1eird.dat",
+    "we\x85ird.dat",
+    "we\u2028ird.dat",
+    "we\u2029ird.dat",
+)
+
 
 class Default(Enum):
     token = 0
@@ -188,6 +205,12 @@ def urlsafe_b64encode_nopad(data: bytes) -> str:
 
 def digest(contents: bytes) -> str:
     return f"sha256={urlsafe_b64encode_nopad(sha256(contents).digest())}"
+
+
+def read_record(path: Path) -> list[Record]:
+    """Read RECORD rows with quoted filenames and duplicate entries intact."""
+    with path.open(encoding="utf-8", newline="") as stream:
+        return [Record(*row) for row in csv.reader(stream)]
 
 
 def record_file_maker_wrapper(

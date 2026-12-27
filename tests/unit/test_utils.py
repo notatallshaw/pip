@@ -11,6 +11,7 @@ import stat
 import sys
 import time
 from collections.abc import Callable, Iterator
+from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
 from typing import Any, NoReturn
@@ -36,6 +37,7 @@ from pip._internal.utils.misc import (
     display_path,
     format_size,
     get_prog,
+    hash_file,
     hide_url,
     hide_value,
     is_console_interactive,
@@ -389,6 +391,18 @@ class Test_normalize_path:
             )
         finally:
             os.chdir(orig_working_dir)
+
+
+def test_hash_file(tmp_path: Path) -> None:
+    path = tmp_path / "data"
+    contents = b"abcde"
+    path.write_bytes(contents)
+
+    # Exercise multiple reads and a partial final block.
+    file_hash, length = hash_file(str(path), blocksize=2)
+
+    assert length == len(contents)
+    assert file_hash.digest() == sha256(contents).digest()
 
 
 class TestHashes:

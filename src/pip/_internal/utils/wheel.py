@@ -1,9 +1,14 @@
 """Support functions for working with wheel files."""
 
 import logging
+import posixpath
+import sys
+import zlib
+from collections.abc import Iterator
+from contextlib import suppress
 from email.message import Message
 from email.parser import Parser
-from zipfile import BadZipFile, ZipFile
+from zipfile import BadZipFile, ZipFile, ZipInfo
 
 from pip._vendor.packaging.utils import canonicalize_name
 
@@ -11,6 +16,21 @@ from pip._internal.exceptions import UnsupportedWheel
 
 VERSION_COMPATIBLE = (1, 0)
 
+# zipfile can propagate decoder errors directly. Some Python builds omit
+# the optional compression modules.
+WHEEL_READ_ERRORS: tuple[type[Exception], ...] = (BadZipFile, EOFError, zlib.error)
+with suppress(ImportError):
+    import lzma
+
+    WHEEL_READ_ERRORS += (lzma.LZMAError,)
+
+if sys.version_info >= (3, 14):
+    with suppress(ImportError):
+        from compression import zstd
+
+        WHEEL_READ_ERRORS += (zstd.ZstdError,)
+
+_METADATA_READ_ERRORS = WHEEL_READ_ERRORS + (KeyError, RuntimeError)
 
 logger = logging.getLogger(__name__)
 
@@ -64,13 +84,27 @@ def wheel_dist_info_dir(source: ZipFile, name: str) -> str:
     return info_dir
 
 
-def read_wheel_metadata_file(source: ZipFile, path: str) -> bytes:
+def iter_wheel_metadata_files(
+    source: ZipFile, info_dir: str
+) -> Iterator[tuple[str, bytes]]:
+    """Load .dist-info files except RECORD, which pip generates at install time."""
+    prefix = f"{info_dir}/"
+    for member in source.infolist():
+        path = member.filename
+        if not path.startswith(prefix) or member.is_dir():
+            continue
+        if posixpath.normpath(path) == f"{prefix}RECORD":
+            continue
+
+        yield path[len(prefix) :], read_wheel_metadata_file(source, member)
+
+
+def read_wheel_metadata_file(source: ZipFile, path: str | ZipInfo) -> bytes:
     try:
         return source.read(path)
-        # BadZipFile for general corruption, KeyError for missing entry,
-        # and RuntimeError for password-protected files
-    except (BadZipFile, KeyError, RuntimeError) as e:
-        raise UnsupportedWheel(f"could not read {path!r} file: {e!r}")
+    except _METADATA_READ_ERRORS as e:
+        name = path.filename if isinstance(path, ZipInfo) else path
+        raise UnsupportedWheel(f"could not read {name!r} file: {e!r}") from e
 
 
 def wheel_metadata(source: ZipFile, dist_info_dir: str) -> Message:
