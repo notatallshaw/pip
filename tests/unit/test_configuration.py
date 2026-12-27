@@ -272,7 +272,7 @@ class TestConfigurationModification(ConfigurationMixin):
 
         # get the path to site config file
         assert mymock.call_count == 1
-        assert mymock.call_args[0][0] == (get_configuration_files()[Kind.SITE][0])
+        assert mymock.call_args[0][0] == get_configuration_files()[Kind.SITE][0]
 
     def test_user_modification(self) -> None:
         # get the path to local config file
@@ -307,7 +307,7 @@ class TestConfigurationModification(ConfigurationMixin):
 
         # get the path to user config file
         assert mymock.call_count == 1
-        assert mymock.call_args[0][0] == (get_configuration_files()[Kind.GLOBAL][-1])
+        assert mymock.call_args[0][0] == get_configuration_files()[Kind.GLOBAL][-1]
 
     def test_normalization(self) -> None:
         # underscores and dashes can be used interchangeably.

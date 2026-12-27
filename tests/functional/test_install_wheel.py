@@ -748,7 +748,7 @@ def test_wheel_install_fails_with_extra_dist_info(script: PipTestEnvironment) ->
         "0.1.0",
         extra_files={
             "unrelated-2.0.0.dist-info/WHEEL": "Wheel-Version: 1.0",
-            "unrelated-2.0.0.dist-info/METADATA": ("Name: unrelated\nVersion: 2.0.0\n"),
+            "unrelated-2.0.0.dist-info/METADATA": "Name: unrelated\nVersion: 2.0.0\n",
         },
     )
     result = script.pip(

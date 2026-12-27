@@ -77,13 +77,11 @@ def _ensure_api_header(response: Response) -> None:
     content_type = response.headers.get("Content-Type", "Unknown")
 
     content_type_l = content_type.lower()
-    if content_type_l.startswith(
-        (
-            "text/html",
-            "application/vnd.pypi.simple.v1+html",
-            "application/vnd.pypi.simple.v1+json",
-        )
-    ):
+    if content_type_l.startswith((
+        "text/html",
+        "application/vnd.pypi.simple.v1+html",
+        "application/vnd.pypi.simple.v1+json",
+    )):
         return
 
     raise _NotAPIContent(content_type, response.request.method)  # type: ignore[arg-type]
@@ -134,13 +132,11 @@ def _get_simple_response(
     logger.debug("Getting page %s", redact_auth_from_url(url))
 
     headers = {
-        "Accept": ", ".join(
-            [
-                "application/vnd.pypi.simple.v1+json",
-                "application/vnd.pypi.simple.v1+html; q=0.1",
-                "text/html; q=0.01",
-            ]
-        ),
+        "Accept": ", ".join([
+            "application/vnd.pypi.simple.v1+json",
+            "application/vnd.pypi.simple.v1+html; q=0.1",
+            "text/html; q=0.01",
+        ]),
     }
 
     if force_revalidate:

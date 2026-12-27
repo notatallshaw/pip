@@ -59,11 +59,9 @@ def test_proxy_does_not_override_netrc(
 
     server = make_mock_server(ssl_context=ctx)
     server.mock.side_effect = [
-        package_page(
-            {
-                "simple-3.0.tar.gz": "/files/simple-3.0.tar.gz",
-            }
-        ),
+        package_page({
+            "simple-3.0.tar.gz": "/files/simple-3.0.tar.gz",
+        }),
         authorization_response(data.packages / "simple-3.0.tar.gz"),
         authorization_response(data.packages / "simple-3.0.tar.gz"),
     ]

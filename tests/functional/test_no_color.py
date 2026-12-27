@@ -23,15 +23,13 @@ def test_no_color(script: PipTestEnvironment) -> None:
     pip_command = (
         ["python", script.zipapp] if script.zipapp else ["python", "-m", "pip"]
     )
-    pip_command.extend(
-        [
-            "cache",
-            "remove",
-            "no-color-test",
-            "--cache-dir",
-            str(script.scratch_path / "cache"),
-        ]
-    )
+    pip_command.extend([
+        "cache",
+        "remove",
+        "no-color-test",
+        "--cache-dir",
+        str(script.scratch_path / "cache"),
+    ])
 
     def get_run_output(*options: str) -> str:
         """Capture a warning from pip running in a pseudo-terminal."""

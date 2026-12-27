@@ -31,24 +31,22 @@ def test_lock_wheel_from_findlinks(
             {
                 "name": "simplewheel",
                 "version": "2.0",
-                "wheels": [
-                    {
-                        "name": "simplewheel-2.0-1-py2.py3-none-any.whl",
-                        "url": path_to_url(
-                            str(
-                                shared_data.root
-                                / "packages"
-                                / "simplewheel-2.0-1-py2.py3-none-any.whl"
-                            )
-                        ),
-                        "hashes": {
-                            "sha256": (
-                                "71e1ca6b16ae3382a698c284013f6650"
-                                "4f2581099b2ce4801f60e9536236ceee"
-                            )
-                        },
-                    }
-                ],
+                "wheels": [{
+                    "name": "simplewheel-2.0-1-py2.py3-none-any.whl",
+                    "url": path_to_url(
+                        str(
+                            shared_data.root
+                            / "packages"
+                            / "simplewheel-2.0-1-py2.py3-none-any.whl"
+                        )
+                    ),
+                    "hashes": {
+                        "sha256": (
+                            "71e1ca6b16ae3382a698c284013f6650"
+                            "4f2581099b2ce4801f60e9536236ceee"
+                        )
+                    },
+                }],
             },
         ],
     }
@@ -155,24 +153,22 @@ def test_lock_local_editable_with_dep(
         {
             "name": "simplewheel",
             "version": "2.0",
-            "wheels": [
-                {
-                    "name": "simplewheel-2.0-1-py2.py3-none-any.whl",
-                    "url": path_to_url(
-                        str(
-                            shared_data.root
-                            / "packages"
-                            / "simplewheel-2.0-1-py2.py3-none-any.whl"
-                        )
-                    ),
-                    "hashes": {
-                        "sha256": (
-                            "71e1ca6b16ae3382a698c284013f6650"
-                            "4f2581099b2ce4801f60e9536236ceee"
-                        )
-                    },
-                }
-            ],
+            "wheels": [{
+                "name": "simplewheel-2.0-1-py2.py3-none-any.whl",
+                "url": path_to_url(
+                    str(
+                        shared_data.root
+                        / "packages"
+                        / "simplewheel-2.0-1-py2.py3-none-any.whl"
+                    )
+                ),
+                "hashes": {
+                    "sha256": (
+                        "71e1ca6b16ae3382a698c284013f6650"
+                        "4f2581099b2ce4801f60e9536236ceee"
+                    )
+                },
+            }],
         },
     ]
 

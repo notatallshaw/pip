@@ -163,14 +163,12 @@ def test_config_file_override_stack(
     Test config files (global, overriding a global config with a
     local, overriding all with a command line flag).
     """
-    mock_server.set_responses(
-        [
-            package_page({}),
-            package_page({}),
-            package_page({"INITools-0.2.tar.gz": "/files/INITools-0.2.tar.gz"}),
-            file_response(shared_data.packages.joinpath("INITools-0.2.tar.gz")),
-        ]
-    )
+    mock_server.set_responses([
+        package_page({}),
+        package_page({}),
+        package_page({"INITools-0.2.tar.gz": "/files/INITools-0.2.tar.gz"}),
+        file_response(shared_data.packages.joinpath("INITools-0.2.tar.gz")),
+    ])
     mock_server.start()
     base_address = f"http://{mock_server.host}:{mock_server.port}"
 
@@ -271,11 +269,9 @@ def test_prompt_for_authentication(
 
     server = make_mock_server(ssl_context=ctx)
     server.mock.side_effect = [
-        package_page(
-            {
-                "simple-3.0.tar.gz": "/files/simple-3.0.tar.gz",
-            }
-        ),
+        package_page({
+            "simple-3.0.tar.gz": "/files/simple-3.0.tar.gz",
+        }),
         authorization_response(data.packages / "simple-3.0.tar.gz"),
     ]
 
@@ -311,11 +307,9 @@ def test_do_not_prompt_for_authentication(
     server = make_mock_server(ssl_context=ctx)
 
     server.mock.side_effect = [
-        package_page(
-            {
-                "simple-3.0.tar.gz": "/files/simple-3.0.tar.gz",
-            }
-        ),
+        package_page({
+            "simple-3.0.tar.gz": "/files/simple-3.0.tar.gz",
+        }),
         authorization_response(data.packages / "simple-3.0.tar.gz"),
     ]
 
@@ -475,11 +469,9 @@ def test_prompt_for_keyring_if_needed(
 
     server = make_mock_server(ssl_context=ctx)
     server.mock.side_effect = [
-        package_page(
-            {
-                "simple-3.0.tar.gz": "/files/simple-3.0.tar.gz",
-            }
-        ),
+        package_page({
+            "simple-3.0.tar.gz": "/files/simple-3.0.tar.gz",
+        }),
         response(data.packages / "simple-3.0.tar.gz"),
         response(data.packages / "simple-3.0.tar.gz"),
     ]

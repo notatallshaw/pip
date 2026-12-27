@@ -380,12 +380,14 @@ def test_partial_clone(script: PipTestEnvironment, tmp_path: pathlib.Path) -> No
 
     # Make sure git pull works - with server supporting filtering
     assert (
-        "warning: filtering not recognized by server, ignoring"
-        not in script.run("git", "pull", cwd=clone_path1).stderr
+        "warning: filtering not recognized by server, ignoring" not in script.run(
+            "git", "pull", cwd=clone_path1
+        ).stderr
     )
     assert (
-        "warning: filtering not recognized by server, ignoring"
-        not in script.run("git", "pull", cwd=clone_path2).stderr
+        "warning: filtering not recognized by server, ignoring" not in script.run(
+            "git", "pull", cwd=clone_path2
+        ).stderr
     )
 
 
@@ -424,12 +426,14 @@ def test_partial_clone_without_server_support(
 
     # Make sure git pull works - even though server doesn't support filtering
     assert (
-        "warning: filtering not recognized by server, ignoring"
-        in script.run("git", "pull", cwd=clone_path1).stderr
+        "warning: filtering not recognized by server, ignoring" in script.run(
+            "git", "pull", cwd=clone_path1
+        ).stderr
     )
     assert (
-        "warning: filtering not recognized by server, ignoring"
-        in script.run("git", "pull", cwd=clone_path2).stderr
+        "warning: filtering not recognized by server, ignoring" in script.run(
+            "git", "pull", cwd=clone_path2
+        ).stderr
     )
 
 
@@ -457,8 +461,9 @@ def test_clone_without_partial_clone_support(
 
     # Should work fine w/o attempting to use `--filter` args
     assert (
-        "warning: filtering not recognized by server, ignoring"
-        not in script.run("git", "pull", cwd=clone_path).stderr
+        "warning: filtering not recognized by server, ignoring" not in script.run(
+            "git", "pull", cwd=clone_path
+        ).stderr
     )
 
 

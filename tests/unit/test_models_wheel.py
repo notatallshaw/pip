@@ -22,14 +22,12 @@ class TestWheelFile:
         assert w.name == "simple"
         assert w.version == "1.1"
         assert w.build_tag == ()
-        assert w.file_tags == frozenset(
-            [
-                Tag(interpreter="py2", abi="abi1", platform="any"),
-                Tag(interpreter="py2", abi="abi2", platform="any"),
-                Tag(interpreter="py3", abi="abi1", platform="any"),
-                Tag(interpreter="py3", abi="abi2", platform="any"),
-            ]
-        )
+        assert w.file_tags == frozenset([
+            Tag(interpreter="py2", abi="abi1", platform="any"),
+            Tag(interpreter="py2", abi="abi2", platform="any"),
+            Tag(interpreter="py3", abi="abi1", platform="any"),
+            Tag(interpreter="py3", abi="abi2", platform="any"),
+        ])
 
     def test_wheel_with_build_tag(self) -> None:
         # pip doesn't do anything with build tags, but theoretically, we might

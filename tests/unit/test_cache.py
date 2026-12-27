@@ -66,9 +66,11 @@ def test_link_to_cache(tmpdir: Path) -> None:
     i_name = interpreter_name()
     i_version = interpreter_version()
     key_parts = {
-        "url": "https://files.pythonhosted.org/packages/a6/91/"
-        "86a6eac449ddfae239e93ffc1918cf33fd9bab35c04d1e963b311e347a73/"
-        "netifaces-0.11.0.tar.gz",
+        "url": (
+            "https://files.pythonhosted.org/packages/a6/91/"
+            "86a6eac449ddfae239e93ffc1918cf33fd9bab35c04d1e963b311e347a73/"
+            "netifaces-0.11.0.tar.gz"
+        ),
         "sha256": "043a79146eb2907edf439899f262b3dfe41717d34124298ed281139a8b93ca32",
         "interpreter_name": i_name,
         "interpreter_version": i_version,

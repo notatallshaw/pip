@@ -11,11 +11,9 @@ def make_tls_cert(hostname: str) -> tuple[x509.Certificate, rsa.RSAPrivateKey]:
     key = rsa.generate_private_key(
         public_exponent=65537, key_size=2048, backend=default_backend()
     )
-    subject = issuer = x509.Name(
-        [
-            x509.NameAttribute(NameOID.COMMON_NAME, hostname),
-        ]
-    )
+    subject = issuer = x509.Name([
+        x509.NameAttribute(NameOID.COMMON_NAME, hostname),
+    ])
     cert = (
         x509.CertificateBuilder()
         .subject_name(subject)
@@ -33,12 +31,10 @@ def make_tls_cert(hostname: str) -> tuple[x509.Certificate, rsa.RSAPrivateKey]:
             critical=False,
         )
         .add_extension(
-            x509.ExtendedKeyUsage(
-                [
-                    ExtendedKeyUsageOID.CLIENT_AUTH,
-                    ExtendedKeyUsageOID.SERVER_AUTH,
-                ]
-            ),
+            x509.ExtendedKeyUsage([
+                ExtendedKeyUsageOID.CLIENT_AUTH,
+                ExtendedKeyUsageOID.SERVER_AUTH,
+            ]),
             critical=True,
         )
         .sign(key, hashes.SHA256(), default_backend())

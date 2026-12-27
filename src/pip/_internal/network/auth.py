@@ -341,12 +341,10 @@ class MultiDomainBasicAuth(AuthBase):
         candidates.sort(
             reverse=True,
             key=lambda candidate: len(
-                commonpath(
-                    [
-                        parsed_url.path,
-                        candidate.path,
-                    ]
-                )
+                commonpath([
+                    parsed_url.path,
+                    candidate.path,
+                ])
             ),
         )
 

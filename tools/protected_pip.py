@@ -28,19 +28,17 @@ def pip(args: Iterable[str | pathlib.Path]) -> None:
         not requirement_file.exists()
         or requirement_file.read_text(encoding="utf-8").strip() != PIP_REQUIREMENT
     ):
-        subprocess.check_call(
-            [
-                sys.executable,
-                "-m",
-                "pip",
-                "--disable-pip-version-check",
-                "install",
-                "--upgrade",
-                "-t",
-                TOX_PIP_DIR,
-                PIP_REQUIREMENT,
-            ]
-        )
+        subprocess.check_call([
+            sys.executable,
+            "-m",
+            "pip",
+            "--disable-pip-version-check",
+            "install",
+            "--upgrade",
+            "-t",
+            TOX_PIP_DIR,
+            PIP_REQUIREMENT,
+        ])
         for dist_info in glob(os.path.join(TOX_PIP_DIR, "pip-*.dist-info")):
             shutil.rmtree(dist_info)
         requirement_file.write_text(PIP_REQUIREMENT + "\n", encoding="utf-8")
