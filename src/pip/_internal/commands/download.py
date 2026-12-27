@@ -17,7 +17,12 @@ from pip._internal.req.req_install import (
     InstallRequirement,
     check_invalid_constraint_type,
 )
-from pip._internal.utils.misc import ensure_dir, normalize_path, write_output
+from pip._internal.utils.misc import (
+    display_path,
+    ensure_dir,
+    normalize_path,
+    write_output,
+)
 from pip._internal.utils.temp_dir import TempDirectory
 
 logger = logging.getLogger(__name__)
@@ -87,10 +92,10 @@ class DownloadCommand(RequirementCommand):
         self.parser.insert_option_group(0, self.cmd_opts)
 
     @staticmethod
-    def _single_archive_without_metadata(
+    def _single_source_without_metadata(
         reqs: list[InstallRequirement], options: Values
     ) -> tuple[InstallRequirement, Link] | None:
-        """Select an archive when no active root needs project metadata."""
+        """Select a source when no active root needs project metadata."""
         if RequirementCommand.determine_resolver_variant(options) == "legacy":
             return None
         if not options.ignore_dependencies or not options.ignore_requires_python:
@@ -107,7 +112,7 @@ class DownloadCommand(RequirementCommand):
         req = active[0]
         if req.req is not None or req.constraint or req.editable or req.link is None:
             return None
-        if req.link.is_wheel or req.link.is_vcs or req.link.is_existing_dir():
+        if req.link.is_wheel or req.link.is_vcs:
             return None
 
         return req, req.link
@@ -118,7 +123,7 @@ class DownloadCommand(RequirementCommand):
         selected: InstallRequirement,
         preparer: RequirementPreparer,
     ) -> None:
-        """Prepare one archive while preserving the order of ignored-root checks."""
+        """Prepare one source while preserving the order of ignored-root checks."""
         for req in reqs:
             if req is selected:
                 preparer.prepare_download_without_metadata(selected)
@@ -181,13 +186,20 @@ class DownloadCommand(RequirementCommand):
             static_metadata_fields=SDIST_RESOLUTION_FIELDS,
         )
 
-        selected = self._single_archive_without_metadata(reqs, options)
+        selected = self._single_source_without_metadata(reqs, options)
         if selected is not None:
-            archive, link = selected
+            source, link = selected
             self.trace_basic_info(finder)
-            self._prepare_anonymous_download(reqs, archive, preparer)
-            preparer.save_linked_requirement(archive)
-            write_output("Successfully downloaded %s", link.filename)
+            self._prepare_anonymous_download(reqs, source, preparer)
+            preparer.save_linked_requirement(source)
+
+            if link.is_existing_dir():
+                write_output(
+                    "Source directory already available: %s",
+                    display_path(link.file_path),
+                )
+            else:
+                write_output("Successfully downloaded %s", link.filename)
             return SUCCESS
 
         resolver = self.make_resolver(
