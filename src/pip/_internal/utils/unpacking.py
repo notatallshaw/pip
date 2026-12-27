@@ -220,18 +220,23 @@ def untar_file(filename: str, location: str) -> None:
                     try:
                         member = data_filter(member, location)
                     except tarfile.LinkOutsideDestinationError:
-                        if sys.version_info[:3] in {
-                            (3, 9, 17),
+                        if not member.issym() or sys.version_info[:3] not in {
                             (3, 10, 12),
                             (3, 11, 4),
                         }:
-                            # The tarfile filter in specific Python versions
-                            # raises LinkOutsideDestinationError on valid input
-                            # (https://github.com/python/cpython/issues/107845)
-                            # Ignore the error there, but do use the
-                            # more lax `tar_filter`
-                            member = tarfile.tar_filter(member, location)
-                        else:
+                            raise
+
+                        # These releases resolve symlinks from the archive root
+                        # (https://github.com/python/cpython/issues/107845).
+                        # Use the filtered name since tar_filter strips leading
+                        # slashes, then check the target from the link's directory.
+                        member = tarfile.tar_filter(member, location)
+                        target = os.path.join(
+                            location, os.path.dirname(member.name), member.linkname
+                        )
+                        if not is_within_directory(
+                            location, target, resolve_symlinks=True
+                        ):
                             raise
                 except tarfile.TarError as exc:
                     message = "Invalid member in the tar file {}: {}"
