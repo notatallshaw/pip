@@ -99,6 +99,12 @@ Modifications
   rather than ``appdirs``.
 * ``packaging`` has been modified to import its dependencies from
   ``pip._vendor``.
+* ``nab-resolver`` uses the prototype's candidate provider, deferred queries
+  and scheduling changes. See ``nab_resolver/PROVENANCE.md`` for the source
+  of the patch against 0.0.26.
+* ``nab-provider`` includes only the candidate preference modules and the
+  helpers they use. See ``nab_provider/PROVENANCE.md`` for the changes to
+  0.0.26. Both Nab patches are experimental.
 * ``CacheControl`` has been modified to import its dependencies from
   ``pip._vendor``.
 * ``requests`` has been modified to import its other dependencies from
