@@ -725,6 +725,12 @@ class PackageFinder:
     def index_urls(self) -> list[str]:
         return self.search_scope.index_urls
 
+    def build_auth_environment(self, *, allow_keyring: bool) -> dict[str, str]:
+        """Pass credentials only for locations searched by this finder."""
+        return self._link_collector.session.auth.build_auth_environment(
+            [*self.index_urls, *self.find_links], allow_keyring=allow_keyring
+        )
+
     @property
     def refresh_package(self) -> set[str]:
         return self._link_collector.session.refresh_package
