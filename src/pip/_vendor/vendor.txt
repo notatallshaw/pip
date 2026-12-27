@@ -16,4 +16,5 @@ setuptools==70.3.0
 tomli==2.4.1
 tomli-w==1.2.0
 truststore==0.10.4
+nab-provider==0.0.17
 nab-resolver==0.0.17
