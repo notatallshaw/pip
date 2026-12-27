@@ -60,8 +60,8 @@ and let pip download know where to find them using ``--find-links``.
    - For the Python version, use :func:`sysconfig.get_python_version() <sysconfig.get_python_version>`.
    - For the platform, use :func:`packaging.tags.platform_tags() <packaging.tags.platform_tags>`.
 
-Downloading one source archive without metadata
------------------------------------------------
+Downloading one source without metadata
+---------------------------------------
 
 With the default resolver, use ``--no-deps --ignore-requires-python`` to download
 a single unnamed source archive URL or path without requesting project metadata.
@@ -69,6 +69,11 @@ Other active requirements or runtime constraints still trigger resolution.
 The downloaded file keeps the URI's filename. Hash verification, archive
 extraction and project declaration checks still apply. Explicit
 ``--check-build-dependencies`` can run build code.
+
+For one unnamed local source directory, the same flags let pip report the
+existing path without preparing metadata or creating an archive. Named
+directories, editable sources and VCS inputs retain their usual metadata
+handling.
 
 Options
 =======

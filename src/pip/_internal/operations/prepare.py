@@ -712,7 +712,7 @@ class RequirementPreparer:
             req.needs_build_preparation = False
 
     def prepare_download_without_metadata(self, req: InstallRequirement) -> None:
-        """Validate an anonymous source archive without requesting its metadata."""
+        """Validate an anonymous source without requesting its metadata."""
         self._log_preparing_link(req)
         with indent_log():
             try:
