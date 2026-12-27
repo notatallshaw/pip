@@ -15,7 +15,7 @@ from functools import partial
 from itertools import chain
 from optparse import Values
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any, Literal, TypeVar
 
 from pip._internal.build_env import (
     BuildEnvironmentInstaller,
@@ -65,6 +65,8 @@ from pip._internal.utils.temp_dir import (
 from pip._internal.utils.urls import strip_extras
 
 logger = logging.getLogger(__name__)
+
+ResolverVariant = Literal["resolvelib", "legacy"]
 
 
 @dataclass
@@ -217,7 +219,7 @@ class RequirementCommand(IndexGroupCommand):
             get_file_content(constraint_file, session)
 
     @staticmethod
-    def determine_resolver_variant(options: Values) -> str:
+    def determine_resolver_variant(options: Values) -> ResolverVariant:
         """Determines which resolver should be used, based on the given options."""
         if "legacy-resolver" in options.deprecated_features_enabled:
             return "legacy"
@@ -243,25 +245,21 @@ class RequirementCommand(IndexGroupCommand):
         """
         temp_build_dir_path = temp_build_dir.path
         assert temp_build_dir_path is not None
-        legacy_resolver = False
 
-        resolver_variant = cls.determine_resolver_variant(options)
-        if resolver_variant == "resolvelib":
-            lazy_wheel = "fast-deps" in options.features_enabled
-            if lazy_wheel:
+        legacy_resolver = cls.determine_resolver_variant(options) == "legacy"
+        fast_deps = "fast-deps" in options.features_enabled
+        if fast_deps:
+            if legacy_resolver:
+                logger.warning(
+                    "fast-deps has no effect when used with the legacy resolver."
+                )
+            else:
                 logger.warning(
                     "pip is using lazily downloaded wheels using HTTP "
                     "range requests to obtain dependency information. "
                     "This experimental feature is enabled through "
                     "--use-feature=fast-deps and it is not ready for "
                     "production."
-                )
-        else:
-            legacy_resolver = True
-            lazy_wheel = False
-            if "fast-deps" in options.features_enabled:
-                logger.warning(
-                    "fast-deps has no effect when used with the legacy resolver."
                 )
 
         # Handle build constraints
@@ -311,7 +309,7 @@ class RequirementCommand(IndexGroupCommand):
             finder=finder,
             require_hashes=options.require_hashes,
             use_user_site=use_user_site,
-            lazy_wheel=lazy_wheel,
+            lazy_wheel=fast_deps and not legacy_resolver,
             verbosity=verbosity,
             legacy_resolver=legacy_resolver,
             allow_editables=allow_editables,
