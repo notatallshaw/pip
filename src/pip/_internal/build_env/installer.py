@@ -143,6 +143,10 @@ class SubprocessBuildEnvironmentInstaller:
         extra_environ = {
             "_PIP_IN_BUILD_IGNORE_CONSTRAINTS": "1",
             **prefix.child_environ,
+            # The build venv may lack the parent's keyring backend.
+            **finder.build_auth_environment(
+                allow_keyring=prefix.venv_executable is not None
+            ),
         }
 
         identify_requirement = (

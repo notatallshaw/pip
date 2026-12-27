@@ -550,31 +550,16 @@ def test_prompt_for_keyring_if_needed(
     "isolation",
     [
         pytest.param("", id="legacy-isolation"),
-        pytest.param(
-            "--use-feature=venv-isolation",
-            id="venv-isolation",
-            marks=pytest.mark.xfail(reason="needs inprocess-build-deps to work"),
-        ),
+        pytest.param("--use-feature=venv-isolation", id="venv-isolation"),
     ],
 )
 def test_build_dependency_install_uses_same_keyring_as_root(
     isolation: str, script: PipTestEnvironment, data: TestData
 ) -> None:
-    """Ensure the root and build dependency pip processes use the same keyring.
+    """Install build dependencies using credentials from the invoking keyring.
 
-    When build dependencies are installed via a pip subprocess, it should be able
-    to import the same keyring directly. While normally the subprocess will be
-    able to find the same keyring by searching PATH, if the virtual environment
-    wasn't activated, pip may either fail to find keyring or pick a different
-    keyring (from the system).
-
-    See also: https://github.com/pypa/pip/issues/14227
-
-    NOTE: venv-isolation is still affected by this bug since it's necessary
-          to apply build isolation while install build dependencies. The
-          proper fix to also enable inprocess-build-deps (which will also
-          fix this for the custom isolation logic).
-    TODO: remove this test when the subprocess build installer is gone
+    The virtual environment may be inactive, so the subprocess cannot rely on
+    finding the same keyring on PATH. The isolated venv may have no keyring.
     """
     script.pip_install_local("keyring", find_links=data.common_wheels)
 
