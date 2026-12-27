@@ -30,8 +30,9 @@ from pip._vendor.requests.adapters import DEFAULT_POOLBLOCK, BaseAdapter
 from pip._vendor.requests.adapters import HTTPAdapter as _BaseHTTPAdapter
 from pip._vendor.requests.models import PreparedRequest, Response
 from pip._vendor.requests.structures import CaseInsensitiveDict
-from pip._vendor.urllib3.connectionpool import ConnectionPool
+from pip._vendor.urllib3.connectionpool import ConnectionPool, HTTPSConnectionPool
 from pip._vendor.urllib3.exceptions import InsecureRequestWarning
+from pip._vendor.urllib3.util import ssl_
 
 from pip import __version__
 from pip._internal.exceptions import SSLMissingError
@@ -228,22 +229,17 @@ class LocalFSAdapter(BaseAdapter):
 
 
 class _SSLContextAdapterMixin:
-    """Mixin to add the ``ssl_context`` constructor argument to HTTP adapters.
-
-    The additional argument is forwarded directly to the pool manager. This allows us
-    to dynamically decide what SSL store to use at runtime, which is used to implement
-    the optional ``truststore`` backend.
-    """
+    """Configure TLS for the destination and the HTTPS proxy separately."""
 
     def __init__(
         self,
         *,
         ssl_context: SSLContext | None = None,
-        use_ssl_context_for_proxy: bool = True,
+        proxy_verify: SSLContext | str | None = None,
         **kwargs: Any,
     ) -> None:
         self._ssl_context = ssl_context
-        self._use_ssl_context_for_proxy = use_ssl_context_for_proxy
+        self._proxy_verify = proxy_verify
         super().__init__(**kwargs)
 
     def init_poolmanager(
@@ -262,14 +258,59 @@ class _SSLContextAdapterMixin:
             **pool_kwargs,
         )
 
+    def cert_verify(
+        self,
+        conn: ConnectionPool,
+        url: str,
+        verify: bool | str,
+        cert: str | tuple[str, str] | None,
+    ) -> None:
+        if (
+            self._ssl_context is None
+            or verify is not True
+            or not isinstance(conn, HTTPSConnectionPool)
+        ):
+            super().cert_verify(conn, url, verify, cert)  # type: ignore[misc]
+            return
+
+        # Requests already set the client paths on the pool. Keep its
+        # validation without letting cert_verify add the certifi bundle.
+        # https://github.com/psf/requests/blob/v2.34.2/src/requests/adapters.py#L106-L113
+        # https://github.com/psf/requests/blob/v2.34.2/src/requests/adapters.py#L321-L360
+        if conn.cert_file and not os.path.exists(conn.cert_file):
+            raise OSError(
+                "Could not find the TLS certificate file, "
+                f"invalid path: {conn.cert_file}"
+            )
+        if conn.key_file and not os.path.exists(conn.key_file):
+            raise OSError(
+                f"Could not find the TLS key file, invalid path: {conn.key_file}"
+            )
+
+        conn.cert_reqs = "CERT_REQUIRED"
+
     def proxy_manager_for(self, proxy: str, **proxy_kwargs: Any) -> ProxyManager:
         # Proxy manager replaces the pool manager, so inject our SSL
         # context here too. https://github.com/pypa/pip/issues/13288
         if self._ssl_context is not None:
             proxy_kwargs.setdefault("ssl_context", self._ssl_context)
-            if self._use_ssl_context_for_proxy:
-                # Leave this unset when urllib3 must apply a custom proxy CA bundle.
-                proxy_kwargs.setdefault("proxy_ssl_context", self._ssl_context)
+
+        # Only HTTPS proxies have a separate TLS handshake. urllib3 takes
+        # its verification settings from the proxy context when supplied.
+        # https://github.com/urllib3/urllib3/blob/2.8.0/src/urllib3/connection.py#L943-L969
+        if urllib.parse.urlsplit(proxy).scheme == "https":
+            if isinstance(self._proxy_verify, str):
+                # Defer opening a custom CA path until an HTTPS proxy is used.
+                context = ssl_.create_urllib3_context()
+                if os.path.isdir(self._proxy_verify):
+                    context.load_verify_locations(capath=self._proxy_verify)
+                else:
+                    context.load_verify_locations(cafile=self._proxy_verify)
+                self._proxy_verify = context
+
+            if self._proxy_verify is not None:
+                proxy_kwargs.setdefault("proxy_ssl_context", self._proxy_verify)
+
         return super().proxy_manager_for(proxy, **proxy_kwargs)  # type: ignore[misc]
 
 
@@ -315,7 +356,7 @@ class PipSession(requests.Session):
         trusted_hosts: Sequence[str] = (),
         index_urls: list[str] | None = None,
         ssl_context: SSLContext | None = None,
-        use_ssl_context_for_proxy: bool = True,
+        proxy_verify: SSLContext | str | None = None,
         refresh_package: set[str] | None = None,
         **kwargs: Any,
     ) -> None:
@@ -364,12 +405,18 @@ class PipSession(requests.Session):
         )  # type: ignore
         self.resume_retries = resume_retries
 
+        # Even HTTP and trusted-host requests can use an HTTPS proxy.
+        if proxy_verify is None:
+            proxy_verify = ssl_context
+
         # Our Insecure HTTPAdapter disables HTTPS validation. It does not
         # support caching so we'll use it for all http:// URLs.
         # If caching is disabled, we will also use it for
         # https:// hosts that we've marked as ignoring
         # TLS errors for (trusted-hosts).
-        insecure_adapter = InsecureHTTPAdapter(max_retries=retries)
+        insecure_adapter = InsecureHTTPAdapter(
+            max_retries=retries, proxy_verify=proxy_verify
+        )
 
         # We want to _only_ cache responses on securely fetched origins or when
         # the host is specified as trusted. We do this because
@@ -382,17 +429,18 @@ class PipSession(requests.Session):
                 cache=SafeFileCache(cache),
                 max_retries=retries,
                 ssl_context=ssl_context,
-                use_ssl_context_for_proxy=use_ssl_context_for_proxy,
+                proxy_verify=proxy_verify,
             )
             self._trusted_host_adapter = InsecureCacheControlAdapter(
                 cache=SafeFileCache(cache),
                 max_retries=retries,
+                proxy_verify=proxy_verify,
             )
         else:
             secure_adapter = HTTPAdapter(
                 max_retries=retries,
                 ssl_context=ssl_context,
-                use_ssl_context_for_proxy=use_ssl_context_for_proxy,
+                proxy_verify=proxy_verify,
             )
             self._trusted_host_adapter = insecure_adapter
 
@@ -539,6 +587,12 @@ class PipSession(requests.Session):
         kwargs.setdefault("timeout", self.timeout)
         # Allow setting a default proxies on a session
         kwargs.setdefault("proxies", self.proxies)
+
+        # Pass an explicit CA path as a request setting. Otherwise Requests
+        # can replace the session setting with an environment variable.
+        # https://github.com/psf/requests/blob/v2.34.2/src/requests/sessions.py#L854-L865
+        if isinstance(self.verify, str):
+            kwargs.setdefault("verify", self.verify)
 
         # Dispatch the actual request
         try:

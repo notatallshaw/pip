@@ -151,3 +151,22 @@ class TestSubprocessBuildEnvironmentInstaller:
         assert "--constraint" not in args
         assert args[args.index("--build-constraint") + 1] == "build-constraints.txt"
         assert kwargs.get("extra_environ") == {"_PIP_IN_BUILD_IGNORE_CONSTRAINTS": "1"}
+
+    @pytest.mark.parametrize("mode", ["legacy-certs", "mixed-certs"])
+    @mock.patch("pip._internal.build_env.installer.call_subprocess")
+    def test_install_passes_certificate_mode(
+        self, call: mock.Mock, mode: str, tmp_path: Path
+    ) -> None:
+        installer = SubprocessBuildEnvironmentInstaller(
+            make_test_finder(), certificate_mode=mode
+        )
+
+        installer.install(
+            ["setuptools"],
+            Prefix(str(tmp_path)),
+            kind="build dependencies",
+            for_req=None,
+        )
+
+        args = call.call_args.args[0]
+        assert args[args.index("--use-deprecated") + 1] == mode

@@ -283,6 +283,7 @@ class RequirementCommand(IndexGroupCommand):
             env_installer = SubprocessBuildEnvironmentInstaller(
                 finder,
                 build_constraints=build_constraints,
+                certificate_mode=cmdoptions.get_certificate_mode(options),
             )
 
         if not options.build_isolation:
