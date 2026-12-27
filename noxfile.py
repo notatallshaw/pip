@@ -27,6 +27,7 @@ LOCATIONS = {
 
 AUTHORS_FILE = "AUTHORS.txt"
 VERSION_FILE = "src/pip/__init__.py"
+VENDORING_INSTALL_ARGS = ("vendoring~=1.4.0", "--constraint", "tools/constraints.txt")
 
 
 def run_with_protected_pip(session: nox.Session, *arguments: str) -> None:
@@ -289,7 +290,7 @@ def vendoring(session: nox.Session) -> None:
     parser.add_argument("--skip", action="append", default=[])
     args = parser.parse_args(session.posargs)
 
-    session.install("vendoring~=1.4.0", "--constraint", "tools/constraints.txt")
+    session.install(*VENDORING_INSTALL_ARGS)
 
     if not (args.upgrade or args.upgrade_all):
         session.run("vendoring", "sync", "-v")
@@ -371,15 +372,37 @@ def coverage(session: nox.Session) -> None:
 # -----------------------------------------------------------------------------
 # Release Commands
 # -----------------------------------------------------------------------------
+def check_vendored_files(session: nox.Session) -> None:
+    """Regenerate vendored files in a clean worktree before any release commits."""
+    if changes := release.get_git_worktree_changes():
+        session.error(
+            "Commit or stash worktree changes before preparing a release.\n"
+            + "\n".join(changes)
+        )
+
+    session.log("# Verify vendored files are synchronized")
+    session.install(*VENDORING_INSTALL_ARGS)
+    session.run("vendoring", "sync", "-v")
+
+    if changes := release.get_git_worktree_changes():
+        session.error(
+            "Review and commit the regenerated vendored files before "
+            "preparing the release.\n" + "\n".join(changes)
+        )
+
+
 @nox.session(name="prepare-release")
 def prepare_release(session: nox.Session) -> None:
     version = release.get_version_from_arguments(session)
     if not version:
         session.error("Usage: nox -s prepare-release -- <version>")
 
-    session.log("# Ensure nothing is staged")
-    if release.modified_files_in_git("--staged"):
-        session.error("There are files staged in git")
+    # Vendoring installs platform-specific files and is checked on Linux in CI.
+    if os.name == "nt":
+        if release.modified_files_in_git("--staged"):
+            session.error("There are files staged in git")
+    else:
+        check_vendored_files(session)
 
     session.log(f"# Updating {AUTHORS_FILE}")
     release.generate_authors(AUTHORS_FILE)

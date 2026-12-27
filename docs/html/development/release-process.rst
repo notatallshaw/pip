@@ -143,7 +143,10 @@ Creating a new release
 #. Ensure you have the latest ``nox`` installed.
 #. Create a new ``release/YY.N`` branch off ``main`` and switch to it.
 #. Prepare for release using ``nox -s prepare-release -- YY.N``.
-   This will update the relevant files and tag the correct commit.
+   This updates the release files and tags the release commit.
+   Outside Windows, start with a clean worktree. The command first regenerates
+   vendored files. If they change, review and commit the changes before running
+   the command again.
 #. Submit the ``release/YY.N`` branch as a pull request and ensure CI passes.
    Merge the changes back into ``main`` and pull them back locally.
 #. Push the tag created by ``prepare-release``. This will trigger the release
