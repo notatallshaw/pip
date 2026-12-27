@@ -34,6 +34,7 @@ from pip._internal.exceptions import (
 )
 from pip._internal.models.link import Link
 from pip._internal.network.session import (
+    CacheControlAdapter,
     HTTPAdapter,
     PipSession,
     user_agent,
@@ -575,6 +576,88 @@ def test_https_proxy_uses_custom_ca_bundle(
 
     environ, _ = server.mock.call_args.args
     assert environ["REQUEST_METHOD"] == "CONNECT"
+
+
+class TestClientCertificateContexts:
+    @pytest.mark.parametrize("cached", [False, True])
+    @pytest.mark.parametrize("custom_ca", [False, True])
+    def test_client_certificate_uses_fresh_origin_context(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        cached: bool,
+        custom_ca: bool,
+    ) -> None:
+        for name in (
+            "PIP_CERT",
+            "PIP_CLIENT_CERT",
+            "REQUESTS_CA_BUNDLE",
+            "CURL_CA_BUNDLE",
+        ):
+            monkeypatch.delenv(name, raising=False)
+
+        shared = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        client = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        monkeypatch.setattr(
+            "pip._internal.cli.index_command._get_cached_truststore_ssl_context",
+            lambda: shared,
+        )
+        monkeypatch.setattr(
+            "pip._internal.cli.index_command._create_truststore_ssl_context",
+            lambda: client,
+        )
+        args = (
+            ["--cache-dir", str(tmp_path / "cache")] if cached else ["--no-cache-dir"]
+        )
+        if custom_ca:
+            args.extend(["--cert", "custom.pem"])
+
+        _, session = TestSessionProxy._build_session(
+            monkeypatch, [*args, "--client-cert", "client.pem", "example"]
+        )
+        with session:
+            adapter = session.adapters["https://"]
+            assert isinstance(adapter, (HTTPAdapter, CacheControlAdapter))
+            manager = adapter.proxy_manager_for("https://proxy.example:443")
+
+            assert manager.connection_pool_kw["ssl_context"] is client
+            assert manager.proxy_ssl_context is (None if custom_ca else shared)
+            assert session.cert == "client.pem"
+
+        _, later = TestSessionProxy._build_session(monkeypatch, [*args, "example"])
+        with later:
+            adapter = later.adapters["https://"]
+            assert isinstance(adapter, (HTTPAdapter, CacheControlAdapter))
+            manager = adapter.proxy_manager_for("https://proxy.example:443")
+
+            assert manager.connection_pool_kw["ssl_context"] is shared
+            assert manager.proxy_ssl_context is (None if custom_ca else shared)
+            assert later.cert is None
+
+    @pytest.mark.parametrize("cached", [False, True])
+    def test_http_origin_omits_client_certificate_from_https_proxy(
+        self, tmp_path: Path, cached: bool
+    ) -> None:
+        cache = str(tmp_path / "cache") if cached else None
+        request = requests.Request("GET", "http://example.com/").prepare()
+        assert request.url is not None
+
+        with PipSession(cache=cache, trusted_hosts=["example.com"]) as session:
+            adapter = session.get_adapter(request.url)
+            assert isinstance(adapter, (HTTPAdapter, CacheControlAdapter))
+            connection = adapter.get_connection_with_tls_context(
+                request,
+                verify=True,
+                proxies={"http": "https://proxy.example:443"},
+                cert="client.pem",
+            )
+            adapter.cert_verify(connection, request.url, verify=True, cert="client.pem")
+
+            assert isinstance(connection, HTTPSConnectionPool)
+            assert connection.host == "proxy.example"
+            assert connection.cert_file is None
+            assert connection.key_file is None
+            assert "cert_file" not in connection.conn_kw
 
 
 class TestConnectionErrors:
