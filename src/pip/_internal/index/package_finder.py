@@ -49,6 +49,8 @@ from pip._internal.utils.unpacking import SUPPORTED_EXTENSIONS
 if TYPE_CHECKING:
     from typing import TypeGuard
 
+    from pip._internal.network.session import PipSession
+
 __all__ = ["FormatControl", "BestCandidateResult", "PackageFinder"]
 
 
@@ -704,6 +706,23 @@ class PackageFinder:
             ignore_requires_python=selection_prefs.ignore_requires_python,
             uploaded_prior_to=uploaded_prior_to,
         )
+
+    def for_build_dependencies(self) -> PackageFinder:
+        """Select build dependencies for the host without reusing target caches."""
+        return PackageFinder.create(
+            link_collector=self._link_collector,
+            selection_prefs=SelectionPreferences(
+                allow_yanked=True,
+                release_control=self.release_control,
+                format_control=self.format_control,
+                prefer_binary=self.prefer_binary,
+            ),
+            uploaded_prior_to=self.uploaded_prior_to,
+        )
+
+    @property
+    def session(self) -> PipSession:
+        return self._link_collector.session
 
     @property
     def target_python(self) -> TargetPython:
