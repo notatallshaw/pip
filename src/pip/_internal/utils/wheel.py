@@ -16,8 +16,8 @@ from pip._internal.exceptions import UnsupportedWheel
 
 VERSION_COMPATIBLE = (1, 0)
 
-# zipfile can propagate decoder errors directly. Some Python builds omit
-# the optional compression modules.
+# zipfile can raise decoder errors directly. A CPython build with zlib but
+# without liblzma or libzstd can still read deflated wheels.
 WHEEL_READ_ERRORS: tuple[type[Exception], ...] = (BadZipFile, EOFError, zlib.error)
 with suppress(ImportError):
     import lzma
