@@ -1,3 +1,6 @@
+import base64
+import csv
+import hashlib
 import os
 import platform
 import shutil
@@ -20,6 +23,7 @@ from tests.lib.wheel import (
     digest,
     make_wheel,
     read_record,
+    record_text,
 )
 
 
@@ -361,58 +365,87 @@ def test_install_from_wheel_no_deps(
     result.did_not_create(pkg_folder)
 
 
-def test_record_for_relocated_files(script: PipTestEnvironment) -> None:
+def test_wheel_record_lines_in_deterministic_order(
+    script: PipTestEnvironment, data: TestData
+) -> None:
+    to_install = data.packages.joinpath("simplewheel-1.0-py2.py3-none-any.whl")
+    result = script.pip("install", to_install)
+
+    dist_info_folder = script.site_packages / "simplewheel-1.0.dist-info"
+    record_path = dist_info_folder / "RECORD"
+
+    result.did_create(dist_info_folder)
+    result.did_create(record_path)
+
+    record_path = result.files_created[record_path].full
+    record_lines = [p for p in Path(record_path).read_text().split("\n") if p]
+    assert record_lines == sorted(record_lines)
+
+
+def test_wheel_record_lines_have_hash_for_data_files(
+    script: PipTestEnvironment,
+) -> None:
     package = make_wheel(
         "simple",
-        "1.0",
+        "0.1.0",
         extra_data_files={
-            "purelib/info.txt": b"data",
-            "scripts/dostuff": b"#!python\n",
+            "purelib/info.txt": "c",
         },
     ).save_to_dir(script.scratch_path)
-
-    script.pip("install", "--no-index", package)
-
-    site_packages = script.site_packages_path
-    rows = read_record(site_packages / "simple-1.0.dist-info" / "RECORD")
-    assert rows == sorted(rows)
-    assert Record("info.txt", digest(b"data"), "4") in rows
-
-    script_path = script.bin_path / "dostuff"
-    contents = script_path.read_bytes()
-    assert contents.startswith(b"#!")
-    assert not contents.startswith(b"#!python")
-
-    relative = Path(os.path.relpath(script_path, site_packages)).as_posix()
-    assert Record(relative, digest(contents), str(len(contents))) in rows
+    script.pip("install", package)
+    record_file = script.site_packages_path / "simple-0.1.0.dist-info" / "RECORD"
+    record_text = record_file.read_text()
+    record_rows = list(csv.reader(record_text.splitlines()))
+    records = {r[0]: r[1:] for r in record_rows}
+    assert records["info.txt"] == [
+        "sha256=Ln0sA6lQeuJl7PW1NWiFpTOTogKdJBOUmXJloaJa78Y",
+        "1",
+    ]
 
 
-def test_uninstall_preserves_unrelated_file(script: PipTestEnvironment) -> None:
-    installed = script.site_packages_path / "simple/data.txt"
-    unrelated = script.site_packages_path / "unrelated.txt"
-    unrelated.write_bytes(b"keep me")
+def test_wheel_record_lines_have_updated_hash_for_scripts(
+    script: PipTestEnvironment,
+) -> None:
+    """
+    pip rewrites "#!python" shebang lines in scripts when it installs them;
+    make sure it updates the RECORD file correspondingly.
+    """
     package = make_wheel(
         "simple",
-        "1.0",
-        extra_files={"simple/data.txt": "installed"},
-        record="unrelated.txt,,\n",
+        "0.1.0",
+        extra_data_files={
+            "scripts/dostuff": "#!python\n",
+        },
     ).save_to_dir(script.scratch_path)
+    script.pip("install", package)
+    record_file = script.site_packages_path / "simple-0.1.0.dist-info" / "RECORD"
+    record_text = record_file.read_text()
+    record_rows = list(csv.reader(record_text.splitlines()))
+    records = {r[0]: r[1:] for r in record_rows}
 
-    script.pip("install", "--no-index", package)
+    script_path = script.bin_path / "dostuff"
+    script_contents = script_path.read_bytes()
+    assert not script_contents.startswith(b"#!python\n")
 
-    assert installed.read_bytes() == b"installed"
+    script_digest = hashlib.sha256(script_contents).digest()
+    script_digest_b64 = (
+        base64.urlsafe_b64encode(script_digest).decode("US-ASCII").rstrip("=")
+    )
 
-    script.pip("uninstall", "-y", "simple")
-
-    assert not installed.exists()
-    assert unrelated.read_bytes() == b"keep me"
+    script_record_path = os.path.relpath(
+        script_path, script.site_packages_path
+    ).replace(os.path.sep, "/")
+    assert records[script_record_path] == [
+        f"sha256={script_digest_b64}",
+        str(len(script_contents)),
+    ]
 
 
 def test_record_preserves_special_filenames(script: PipTestEnvironment) -> None:
     # Windows forbids double quotes and ASCII control characters in filenames.
     filenames = [
         name
-        for name in RECORD_FILENAMES
+        for name in ("simple/data.txt", *RECORD_FILENAMES)
         if not WINDOWS or ('"' not in name and all(ord(char) >= 32 for char in name))
     ]
     if not WINDOWS:
@@ -423,9 +456,13 @@ def test_record_preserves_special_filenames(script: PipTestEnvironment) -> None:
         "simple",
         "1.0",
         extra_files=dict.fromkeys(filenames, contents),
+        record=record_text([*filenames, "unrelated.txt"]),
     ).save_to_dir(script.scratch_path)
+
+    # Protect both a phantom row and names that splitting a CSV field could create.
     decoys = [
-        script.site_packages_path / name for name in ("weird.dat", "we", "ird.dat")
+        script.site_packages_path / name
+        for name in ("unrelated.txt", "weird.dat", "we", "ird.dat")
     ]
     for decoy in decoys:
         decoy.write_bytes(b"unrelated data\n")

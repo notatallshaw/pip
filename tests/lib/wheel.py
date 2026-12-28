@@ -33,21 +33,13 @@ HeaderValue = str | list[str]
 File = namedtuple("File", ["name", "contents"])
 Record = namedtuple("Record", ["path", "digest", "size"])
 
+# Include each line boundary recognized by str.splitlines().
 RECORD_FILENAMES = (
     "plain.dat",
     "comma,name.dat",
     'quote"name.dat',
-    "we\nird.dat",
-    "we\rird.dat",
     "we\r\nird.dat",
-    "we\vird.dat",
-    "we\fird.dat",
-    "we\x1cird.dat",
-    "we\x1dird.dat",
-    "we\x1eird.dat",
-    "we\x85ird.dat",
-    "we\u2028ird.dat",
-    "we\u2029ird.dat",
+    *(f"we{c}ird.dat" for c in "\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"),
 )
 
 
@@ -205,6 +197,14 @@ def urlsafe_b64encode_nopad(data: bytes) -> str:
 
 def digest(contents: bytes) -> str:
     return f"sha256={urlsafe_b64encode_nopad(sha256(contents).digest())}"
+
+
+def record_text(names: Iterable[str], terminator: str = "\r\n") -> str:
+    """Write filenames verbatim, including embedded line breaks."""
+    stream = StringIO(newline="")
+    writer = csv.writer(stream, lineterminator=terminator, quoting=csv.QUOTE_ALL)
+    writer.writerows((name, "", "") for name in names)
+    return stream.getvalue()
 
 
 def read_record(path: Path) -> list[Record]:

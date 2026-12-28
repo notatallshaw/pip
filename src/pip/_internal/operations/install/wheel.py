@@ -7,7 +7,6 @@ import compileall
 import contextlib
 import csv
 import hashlib
-import io
 import logging
 import os.path
 import re
@@ -21,7 +20,7 @@ from email.message import Message
 from importlib.util import cache_from_source
 from itertools import starmap
 from pathlib import Path, PurePosixPath
-from typing import IO, Any, BinaryIO
+from typing import IO, Any, BinaryIO, cast
 from zipfile import ZipFile, ZipInfo
 
 from pip._vendor.distlib.scripts import ScriptMaker
@@ -58,6 +57,13 @@ logger = logging.getLogger(__name__)
 def _record_fields(digest: bytes, size: int) -> tuple[str, str]:
     encoded = urlsafe_b64encode(digest).decode("ascii").rstrip("=")
     return f"sha256={encoded}", str(size)
+
+
+def csv_io_kwargs(mode: str) -> dict[str, Any]:
+    """Return keyword arguments to properly open a CSV file
+    in the given mode.
+    """
+    return {"mode": mode, "newline": "", "encoding": "utf-8"}
 
 
 def wheel_root_is_purelib(metadata: Message) -> bool:
@@ -393,14 +399,12 @@ class _WheelInstallRecord:
         }
         rows[_fs_to_record_path(self.record_path, self.lib_dir)] = ("", "")
 
-        with _generate_file(self.record_path, self.file_mode) as f:
-            stream = io.TextIOWrapper(f, encoding="utf-8", newline="")
-            try:
-                writer = csv.writer(stream)
-                writer.writerows((path, *rows[path]) for path in sorted(rows))
-            finally:
-                # Flush the CSV and keep the underlying file open for fsync.
-                stream.detach()
+        with _generate_file(
+            self.record_path, self.file_mode, **csv_io_kwargs("w")
+        ) as record_file:
+            # The CSV options open a text file, but _generate_file is typed as binary.
+            writer = csv.writer(cast("IO[str]", record_file))
+            writer.writerows((path, *rows[path]) for path in sorted(rows))
 
 
 class _ScriptFileOperator(FileOperator):
@@ -419,11 +423,13 @@ class _ScriptFileOperator(FileOperator):
 
 
 @contextlib.contextmanager
-def _generate_file(path: str, file_mode: int) -> Generator[BinaryIO, None, None]:
+def _generate_file(
+    path: str, file_mode: int, **kwargs: Any
+) -> Generator[BinaryIO, None, None]:
     """Write metadata atomically with the requested permissions."""
     temporary_path = None
     try:
-        with adjacent_tmp_file(path) as f:
+        with adjacent_tmp_file(path, **kwargs) as f:
             temporary_path = f.name
             yield f
 

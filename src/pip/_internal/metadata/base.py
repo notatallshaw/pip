@@ -128,7 +128,16 @@ class BaseDistribution(Protocol):
 
     @classmethod
     def from_wheel(cls, wheel: Wheel, name: str) -> BaseDistribution:
-        """Load a distribution from a wheel on disk or in memory."""
+        """Load the distribution from a given wheel.
+
+        :param wheel: A concrete wheel definition.
+        :param name: Project name expected in the wheel.
+
+        :raises InvalidWheel: Whenever loading of the wheel causes a
+            :py:exc:`zipfile.BadZipFile` exception to be thrown.
+        :raises UnsupportedWheel: If the wheel is a valid zip, but malformed
+            internally.
+        """
         try:
             with wheel.as_zipfile() as archive:
                 info_dir, _ = parse_wheel(archive, name)
@@ -475,10 +484,8 @@ class BaseDistribution(Protocol):
             return None
 
         # Let csv handle embedded line breaks, then normalize each path.
-        return (
-            str(pathlib.Path(row[0]))
-            for row in csv.reader(io.StringIO(text, newline=""))
-        )
+        rows = csv.reader(io.StringIO(text, newline=""))
+        return (str(pathlib.Path(row[0])) for row in rows)
 
     def _iter_declared_entries_from_legacy(self) -> Iterator[str] | None:
         try:

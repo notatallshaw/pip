@@ -175,10 +175,7 @@ class Distribution(BaseDistribution):
         ):
             # Translating line endings would change filenames containing CR or CRLF.
             try:
-                with self._info_location.joinpath("RECORD").open(
-                    encoding="utf-8", newline=""
-                ) as stream:
-                    return stream.read()
+                return self._info_location.joinpath("RECORD").read_bytes().decode()
             except (
                 FileNotFoundError,
                 IsADirectoryError,

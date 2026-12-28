@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import os
 import pathlib
 import sys
@@ -30,7 +31,7 @@ from pip._internal.models.scheme import Scheme
 from pip._internal.operations.install import wheel
 from pip._internal.operations.install.wheel import get_console_script_specs
 from pip._internal.utils.compat import WINDOWS
-from pip._internal.utils.misc import FILE_CHUNK_SIZE
+from pip._internal.utils.misc import FILE_CHUNK_SIZE, hash_file
 from pip._internal.utils.unpacking import unpack_file
 
 from tests.lib import DATA_DIR, TestData
@@ -239,36 +240,6 @@ def test_record_matches_installed_files(tmp_path: Path, record: bytes | None) ->
     assert read_record(info / "RECORD") == sorted(expected)
 
 
-def test_only_wheel_data_directory_is_relocated(tmp_path: Path) -> None:
-    paths = ["settings.data", "other.data/purelib/a", "pkg/sample-1.0.data/purelib/b"]
-    wheel_path = make_wheel(
-        "sample",
-        "1.0",
-        extra_files=dict.fromkeys(paths, b"original"),
-        extra_data_files={"./purelib/c": b"relocated"},
-    ).save_to_dir(tmp_path)
-    scheme = get_scheme("sample", home=str(tmp_path / "installed"))
-
-    wheel.install_wheel("sample", wheel_path, scheme, "sample")
-
-    lib = Path(scheme.purelib)
-    for path in paths:
-        assert (lib / path).read_bytes() == b"original"
-    assert (lib / "c").read_bytes() == b"relocated"
-
-
-def test_data_file_cannot_change_scheme(tmp_path: Path) -> None:
-    wheel_path = make_wheel(
-        "sample", "1.0", extra_data_files={"purelib/../scripts/tool": b"data"}
-    ).save_to_dir(tmp_path)
-    scheme = get_scheme("sample", home=str(tmp_path / "installed"))
-
-    with pytest.raises(InstallationError, match=r"purelib/\.\./scripts/tool"):
-        wheel.install_wheel("sample", wheel_path, scheme, "sample")
-
-    assert not (Path(scheme.scripts) / "tool").exists()
-
-
 def test_bad_empty_member_preserves_existing_file(tmp_path: Path) -> None:
     package = make_wheel("sample", "1.0", extra_files={"empty.dat": b""})
 
@@ -322,25 +293,8 @@ def test_corrupt_last_block_removes_partial_file(tmp_path: Path) -> None:
     assert not (Path(scheme.purelib) / "large.dat").exists()
 
 
-def test_replacing_hard_link_preserves_original(tmp_path: Path) -> None:
-    wheel_path = make_wheel(
-        "sample", "1.0", extra_files={"sample.dat": "replacement"}
-    ).save_to_dir(tmp_path)
-    scheme = get_scheme("sample", home=str(tmp_path / "installed"))
-    original = tmp_path / "original"
-    original.write_bytes(b"original")
-    destination = Path(scheme.purelib) / "sample.dat"
-    destination.parent.mkdir(parents=True)
-    destination.hardlink_to(original)
-
-    wheel.install_wheel("sample", wheel_path, scheme, "sample")
-
-    assert destination.read_bytes() == b"replacement"
-    assert original.read_bytes() == b"original"
-
-
-@pytest.mark.parametrize("dangling", [False, True])
-def test_replace_file_symlinks(tmp_path: Path, dangling: bool) -> None:
+@pytest.mark.parametrize("kind", ["hardlink", "symlink", "dangling"])
+def test_replace_file_links(tmp_path: Path, kind: str) -> None:
     wheel_path = make_wheel(
         "sample",
         "1.0",
@@ -349,13 +303,18 @@ def test_replace_file_symlinks(tmp_path: Path, dangling: bool) -> None:
     ).save_to_dir(tmp_path)
     scheme = get_scheme("sample", home=str(tmp_path / "installed"))
     data = Path(scheme.purelib) / "sample.dat"
+    marker = Path(scheme.purelib) / "sample-1.0.dist-info" / "REQUESTED"
     script = Path(scheme.scripts) / ("example.exe" if WINDOWS else "example")
     target = tmp_path / "original"
-    if not dangling:
+    if kind != "dangling":
         target.write_bytes(b"original")
 
-    for dest in (data, script):
+    for dest in (data, marker, script):
         dest.parent.mkdir(parents=True, exist_ok=True)
+        if kind == "hardlink":
+            dest.hardlink_to(target)
+            continue
+
         try:
             dest.symlink_to(target)
         except OSError as error:
@@ -363,13 +322,15 @@ def test_replace_file_symlinks(tmp_path: Path, dangling: bool) -> None:
                 pytest.skip("Creating symlinks requires additional privileges")
             raise
 
-    wheel.install_wheel("sample", wheel_path, scheme, "sample")
+    wheel.install_wheel("sample", wheel_path, scheme, "sample", requested=True)
 
-    assert not data.is_symlink()
+    for dest in (data, marker, script):
+        assert dest.is_file()
+        assert not dest.is_symlink()
     assert data.read_bytes() == b"replacement"
-    assert not script.is_symlink()
-    assert script.is_file()
-    if dangling:
+    assert marker.read_bytes() == b""
+
+    if kind == "dangling":
         assert not target.exists()
     else:
         assert target.read_bytes() == b"original"
@@ -771,16 +732,8 @@ class TestInstallUnpackedWheel:
         finally:
             os.umask(prev_umask)
 
-    @pytest.mark.parametrize("existing", [False, True])
-    def test_std_install_requested(
-        self, data: TestData, tmp_path: Path, existing: bool
-    ) -> None:
-        self.prep(data, tmp_path)
-        requested_path = Path(self.dest_dist_info) / "REQUESTED"
-        if existing:
-            requested_path.parent.mkdir(parents=True)
-            requested_path.write_bytes(b"old contents")
-
+    def test_std_install_requested(self, data: TestData, tmpdir: Path) -> None:
+        self.prep(data, tmpdir)
         wheel.install_wheel(
             self.name,
             self.wheelpath,
@@ -788,9 +741,9 @@ class TestInstallUnpackedWheel:
             req_description=str(self.req),
             requested=True,
         )
-
         self.assert_installed(0o644)
-        assert requested_path.read_bytes() == b""
+        requested_path = os.path.join(self.dest_dist_info, "REQUESTED")
+        assert os.path.isfile(requested_path)
 
     def test_std_install_with_direct_url(self, data: TestData, tmpdir: Path) -> None:
         """Test that install_wheel creates direct_url.json metadata when
@@ -849,10 +802,14 @@ class TestInstallUnpackedWheel:
         # Use a root scheme while keeping every destination under tmp_path.
         data_path = data_file.relative_to(tmp_path.anchor).as_posix()
         self.scheme = replace(self.scheme, data=tmp_path.anchor)
+
+        # Only the wheel's own top-level .data directory is relocated.
+        ordinary = ["file.data", "other.data/purelib/a", "pkg/sample-1.2.0.data/b"]
         self.wheelpath = make_wheel(
             self.name,
             "1.2.0",
-            extra_data_files={f"data/{data_path}": "some data"},
+            extra_files=dict.fromkeys(ordinary, b"original"),
+            extra_data_files={f"./data/{data_path}": "some data"},
         ).save_to_dir(str(tmp_path))
 
         wheel.install_wheel(
@@ -862,10 +819,14 @@ class TestInstallUnpackedWheel:
             req_description=str(self.req),
         )
 
+        for path in ordinary:
+            assert (Path(self.scheme.purelib) / path).read_bytes() == b"original"
         assert data_file.read_text() == "some data"
-        record_path = Path(os.path.relpath(data_file, self.scheme.purelib)).as_posix()
-        rows = read_record(Path(self.dest_dist_info) / "RECORD")
-        assert record_path in {row.path for row in rows}
+        record_path = os.path.relpath(data_file, self.scheme.purelib).replace(
+            os.sep, "/"
+        )
+        with open(os.path.join(self.dest_dist_info, "RECORD"), newline="") as record:
+            assert record_path in {row[0] for row in csv.reader(record)}
 
     def test_dist_info_contains_empty_dir(self, data: TestData, tmpdir: Path) -> None:
         """
@@ -882,7 +843,16 @@ class TestInstallUnpackedWheel:
         self.assert_installed(0o644)
         assert not os.path.isdir(os.path.join(self.dest_dist_info, "empty_dir"))
 
-    @pytest.mark.parametrize("path", ["/tmp/example", "../example", "./../example"])
+    @pytest.mark.parametrize(
+        "path",
+        [
+            "/tmp/example",
+            "../example",
+            "./../example",
+            "pkg/../example",
+            "simple-0.1.0.data/purelib/../scripts/example",
+        ],
+    )
     def test_wheel_install_rejects_bad_paths(
         self, data: TestData, tmpdir: Path, path: str
     ) -> None:
@@ -901,6 +871,7 @@ class TestInstallUnpackedWheel:
         exc_text = str(e.value)
         assert os.path.basename(wheel_path) in exc_text
         assert "example" in exc_text
+        assert not (Path(self.scheme.scripts) / "example").exists()
 
     @pytest.mark.parametrize("entrypoint", ["hello = hello", "hello = hello:"])
     @pytest.mark.parametrize("entrypoint_type", ["console_scripts", "gui_scripts"])
@@ -1118,6 +1089,36 @@ class TestMessageAboutScriptsNotOnPATH:
             f"eggs and spam are installed in '{Path('/e/f~f/c').resolve()}'" in retval
         )
         assert self.tilde_warning_msg not in retval
+
+
+class TestWheelHashCalculators:
+    def prep(self, tmpdir: Path) -> None:
+        self.test_file = tmpdir.joinpath("hash.file")
+        # Want this big enough to trigger the internal read loops.
+        self.test_file_len = 2 * 1024 * 1024
+        with open(str(self.test_file), "w") as fp:
+            fp.truncate(self.test_file_len)
+        self.test_file_hash = (
+            "5647f05ec18958947d32874eeb788fa396a05d0bab7c1b71f112ceb7e9b31eee"
+        )
+        self.test_file_hash_encoded = (
+            "sha256=VkfwXsGJWJR9ModO63iPo5agXQurfBtx8RLOt-mzHu4"
+        )
+
+    def test_hash_file(self, tmpdir: Path) -> None:
+        self.prep(tmpdir)
+        h, length = hash_file(os.fspath(self.test_file))
+        assert length == self.test_file_len
+        assert h.hexdigest() == self.test_file_hash
+
+    def test_record_fields(self, tmpdir: Path) -> None:
+        self.prep(tmpdir)
+        # Leave a partial final block.
+        blocksize = self.test_file_len - 1
+        digest, length = hash_file(str(self.test_file), blocksize=blocksize)
+
+        fields = wheel._record_fields(digest.digest(), length)
+        assert fields == (self.test_file_hash_encoded, str(self.test_file_len))
 
 
 def test_get_console_script_specs_replaces_python_version(

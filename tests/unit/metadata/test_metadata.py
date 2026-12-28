@@ -1,6 +1,4 @@
-import csv
 import importlib.metadata
-import io
 import logging
 import os
 from pathlib import Path
@@ -25,25 +23,12 @@ from pip._internal.metadata.pkg_resources import (
 )
 from pip._internal.models.direct_url import DIRECT_URL_METADATA_NAME
 
-from tests.lib.wheel import RECORD_FILENAMES, make_wheel
+from tests.lib.wheel import RECORD_FILENAMES, make_wheel, record_text
 
 METADATA_BACKENDS = [
     pytest.param(ImportlibDistribution, id="importlib"),
     pytest.param(PkgResourcesDistribution, id="pkg_resources"),
 ]
-
-
-def _record_text(terminator: str) -> str:
-    """Build RECORD rows with quoted line breaks on every supported Python."""
-    record = io.StringIO(newline="")
-    # Older CSV writers only quote line breaks present in the row terminator.
-    writer = csv.writer(
-        record,
-        lineterminator=terminator,
-        quoting=csv.QUOTE_MINIMAL if terminator == "\r\n" else csv.QUOTE_ALL,
-    )
-    writer.writerows((filename, "", "") for filename in RECORD_FILENAMES)
-    return record.getvalue()
 
 
 @pytest.mark.parametrize("backend", METADATA_BACKENDS)
@@ -55,7 +40,8 @@ def test_declared_entries_preserve_record_filenames(
 ) -> None:
     info = tmp_path / "simple-1.0.dist-info"
     info.mkdir()
-    (info / "RECORD").write_bytes(_record_text(terminator).encode("utf-8"))
+    text = record_text(RECORD_FILENAMES, terminator)
+    (info / "RECORD").write_bytes(text.encode("utf-8"))
     dist = backend.from_directory(str(info))
 
     entries = dist.iter_declared_entries()
@@ -133,7 +119,8 @@ def test_declared_entries_preserve_zipped_record_filenames(
     tmp_path: Path, terminator: str
 ) -> None:
     location = str(tmp_path / "simple.zip")
-    make_wheel("simple", "1.0", record=_record_text(terminator)).save_to(location)
+    text = record_text(RECORD_FILENAMES, terminator)
+    make_wheel("simple", "1.0", record=text).save_to(location)
     dist = ImportlibEnvironment.from_paths([location]).get_distribution("simple")
 
     assert dist is not None
