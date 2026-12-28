@@ -22,7 +22,7 @@ from pip._vendor.packaging.specifiers import InvalidSpecifier, SpecifierSet
 from pip._vendor.packaging.utils import NormalizedName, canonicalize_name
 from pip._vendor.packaging.version import Version
 
-from pip._internal.exceptions import NoneMetadataError
+from pip._internal.exceptions import InvalidWheel, NoneMetadataError
 from pip._internal.locations import site_packages, user_site
 from pip._internal.models.direct_url import (
     DIRECT_URL_METADATA_NAME,
@@ -32,6 +32,7 @@ from pip._internal.models.direct_url import (
 from pip._internal.utils.egg_link import egg_link_path_from_sys_path
 from pip._internal.utils.misc import is_local, normalize_path
 from pip._internal.utils.urls import url_to_path
+from pip._internal.utils.wheel import parse_wheel
 
 from ._json import msg_to_json
 
@@ -127,16 +128,19 @@ class BaseDistribution(Protocol):
 
     @classmethod
     def from_wheel(cls, wheel: Wheel, name: str) -> BaseDistribution:
-        """Load the distribution from a given wheel.
+        """Load a distribution from a wheel on disk or in memory."""
+        try:
+            with wheel.as_zipfile() as archive:
+                info_dir, _ = parse_wheel(archive, name)
+                return cls.from_wheel_archive(archive, name, wheel.location, info_dir)
+        except zipfile.BadZipFile as e:
+            raise InvalidWheel(wheel.location, name) from e
 
-        :param wheel: A concrete wheel definition.
-        :param name: File name of the wheel.
-
-        :raises InvalidWheel: Whenever loading of the wheel causes a
-            :py:exc:`zipfile.BadZipFile` exception to be thrown.
-        :raises UnsupportedWheel: If the wheel is a valid zip, but malformed
-            internally.
-        """
+    @classmethod
+    def from_wheel_archive(
+        cls, archive: zipfile.ZipFile, name: str, location: str, info_dir: str
+    ) -> BaseDistribution:
+        """Load metadata from an open wheel already checked by parse_wheel."""
         raise NotImplementedError()
 
     def __repr__(self) -> str:

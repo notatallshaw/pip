@@ -107,7 +107,7 @@ def wheel_dist_info_dir(source: ZipFile, name: str) -> str:
 
 def iter_wheel_metadata_files(
     source: ZipFile, info_dir: str
-) -> Iterator[tuple[str, bytes]]:
+) -> Iterator[tuple[PurePosixPath, bytes]]:
     """Load .dist-info files except RECORD, which pip generates at install time."""
     directory = PurePosixPath(info_dir)
     record = directory / "RECORD"
@@ -115,8 +115,7 @@ def iter_wheel_metadata_files(
         if member.is_dir() or path == record:
             continue
 
-        name = path.relative_to(directory).as_posix()
-        yield name, read_wheel_metadata_file(source, member)
+        yield path.relative_to(directory), read_wheel_metadata_file(source, member)
 
 
 def read_wheel_metadata_file(source: ZipFile, path: str | ZipInfo) -> bytes:

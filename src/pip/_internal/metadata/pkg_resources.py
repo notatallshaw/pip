@@ -18,20 +18,18 @@ from pip._vendor.packaging.version import parse as parse_version
 
 from pip._internal.exceptions import (
     InstallationError,
-    InvalidWheel,
     NoneMetadataError,
     UnsupportedWheel,
 )
 from pip._internal.utils.egg_link import egg_link_path_from_location
 from pip._internal.utils.misc import display_path, normalize_path
-from pip._internal.utils.wheel import iter_wheel_metadata_files, parse_wheel
+from pip._internal.utils.wheel import iter_wheel_metadata_files
 
 from .base import (
     BaseDistribution,
     BaseEntryPoint,
     BaseEnvironment,
     InfoPath,
-    Wheel,
 )
 
 __all__ = ["NAME", "Distribution", "Environment"]
@@ -136,18 +134,16 @@ class Distribution(BaseDistribution):
         return cls(dist)
 
     @classmethod
-    def from_wheel(cls, wheel: Wheel, name: str) -> BaseDistribution:
-        try:
-            with wheel.as_zipfile() as zf:
-                info_dir, _ = parse_wheel(zf, name)
-                metadata_dict = dict(iter_wheel_metadata_files(zf, info_dir))
-        except zipfile.BadZipFile as e:
-            raise InvalidWheel(wheel.location, name) from e
-        except UnsupportedWheel as e:
-            raise UnsupportedWheel(f"{name} has an invalid wheel, {e}")
+    def from_wheel_archive(
+        cls, archive: zipfile.ZipFile, name: str, location: str, info_dir: str
+    ) -> BaseDistribution:
+        files = {
+            path.as_posix(): contents
+            for path, contents in iter_wheel_metadata_files(archive, info_dir)
+        }
         dist = pkg_resources.DistInfoDistribution(
-            location=wheel.location,
-            metadata=InMemoryMetadata(metadata_dict, wheel.location),
+            location=location,
+            metadata=InMemoryMetadata(files, location),
             project_name=name,
         )
         return cls(dist)

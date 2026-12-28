@@ -74,6 +74,19 @@ def test_get_entrypoints_no_entrypoints(tmp_path: pathlib.Path) -> None:
     assert gui == {}
 
 
+def test_install_reads_entry_points_from_open_wheel(tmp_path: Path) -> None:
+    package = make_wheel("sample", "1.0", console_scripts=["tool = sample:main"])
+    scheme = get_scheme("sample", home=str(tmp_path / "installed"))
+
+    # The filename may refer to a different wheel after the archive is opened.
+    path = make_wheel("sample", "1.0").save_to_dir(tmp_path)
+    with patch.object(wheel, "ZipFile", return_value=package.as_zipfile()):
+        wheel.install_wheel("sample", path, scheme, "sample")
+
+    script = Path(scheme.scripts) / ("tool.exe" if WINDOWS else "tool")
+    assert script.is_file()
+
+
 @pytest.mark.parametrize(
     "text,expected",
     [
@@ -616,6 +629,7 @@ def test_blocked_rollback_preserves_unrelated_metadata(
         "sample",
         "1.0",
         extra_files={"sample-1.0.dist-info/licenses/LICENSE": "Example license\n"},
+        console_scripts=["example = sample:main"],
     ).save_to_dir(tmp_path)
     scheme = get_scheme("sample", home=str(tmp_path / "installed"))
     metadata = Path(scheme.purelib) / "sample-1.0.dist-info"

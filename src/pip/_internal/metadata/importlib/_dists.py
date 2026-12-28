@@ -15,17 +15,16 @@ from pip._vendor.packaging.utils import NormalizedName, canonicalize_name
 from pip._vendor.packaging.version import Version
 from pip._vendor.packaging.version import parse as parse_version
 
-from pip._internal.exceptions import InstallationError, InvalidWheel, UnsupportedWheel
+from pip._internal.exceptions import InstallationError, UnsupportedWheel
 from pip._internal.metadata.base import (
     BaseDistribution,
     BaseEntryPoint,
     InfoPath,
-    Wheel,
 )
 from pip._internal.utils.misc import normalize_path
 from pip._internal.utils.packaging import get_requirement
 from pip._internal.utils.temp_dir import TempDirectory
-from pip._internal.utils.wheel import iter_wheel_metadata_files, parse_wheel
+from pip._internal.utils.wheel import iter_wheel_metadata_files
 
 from ._compat import (
     BadMetadata,
@@ -52,21 +51,6 @@ class WheelDistribution(importlib.metadata.Distribution):
     ) -> None:
         self._files = files
         self.info_location = info_location
-
-    @classmethod
-    def from_zipfile(
-        cls,
-        zf: zipfile.ZipFile,
-        name: str,
-        location: str,
-    ) -> WheelDistribution:
-        info_dir, _ = parse_wheel(zf, name)
-        files = {
-            pathlib.PurePosixPath(path): contents
-            for path, contents in iter_wheel_metadata_files(zf, info_dir)
-        }
-        info_location = pathlib.PurePosixPath(location, info_dir)
-        return cls(files, info_location)
 
     def iterdir(self, path: InfoPath) -> Iterator[pathlib.PurePosixPath]:
         # Only allow iterating through the metadata directory.
@@ -128,13 +112,13 @@ class Distribution(BaseDistribution):
         return cls(dist, metadata_path.parent, None)
 
     @classmethod
-    def from_wheel(cls, wheel: Wheel, name: str) -> BaseDistribution:
-        try:
-            with wheel.as_zipfile() as zf:
-                dist = WheelDistribution.from_zipfile(zf, name, wheel.location)
-        except zipfile.BadZipFile as e:
-            raise InvalidWheel(wheel.location, name) from e
-        return cls(dist, dist.info_location, pathlib.PurePosixPath(wheel.location))
+    def from_wheel_archive(
+        cls, archive: zipfile.ZipFile, name: str, location: str, info_dir: str
+    ) -> BaseDistribution:
+        files = dict(iter_wheel_metadata_files(archive, info_dir))
+        path = pathlib.PurePosixPath(location)
+        dist = WheelDistribution(files, path / info_dir)
+        return cls(dist, dist.info_location, path)
 
     @property
     def location(self) -> str | None:
