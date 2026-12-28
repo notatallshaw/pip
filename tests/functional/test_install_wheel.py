@@ -415,6 +415,9 @@ def test_record_preserves_special_filenames(script: PipTestEnvironment) -> None:
         for name in RECORD_FILENAMES
         if not WINDOWS or ('"' not in name and all(ord(char) >= 32 for char in name))
     ]
+    if not WINDOWS:
+        filenames.append(r"we\ird.dat")
+
     contents = b"package data\n"
     package = make_wheel(
         "simple",

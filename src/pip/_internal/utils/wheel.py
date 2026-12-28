@@ -96,7 +96,7 @@ def iter_wheel_metadata_files(
         if posixpath.normpath(path) == f"{prefix}RECORD":
             continue
 
-        yield path[len(prefix) :], read_wheel_metadata_file(source, member)
+        yield path.removeprefix(prefix), read_wheel_metadata_file(source, member)
 
 
 def read_wheel_metadata_file(source: ZipFile, path: str | ZipInfo) -> bytes:

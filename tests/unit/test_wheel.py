@@ -135,6 +135,19 @@ def test_generated_file_does_not_remove_renamed_temporary_file(
     assert path.read_bytes() == b"pip\n"
 
 
+@pytest.mark.skipif(not WINDOWS, reason="Windows drive and extended-length paths")
+def test_record_paths_on_windows() -> None:
+    lib = r"C:\env\Lib\site-packages"
+    assert wheel._fs_to_record_path(r"D:\bin\tool.exe", lib) == "D:/bin/tool.exe"
+
+    lib = r"\\?\C:\env\Lib\site-packages"
+    module = lib + r"\sample\module.py"
+    script = r"\\?\C:\env\Scripts\tool.exe"
+
+    assert wheel._fs_to_record_path(module, lib) == "sample/module.py"
+    assert wheel._fs_to_record_path(script, lib) == script
+
+
 @pytest.mark.parametrize(
     "record",
     [None, b"\xff", b"sample/RECORD,sha256=wrong,99\nsample/RECORD,,\n./,,\n"],
@@ -757,9 +770,7 @@ class TestInstallUnpackedWheel:
         )
 
         assert data_file.read_text() == "some data"
-        record_path = os.path.relpath(data_file, self.scheme.purelib).replace(
-            os.sep, "/"
-        )
+        record_path = Path(os.path.relpath(data_file, self.scheme.purelib)).as_posix()
         rows = read_record(Path(self.dest_dist_info) / "RECORD")
         assert record_path in {row.path for row in rows}
 

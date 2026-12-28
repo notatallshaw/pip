@@ -40,6 +40,7 @@ from pip._internal.metadata import (
 )
 from pip._internal.models.direct_url import DIRECT_URL_METADATA_NAME, DirectUrl
 from pip._internal.models.scheme import SCHEME_KEYS, Scheme
+from pip._internal.utils.compat import WINDOWS
 from pip._internal.utils.filesystem import adjacent_tmp_file, replace
 from pip._internal.utils.misc import (
     FILE_CHUNK_SIZE,
@@ -155,11 +156,21 @@ def message_about_scripts_not_on_PATH(scripts: Sequence[str]) -> str | None:
 
 
 def _fs_to_record_path(path: str, lib_dir: str) -> str:
-    # On Windows, paths on different drives must stay absolute.
-    if os.path.splitdrive(path)[0].lower() == os.path.splitdrive(lib_dir)[0].lower():
-        path = os.path.relpath(path, lib_dir)
+    if not WINDOWS:
+        return os.path.relpath(path, lib_dir)
 
-    return path.replace(os.path.sep, "/")
+    # Windows doesn't expand ".." under an extended-length prefix. Keep the
+    # native absolute path for files outside the library, such as scripts.
+    if path.startswith("\\\\?\\"):
+        try:
+            return Path(path).relative_to(lib_dir).as_posix()
+        except ValueError:
+            return path
+
+    # Keep absolute paths across drives or UNC shares.
+    with contextlib.suppress(ValueError):
+        path = os.path.relpath(path, lib_dir)
+    return Path(path).as_posix()
 
 
 def get_console_script_specs(console: dict[str, str]) -> list[str]:
