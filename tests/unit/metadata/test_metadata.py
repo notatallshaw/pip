@@ -69,12 +69,15 @@ def test_wheel_metadata_excludes_record(
     tmp_path: Path, backend: type[BaseDistribution]
 ) -> None:
     wheel_path = make_wheel(
-        "simple", "1.0", extra_metadata_files={"./RECORD": "stale.dat,,\n"}
+        "simple",
+        "1.0",
+        extra_metadata_files={"./RECORD": "stale.dat,,\n", "licenses/RECORD": "text"},
     ).save_to_dir(tmp_path)
 
     dist = backend.from_wheel(FilesystemWheel(wheel_path), "simple")
 
     assert dist.raw_name == "simple"
+    assert dist.read_text("licenses/RECORD") == "text"
     assert dist.iter_declared_entries() is None
 
 

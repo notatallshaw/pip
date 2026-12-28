@@ -135,10 +135,23 @@ def test_generated_file_does_not_remove_renamed_temporary_file(
     assert path.read_bytes() == b"pip\n"
 
 
+def test_record_paths_relative_to_library(tmp_path: Path) -> None:
+    lib = tmp_path / "lib"
+    module = lib / "sample" / "module.py"
+    script = tmp_path / "bin" / "tool"
+
+    assert wheel._fs_to_record_path(str(module), str(lib)) == "sample/module.py"
+    assert wheel._fs_to_record_path(str(script), str(lib)) == "../bin/tool"
+
+
 @pytest.mark.skipif(not WINDOWS, reason="Windows drive and extended-length paths")
 def test_record_paths_on_windows() -> None:
     lib = r"C:\env\Lib\site-packages"
     assert wheel._fs_to_record_path(r"D:\bin\tool.exe", lib) == "D:/bin/tool.exe"
+
+    lib = r"\\server\share\lib"
+    script = r"\\server\other\bin\tool.exe"
+    assert wheel._fs_to_record_path(script, lib) == "//server/other/bin/tool.exe"
 
     lib = r"\\?\C:\env\Lib\site-packages"
     module = lib + r"\sample\module.py"
@@ -213,6 +226,36 @@ def test_record_matches_installed_files(tmp_path: Path, record: bytes | None) ->
     assert read_record(info / "RECORD") == sorted(expected)
 
 
+def test_only_wheel_data_directory_is_relocated(tmp_path: Path) -> None:
+    paths = ["settings.data", "other.data/purelib/a", "pkg/sample-1.0.data/purelib/b"]
+    wheel_path = make_wheel(
+        "sample",
+        "1.0",
+        extra_files=dict.fromkeys(paths, b"original"),
+        extra_data_files={"./purelib/c": b"relocated"},
+    ).save_to_dir(tmp_path)
+    scheme = get_scheme("sample", home=str(tmp_path / "installed"))
+
+    wheel.install_wheel("sample", wheel_path, scheme, "sample")
+
+    lib = Path(scheme.purelib)
+    for path in paths:
+        assert (lib / path).read_bytes() == b"original"
+    assert (lib / "c").read_bytes() == b"relocated"
+
+
+def test_data_file_cannot_change_scheme(tmp_path: Path) -> None:
+    wheel_path = make_wheel(
+        "sample", "1.0", extra_data_files={"purelib/../scripts/tool": b"data"}
+    ).save_to_dir(tmp_path)
+    scheme = get_scheme("sample", home=str(tmp_path / "installed"))
+
+    with pytest.raises(InstallationError, match=r"purelib/\.\./scripts/tool"):
+        wheel.install_wheel("sample", wheel_path, scheme, "sample")
+
+    assert not (Path(scheme.scripts) / "tool").exists()
+
+
 def test_bad_empty_member_preserves_existing_file(tmp_path: Path) -> None:
     package = make_wheel("sample", "1.0", extra_files={"empty.dat": b""})
 
@@ -281,6 +324,42 @@ def test_replacing_hard_link_preserves_original(tmp_path: Path) -> None:
 
     assert destination.read_bytes() == b"replacement"
     assert original.read_bytes() == b"original"
+
+
+@pytest.mark.parametrize("dangling", [False, True])
+def test_replace_file_symlinks(tmp_path: Path, dangling: bool) -> None:
+    wheel_path = make_wheel(
+        "sample",
+        "1.0",
+        extra_files={"sample.dat": "replacement"},
+        console_scripts=["example = sample:main"],
+    ).save_to_dir(tmp_path)
+    scheme = get_scheme("sample", home=str(tmp_path / "installed"))
+    data = Path(scheme.purelib) / "sample.dat"
+    script = Path(scheme.scripts) / ("example.exe" if WINDOWS else "example")
+    target = tmp_path / "original"
+    if not dangling:
+        target.write_bytes(b"original")
+
+    for dest in (data, script):
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            dest.symlink_to(target)
+        except OSError as error:
+            if sys.platform == "win32" and error.winerror == 1314:
+                pytest.skip("Creating symlinks requires additional privileges")
+            raise
+
+    wheel.install_wheel("sample", wheel_path, scheme, "sample")
+
+    assert not data.is_symlink()
+    assert data.read_bytes() == b"replacement"
+    assert not script.is_symlink()
+    assert script.is_file()
+    if dangling:
+        assert not target.exists()
+    else:
+        assert target.read_bytes() == b"original"
 
 
 def test_record_hashes_scripts_across_copy_blocks(tmp_path: Path) -> None:

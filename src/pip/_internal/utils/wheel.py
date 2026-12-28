@@ -1,13 +1,13 @@
 """Support functions for working with wheel files."""
 
 import logging
-import posixpath
 import sys
 import zlib
 from collections.abc import Iterator
 from contextlib import suppress
 from email.message import Message
 from email.parser import Parser
+from pathlib import PurePosixPath
 from zipfile import BadZipFile, ZipFile, ZipInfo
 
 from pip._vendor.packaging.utils import canonicalize_name
@@ -53,16 +53,37 @@ def parse_wheel(wheel_zip: ZipFile, name: str) -> tuple[str, Message]:
     return info_dir, metadata
 
 
+def wheel_member_path(source: ZipFile, member: ZipInfo) -> PurePosixPath:
+    """Return the path inside the wheel, which uses POSIX separators on all hosts."""
+    path = PurePosixPath(member.filename)
+    # Resolving ".." could move a file into a different installation scheme.
+    if not path.parts or path.is_absolute() or ".." in path.parts:
+        raise UnsupportedWheel(
+            f"The wheel {source.filename!r} contains an invalid path: "
+            f"{member.filename!r}"
+        )
+
+    return path
+
+
+def _dist_info_members(source: ZipFile) -> Iterator[tuple[ZipInfo, PurePosixPath]]:
+    for member in source.infolist():
+        # Avoid constructing paths for the rest of the wheel during metadata reads.
+        if ".dist-info" not in member.filename:
+            continue
+
+        path = wheel_member_path(source, member)
+        if path.parts[0].endswith(".dist-info"):
+            yield member, path
+
+
 def wheel_dist_info_dir(source: ZipFile, name: str) -> str:
     """Returns the name of the contained .dist-info directory.
 
     Raises AssertionError or UnsupportedWheel if not found, >1 found, or
     it doesn't match the provided name.
     """
-    # Zip file path separators must be /
-    subdirs = {p.split("/", 1)[0] for p in source.namelist()}
-
-    info_dirs = [s for s in subdirs if s.endswith(".dist-info")]
+    info_dirs = sorted({path.parts[0] for _, path in _dist_info_members(source)})
 
     if not info_dirs:
         raise UnsupportedWheel(".dist-info directory not found")
@@ -88,15 +109,14 @@ def iter_wheel_metadata_files(
     source: ZipFile, info_dir: str
 ) -> Iterator[tuple[str, bytes]]:
     """Load .dist-info files except RECORD, which pip generates at install time."""
-    prefix = f"{info_dir}/"
-    for member in source.infolist():
-        path = member.filename
-        if not path.startswith(prefix) or member.is_dir():
-            continue
-        if posixpath.normpath(path) == f"{prefix}RECORD":
+    directory = PurePosixPath(info_dir)
+    record = directory / "RECORD"
+    for member, path in _dist_info_members(source):
+        if member.is_dir() or path == record:
             continue
 
-        yield path.removeprefix(prefix), read_wheel_metadata_file(source, member)
+        name = path.relative_to(directory).as_posix()
+        yield name, read_wheel_metadata_file(source, member)
 
 
 def read_wheel_metadata_file(source: ZipFile, path: str | ZipInfo) -> bytes:
@@ -111,8 +131,7 @@ def wheel_metadata(source: ZipFile, dist_info_dir: str) -> Message:
     """Return the WHEEL metadata of an extracted wheel, if possible.
     Otherwise, raise UnsupportedWheel.
     """
-    path = f"{dist_info_dir}/WHEEL"
-    # Zip file path separators must be /
+    path = (PurePosixPath(dist_info_dir) / "WHEEL").as_posix()
     wheel_contents = read_wheel_metadata_file(source, path)
 
     try:

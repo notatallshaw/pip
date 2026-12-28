@@ -15,11 +15,11 @@ import sys
 import textwrap
 import warnings
 from base64 import urlsafe_b64encode
-from collections.abc import Generator, Sequence
+from collections.abc import Generator, Iterator, Sequence
 from email.message import Message
 from importlib.util import cache_from_source
-from itertools import chain, filterfalse, starmap
-from pathlib import Path
+from itertools import starmap
+from pathlib import Path, PurePosixPath
 from typing import IO, Any, BinaryIO
 from zipfile import ZipFile, ZipInfo
 
@@ -46,7 +46,6 @@ from pip._internal.utils.misc import (
     FILE_CHUNK_SIZE,
     StreamWrapper,
     ensure_dir,
-    partition,
 )
 from pip._internal.utils.unpacking import (
     current_umask,
@@ -54,7 +53,7 @@ from pip._internal.utils.unpacking import (
     set_extracted_file_to_default_mode_plus_executable,
     zip_item_is_executable,
 )
-from pip._internal.utils.wheel import WHEEL_READ_ERRORS, parse_wheel
+from pip._internal.utils.wheel import WHEEL_READ_ERRORS, parse_wheel, wheel_member_path
 
 logger = logging.getLogger(__name__)
 
@@ -156,18 +155,22 @@ def message_about_scripts_not_on_PATH(scripts: Sequence[str]) -> str | None:
 
 
 def _fs_to_record_path(path: str, lib_dir: str) -> str:
+    """Return the path to write in the installed RECORD.
+
+    Prefer forward slashes and paths relative to the library directory.
+    Windows needs absolute paths across drives or shares. Keep native
+    absolute paths when an extended-length path would require "..".
+    """
     if not WINDOWS:
         return os.path.relpath(path, lib_dir)
 
-    # Windows doesn't expand ".." under an extended-length prefix. Keep the
-    # native absolute path for files outside the library, such as scripts.
     if path.startswith("\\\\?\\"):
         try:
-            return Path(path).relative_to(lib_dir).as_posix()
+            relative = Path(path).relative_to(lib_dir)
         except ValueError:
             return path
+        return relative.as_posix()
 
-    # Keep absolute paths across drives or UNC shares.
     with contextlib.suppress(ValueError):
         path = os.path.relpath(path, lib_dir)
     return Path(path).as_posix()
@@ -248,8 +251,13 @@ def get_console_script_specs(console: dict[str, str]) -> list[str]:
     return scripts_to_generate
 
 
-def _is_data_scheme_path(member: ZipInfo) -> bool:
-    return member.filename.split("/", 1)[0].endswith(".data")
+def _open_destination(path: str) -> BinaryIO:
+    """Replace the destination file without truncating a mapped library."""
+    # On Windows even exclusive creation can follow a dangling symlink.
+    if os.path.lexists(path):
+        os.unlink(path)
+
+    return open(path, "xb")
 
 
 class ZipBackedFile:
@@ -281,15 +289,6 @@ class ZipBackedFile:
 
         return b"#!" + os.fsencode(sys.executable) + os.linesep.encode("ascii")
 
-    def _open_destination(self) -> BinaryIO:
-        try:
-            return open(self.dest_path, "xb")
-        except FileExistsError:
-            # A loaded shared library can still be mapped into this process.
-            # Unlink it before writing a replacement to avoid truncating it.
-            os.unlink(self.dest_path)
-            return open(self.dest_path, "xb")
-
     def save(self) -> tuple[str, str]:
         """Copy the file and hash the bytes installed, including any new shebang."""
         try:
@@ -306,7 +305,7 @@ class ZipBackedFile:
             block = self._first_block(source)
             digest = hashlib.sha256()
             size = 0
-            with self._open_destination() as dest:
+            with _open_destination(self.dest_path) as dest:
                 self.written = True
                 while block:
                     size += dest.write(block)
@@ -371,7 +370,7 @@ class _WheelInstallRecord:
     """Track the files pip writes for installation, recovery and rollback."""
 
     def __init__(self, info_dir: str, lib_dir: str) -> None:
-        self.info_dir = info_dir
+        self.info_dir = PurePosixPath(info_dir)
         self.lib_dir = lib_dir
         self.dest_info_dir = os.path.join(lib_dir, info_dir)
         self.record_path = os.path.join(self.dest_info_dir, "RECORD")
@@ -423,7 +422,10 @@ class _ScriptFileOperator(FileOperator):
         self._install_record = install_record
 
     def write_binary_file(self, path: str, data: bytes) -> None:
-        super().write_binary_file(path, data)
+        self.ensure_dir(os.path.dirname(path))
+        with _open_destination(path) as dest:
+            dest.write(data)
+
         self._install_record.record_bytes(path, data)
 
 
@@ -448,7 +450,8 @@ def _generate_file(path: str, file_mode: int) -> Generator[BinaryIO, None, None]
 def _write_recovery_record(wheel_zip: ZipFile, record: _WheelInstallRecord) -> None:
     """Write readable metadata and an uninstall record for files already written."""
     ensure_dir(record.dest_info_dir)
-    record.write_metadata("METADATA", wheel_zip.read(f"{record.info_dir}/METADATA"))
+    metadata = record.info_dir / "METADATA"
+    record.write_metadata("METADATA", wheel_zip.read(metadata.as_posix()))
 
     # Uninstall must not infer wrappers that were never generated.
     entry_points = os.path.join(record.dest_info_dir, "entry_points.txt")
@@ -517,6 +520,67 @@ def _compile_wheel_file(path: str) -> bool:
         return False
 
 
+def _wheel_files(
+    wheel_zip: ZipFile, wheel_path: str, scheme: Scheme, record: _WheelInstallRecord
+) -> Iterator[ZipBackedFile]:
+    """Yield files in installation order so relocated files replace root files."""
+    # The .data directory has the same name as .dist-info except for its suffix.
+    # https://packaging.python.org/en/latest/specifications/binary-distribution-format/#the-data-directory
+    data_dir = record.info_dir.with_suffix(".data").name
+    scheme_paths = {key: getattr(scheme, key) for key in SCHEME_KEYS}
+    data_files = []
+    scripts = []
+
+    # Looking up a member by name would select the last duplicate.
+    for member in wheel_zip.infolist():
+        if member.is_dir():
+            continue
+
+        path = wheel_member_path(wheel_zip, member)
+        parts = path.parts
+        if parts[0] == data_dir:
+            if len(parts) < 3:
+                raise InstallationError(
+                    f"Unexpected file in {wheel_path}: {member.filename!r}. "
+                    ".data directory contents should be named like: "
+                    "'<scheme key>/<path>'."
+                )
+
+            scheme_key = parts[1]
+            if scheme_key not in scheme_paths:
+                valid_scheme_keys = ", ".join(sorted(scheme_paths))
+                raise InstallationError(
+                    f"Unknown scheme key used in {wheel_path}: {scheme_key} "
+                    f"(for file {member.filename!r}). .data directory contents "
+                    f"should be in subdirectories named with a valid scheme "
+                    f"key ({valid_scheme_keys})"
+                )
+
+            base = scheme_paths[scheme_key]
+            parts = parts[2:]
+        else:
+            base = record.lib_dir
+            scheme_key = None
+
+        dest = os.path.join(base, *parts)
+        if not is_within_directory(base, dest):
+            raise InstallationError(
+                f"The wheel {wheel_path!r} has a file {dest!r} trying to install"
+                f" outside the target directory {base!r}"
+            )
+
+        file = ZipBackedFile(member, dest, wheel_zip, is_script=scheme_key == "scripts")
+        if file.is_script:
+            scripts.append(file)
+        elif scheme_key is not None:
+            data_files.append(file)
+        else:
+            yield file
+
+    yield from data_files
+    yield from scripts
+
+
 def _install_wheel(
     name: str,
     wheel_zip: ZipFile,
@@ -546,60 +610,6 @@ def _install_wheel(
     :raises UnsupportedWheel: If zipfile rejects a wheel member
     """
 
-    def assert_no_path_traversal(dest_dir_path: str, target_path: str) -> None:
-        if not is_within_directory(dest_dir_path, target_path):
-            message = (
-                "The wheel {!r} has a file {!r} trying to install"
-                " outside the target directory {!r}"
-            )
-            raise InstallationError(
-                message.format(wheel_path, target_path, dest_dir_path)
-            )
-
-    def make_root_scheme_file(member: ZipInfo) -> ZipBackedFile:
-        dest_path = os.path.join(record.lib_dir, os.path.normpath(member.filename))
-        assert_no_path_traversal(record.lib_dir, dest_path)
-        return ZipBackedFile(member, dest_path, wheel_zip)
-
-    scheme_paths = {key: getattr(scheme, key) for key in SCHEME_KEYS}
-
-    def make_data_scheme_file(member: ZipInfo) -> ZipBackedFile:
-        path = member.filename
-        normed_path = os.path.normpath(path)
-        try:
-            _, scheme_key, dest_subpath = normed_path.split(os.path.sep, 2)
-        except ValueError:
-            message = (
-                f"Unexpected file in {wheel_path}: {path!r}. .data directory"
-                " contents should be named like: '<scheme key>/<path>'."
-            )
-            raise InstallationError(message)
-
-        try:
-            scheme_path = scheme_paths[scheme_key]
-        except KeyError:
-            valid_scheme_keys = ", ".join(sorted(scheme_paths))
-            message = (
-                f"Unknown scheme key used in {wheel_path}: {scheme_key} "
-                f"(for file {path!r}). .data directory contents "
-                f"should be in subdirectories named with a valid scheme "
-                f"key ({valid_scheme_keys})"
-            )
-            raise InstallationError(message)
-
-        dest_path = os.path.join(scheme_path, dest_subpath)
-        assert_no_path_traversal(scheme_path, dest_path)
-        return ZipBackedFile(
-            member, dest_path, wheel_zip, is_script=scheme_key == "scripts"
-        )
-
-    # Keep each ZipInfo because a name lookup selects only the last duplicate.
-    members = (member for member in wheel_zip.infolist() if not member.is_dir())
-    root_members, data_members = partition(_is_data_scheme_path, members)
-    other_files, script_files = partition(
-        lambda file: file.is_script, map(make_data_scheme_file, data_members)
-    )
-
     distribution = get_wheel_distribution(
         FilesystemWheel(wheel_path),
         canonicalize_name(name),
@@ -609,30 +619,21 @@ def _install_wheel(
     def is_entrypoint_wrapper(file: ZipBackedFile) -> bool:
         # EP, EP.exe and EP-script.py are scripts generated for
         # entry point EP by setuptools
-        path = file.dest_path
-        name = os.path.basename(path)
-        if name.lower().endswith(".exe"):
-            matchname = name[:-4]
-        elif name.lower().endswith("-script.py"):
-            matchname = name[:-10]
-        elif name.lower().endswith(".pya"):
-            matchname = name[:-4]
-        else:
-            matchname = name
-        # Ignore setuptools-generated scripts
-        return matchname in console or matchname in gui
-
-    files = chain(
-        map(make_root_scheme_file, root_members),
-        other_files,
-        filterfalse(is_entrypoint_wrapper, script_files),
-    )
+        name = os.path.basename(file.dest_path)
+        for suffix in (".exe", "-script.py", ".pya"):
+            if name.lower().endswith(suffix):
+                name = name[: -len(suffix)]
+                break
+        return name in console or name in gui
 
     # File saves may unlink old files before creating replacements.
     record.started = True
     existing_parents = set()
     record_path = os.path.normcase(record.record_path)
-    for file in files:
+    for file in _wheel_files(wheel_zip, wheel_path, scheme, record):
+        if file.is_script and is_entrypoint_wrapper(file):
+            continue
+
         # Only publish pip's RECORD, even if a .data file maps to the same path.
         if os.path.normcase(file.dest_path) == record_path:
             continue
