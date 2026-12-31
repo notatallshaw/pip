@@ -4,7 +4,6 @@ import email.message
 import email.parser
 import logging
 import os
-import zipfile
 from collections.abc import Collection, Iterable, Iterator, Mapping
 from typing import (
     NamedTuple,
@@ -23,7 +22,7 @@ from pip._internal.exceptions import (
 )
 from pip._internal.utils.egg_link import egg_link_path_from_location
 from pip._internal.utils.misc import display_path, normalize_path
-from pip._internal.utils.wheel import iter_wheel_metadata_files
+from pip._internal.utils.wheel import WheelMetadata
 
 from .base import (
     BaseDistribution,
@@ -134,16 +133,12 @@ class Distribution(BaseDistribution):
         return cls(dist)
 
     @classmethod
-    def from_wheel_archive(
-        cls, archive: zipfile.ZipFile, name: str, location: str, info_dir: str
+    def from_wheel(
+        cls, wheel: WheelMetadata, name: str, location: str
     ) -> BaseDistribution:
-        files = {
-            path.as_posix(): contents
-            for path, contents in iter_wheel_metadata_files(archive, info_dir)
-        }
         dist = pkg_resources.DistInfoDistribution(
             location=location,
-            metadata=InMemoryMetadata(files, location),
+            metadata=InMemoryMetadata(wheel.files, location),
             project_name=name,
         )
         return cls(dist)

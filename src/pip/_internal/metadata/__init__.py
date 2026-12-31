@@ -4,10 +4,13 @@ import contextlib
 import functools
 import os
 import sys
+import zipfile
 from typing import TYPE_CHECKING, Literal, Protocol, cast
 
+from pip._internal.exceptions import InvalidWheel
 from pip._internal.utils.deprecation import deprecated
 from pip._internal.utils.misc import strtobool
+from pip._internal.utils.wheel import WheelMetadata, parse_wheel
 
 from .base import BaseDistribution, BaseEnvironment, FilesystemWheel, MemoryWheel, Wheel
 
@@ -23,6 +26,7 @@ __all__ = [
     "get_default_environment",
     "get_environment",
     "get_wheel_distribution",
+    "get_wheel_distribution_from_metadata",
     "select_backend",
 ]
 
@@ -144,7 +148,22 @@ def get_wheel_distribution(
 
     :param canonical_name: Normalized project name of the given wheel.
     """
-    return select_backend().Distribution.from_wheel(wheel, canonical_name)
+    try:
+        with wheel.as_zipfile() as archive:
+            metadata = parse_wheel(archive, canonical_name)
+    except zipfile.BadZipFile as e:
+        raise InvalidWheel(wheel.location, canonical_name) from e
+
+    return get_wheel_distribution_from_metadata(
+        metadata, canonical_name, wheel.location
+    )
+
+
+def get_wheel_distribution_from_metadata(
+    wheel: WheelMetadata, canonical_name: NormalizedName, location: str
+) -> BaseDistribution:
+    """Use the metadata already read from the open wheel during installation."""
+    return select_backend().Distribution.from_wheel(wheel, canonical_name, location)
 
 
 def get_metadata_distribution(

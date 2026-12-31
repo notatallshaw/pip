@@ -24,7 +24,7 @@ from pip._internal.metadata.base import (
 from pip._internal.utils.misc import normalize_path
 from pip._internal.utils.packaging import get_requirement
 from pip._internal.utils.temp_dir import TempDirectory
-from pip._internal.utils.wheel import iter_wheel_metadata_files
+from pip._internal.utils.wheel import WheelMetadata
 
 from ._compat import (
     BadMetadata,
@@ -112,12 +112,12 @@ class Distribution(BaseDistribution):
         return cls(dist, metadata_path.parent, None)
 
     @classmethod
-    def from_wheel_archive(
-        cls, archive: zipfile.ZipFile, name: str, location: str, info_dir: str
+    def from_wheel(
+        cls, wheel: WheelMetadata, name: str, location: str
     ) -> BaseDistribution:
-        files = dict(iter_wheel_metadata_files(archive, info_dir))
         path = pathlib.PurePosixPath(location)
-        dist = WheelDistribution(files, path / info_dir)
+        files = {pathlib.PurePosixPath(k): v for k, v in wheel.files.items()}
+        dist = WheelDistribution(files, path / wheel.info_dir)
         return cls(dist, dist.info_location, path)
 
     @property

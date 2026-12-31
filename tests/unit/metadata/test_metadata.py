@@ -22,6 +22,7 @@ from pip._internal.metadata.pkg_resources import (
     Distribution as PkgResourcesDistribution,
 )
 from pip._internal.models.direct_url import DIRECT_URL_METADATA_NAME
+from pip._internal.utils.wheel import parse_wheel
 
 from tests.lib.wheel import RECORD_FILENAMES, make_wheel, record_text
 
@@ -57,10 +58,21 @@ def test_wheel_metadata_excludes_record(
     wheel_path = make_wheel(
         "simple",
         "1.0",
-        extra_metadata_files={"./RECORD": "stale.dat,,\n", "licenses/RECORD": "text"},
+        wheel_metadata=None,
+        extra_metadata_files={
+            "./WHEEL": "Wheel-Version: 1.0\n",
+            "./RECORD": "stale.dat,,\n",
+            "licenses/RECORD": "text",
+        },
     ).save_to_dir(tmp_path)
 
-    dist = backend.from_wheel(FilesystemWheel(wheel_path), "simple")
+    # A bad CRC exposes even a read that discards the RECORD contents.
+    path = Path(wheel_path)
+    path.write_bytes(path.read_bytes().replace(b"stale.dat", b"wrong.dat", 1))
+
+    with FilesystemWheel(wheel_path).as_zipfile() as archive:
+        wheel = parse_wheel(archive, "simple")
+    dist = backend.from_wheel(wheel, "simple", wheel_path)
 
     assert dist.raw_name == "simple"
     assert dist.read_text("licenses/RECORD") == "text"

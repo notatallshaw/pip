@@ -82,7 +82,7 @@ def test_wheel_metadata_fails_missing_wheel(tmpdir: Path, zip_dir: _ZipDir) -> N
     dist_info_dir.joinpath("METADATA").touch()
 
     with pytest.raises(UnsupportedWheel) as e:
-        wheel.wheel_metadata(zip_dir(tmpdir), dist_info_dir.name)
+        wheel.parse_wheel(zip_dir(tmpdir), "simple")
     assert "could not read" in str(e.value)
 
 
@@ -93,7 +93,7 @@ def test_wheel_metadata_fails_on_bad_encoding(tmpdir: Path, zip_dir: _ZipDir) ->
     dist_info_dir.joinpath("WHEEL").write_bytes(b"\xff")
 
     with pytest.raises(UnsupportedWheel) as e:
-        wheel.wheel_metadata(zip_dir(tmpdir), dist_info_dir.name)
+        wheel.parse_wheel(zip_dir(tmpdir), "simple")
     assert "error decoding" in str(e.value)
 
 

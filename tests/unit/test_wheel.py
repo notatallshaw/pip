@@ -240,6 +240,48 @@ def test_record_matches_installed_files(tmp_path: Path, record: bytes | None) ->
     assert read_record(info / "RECORD") == sorted(expected)
 
 
+def test_wheel_without_metadata_is_rejected(tmp_path: Path) -> None:
+    path = make_wheel("sample", "1.0", metadata=None).save_to_dir(tmp_path)
+    scheme = get_scheme("sample", home=str(tmp_path / "installed"))
+
+    with pytest.raises(InstallationError):
+        wheel.install_wheel("sample", path, scheme, "sample")
+
+    assert not Path(scheme.purelib).exists()
+
+
+@pytest.mark.parametrize("rollback_on_error", [False, True])
+def test_failed_install_records_only_written_files(
+    tmp_path: Path, rollback_on_error: bool
+) -> None:
+    path = make_wheel(
+        "sample",
+        "1.0",
+        extra_files={"sample.py": "value = 42"},
+        extra_data_files={"scripts/tool": "script"},
+    ).save_to_dir(tmp_path)
+    scheme = get_scheme("sample", home=str(tmp_path / "installed"))
+    existing = Path(scheme.scripts) / "tool"
+    existing.mkdir(parents=True)
+
+    with pytest.raises(OSError):
+        wheel.install_wheel(
+            "sample", path, scheme, "sample", rollback_on_error=rollback_on_error
+        )
+
+    assert existing.is_dir()
+    if rollback_on_error:
+        assert not (Path(scheme.purelib) / "sample.py").exists()
+        return
+
+    assert (Path(scheme.purelib) / "sample.py").read_text() == "value = 42"
+    rows = read_record(Path(scheme.purelib) / "sample-1.0.dist-info/RECORD")
+    assert "sample.py" in {row.path for row in rows}
+    assert wheel._fs_to_record_path(str(existing), scheme.purelib) not in {
+        row.path for row in rows
+    }
+
+
 def test_bad_empty_member_preserves_existing_file(tmp_path: Path) -> None:
     package = make_wheel("sample", "1.0", extra_files={"empty.dat": b""})
 
@@ -279,7 +321,7 @@ def test_corrupt_compressed_member(tmp_path: Path) -> None:
     assert not (Path(scheme.purelib) / "broken.dat").exists()
 
 
-def test_corrupt_last_block_removes_partial_file(tmp_path: Path) -> None:
+def test_corrupt_last_block_records_partial_file(tmp_path: Path) -> None:
     # Put the damaged bytes beyond the first copy block.
     payload = b"x" * FILE_CHUNK_SIZE + b"tail"
     package = make_wheel("sample", "1.0", extra_files={"large.dat": payload})
@@ -290,7 +332,9 @@ def test_corrupt_last_block_removes_partial_file(tmp_path: Path) -> None:
     with pytest.raises(InstallationError, match=r"large\.dat"):
         wheel.install_wheel("sample", str(path), scheme, "sample")
 
-    assert not (Path(scheme.purelib) / "large.dat").exists()
+    assert (Path(scheme.purelib) / "large.dat").is_file()
+    rows = read_record(Path(scheme.purelib) / "sample-1.0.dist-info/RECORD")
+    assert Record("large.dat", "", "") in rows
 
 
 @pytest.mark.parametrize("kind", ["hardlink", "symlink", "dangling"])
@@ -411,8 +455,10 @@ def test_blocked_copy_records_only_written_files(
     path = make_wheel(
         "sample",
         "1.0",
+        metadata=None,
         extra_files={
             "sample/a_source.py": "value = 42\n",
+            "./sample-1.0.dist-info/METADATA": "Name: sample\nVersion: 1.0\n",
             "sample/z_foreign.py": "value = 43\n",
         },
     ).save_to_dir(tmp_path)
@@ -882,6 +928,7 @@ class TestInstallUnpackedWheel:
         wheel_path = make_wheel(
             "simple", "0.1.0", entry_points={entrypoint_type: [entrypoint]}
         ).save_to_dir(tmpdir)
+
         with pytest.raises(InstallationError):
             wheel.install_wheel(
                 "simple",
@@ -889,6 +936,8 @@ class TestInstallUnpackedWheel:
                 scheme=self.scheme,
                 req_description="simple",
             )
+
+        assert not Path(self.scheme.purelib).exists()
 
     @pytest.mark.parametrize("bad_name", ["../../outside", "..", "."])
     @pytest.mark.parametrize("entry_point_type", ["console_scripts", "gui_scripts"])

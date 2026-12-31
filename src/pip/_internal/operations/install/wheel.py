@@ -18,7 +18,7 @@ from collections.abc import Collection, Generator, Iterator, Sequence
 from dataclasses import dataclass, field
 from email.message import Message
 from importlib.util import cache_from_source
-from itertools import starmap
+from itertools import chain, starmap
 from pathlib import Path, PurePosixPath
 from typing import IO, Any, BinaryIO, cast
 from zipfile import ZipFile, ZipInfo
@@ -33,7 +33,10 @@ from pip._internal.exceptions import (
     UnsupportedWheel,
 )
 from pip._internal.locations import get_major_minor_version
-from pip._internal.metadata import BaseDistribution, select_backend
+from pip._internal.metadata import (
+    BaseDistribution,
+    get_wheel_distribution_from_metadata,
+)
 from pip._internal.models.direct_url import DIRECT_URL_METADATA_NAME, DirectUrl
 from pip._internal.models.scheme import SCHEME_KEYS, Scheme
 from pip._internal.utils.compat import WINDOWS
@@ -49,7 +52,7 @@ from pip._internal.utils.unpacking import (
     set_extracted_file_to_default_mode_plus_executable,
     zip_item_is_executable,
 )
-from pip._internal.utils.wheel import WHEEL_READ_ERRORS, parse_wheel, wheel_member_path
+from pip._internal.utils.wheel import WHEEL_READ_ERRORS, parse_wheel, wheel_member_parts
 
 logger = logging.getLogger(__name__)
 
@@ -355,12 +358,6 @@ class PipScriptMaker(ScriptMaker):
             sys.exit(%(func)s())
 """)
 
-    def make(
-        self, specification: str, options: dict[str, Any] | None = None
-    ) -> list[str]:
-        _raise_for_invalid_entrypoint(specification, self.target_dir)
-        return super().make(specification, options)
-
 
 class _WheelInstallRecord:
     """Track the files pip writes for installation, recovery and rollback."""
@@ -417,6 +414,7 @@ class _ScriptFileOperator(FileOperator):
     def write_binary_file(self, path: str, data: bytes) -> None:
         self.ensure_dir(os.path.dirname(path))
         with _open_destination(path) as dest:
+            self._install_record.files[path] = ("", "")
             dest.write(data)
 
         self._install_record.record_bytes(path, data)
@@ -442,35 +440,35 @@ def _generate_file(
         raise
 
 
-def _write_recovery_record(wheel_zip: ZipFile, record: _WheelInstallRecord) -> None:
+def _write_recovery_record(metadata: bytes, record: _WheelInstallRecord) -> None:
     """Write readable metadata and an uninstall record for files already written."""
     ensure_dir(record.dest_info_dir)
-    metadata = record.info_dir / "METADATA"
-    record.write_metadata("METADATA", wheel_zip.read(metadata.as_posix()))
+    record.write_metadata("METADATA", metadata)
 
     # Uninstall must not infer wrappers that were never generated.
     entry_points = os.path.join(record.dest_info_dir, "entry_points.txt")
-    with contextlib.suppress(FileNotFoundError):
-        os.unlink(entry_points)
-    record.files.pop(entry_points, None)
+    if entry_points in record.files:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(entry_points)
+        del record.files[entry_points]
 
     record.write_record(recovery=True)
 
 
 @contextlib.contextmanager
 def _record_wheel_installation(
-    wheel_zip: ZipFile,
+    metadata: bytes,
     name: str,
     record: _WheelInstallRecord,
     *,
     rollback_on_error: bool,
 ) -> Generator[None, None, None]:
-    """Recover writes interrupted by blocked imports."""
+    """Remove failed writes or make an interrupted installation uninstallable."""
     try:
         yield
-    except BlockedImportError as error:
+    except Exception as error:
         if rollback_on_error:
-            # Remove replacement files before the previous installation is restored.
+            # Undo writes before the caller restores any previous installation.
             try:
                 for path in record.files:
                     with contextlib.suppress(FileNotFoundError):
@@ -488,18 +486,24 @@ def _record_wheel_installation(
 
             raise
 
+        if not record.files and not isinstance(error, BlockedImportError):
+            raise
+
         try:
-            _write_recovery_record(wheel_zip, record)
+            _write_recovery_record(metadata, record)
         except (OSError, BlockedImportError) as recovery_error:
-            raise BlockedImportError(
+            raise InstallationError(
                 f"Could not write recovery metadata for {name!r} at "
                 f"{record.dest_info_dir!r}: {recovery_error}\n{error}"
             ) from recovery_error
 
-        raise BlockedImportError(
-            f"Installation of {name!r} was interrupted and the package may be "
-            f"corrupt. Run 'pip uninstall {name}' to remove it. {error}"
-        ) from error
+        if isinstance(error, BlockedImportError):
+            raise BlockedImportError(
+                f"Installation of {name!r} was interrupted and the package may be "
+                f"corrupt. Run 'pip uninstall {name}' to remove it. {error}"
+            ) from error
+
+        raise
 
 
 def _compile_wheel_file(path: str) -> bool:
@@ -527,8 +531,7 @@ def _wheel_files(
         if member.is_dir():
             continue
 
-        path = wheel_member_path(wheel_zip, member)
-        parts = path.parts
+        parts = wheel_member_parts(wheel_zip, member)
         if parts[0] == data_dir:
             if len(parts) < 3:
                 raise InstallationError(
@@ -610,14 +613,13 @@ def _install_wheel_files(
             record.files[file.dest_path] = file.save()
         except WHEEL_READ_ERRORS as error:
             if file.written:
-                with contextlib.suppress(FileNotFoundError):
-                    os.unlink(file.dest_path)
+                record.files[file.dest_path] = ("", "")
 
             raise UnsupportedWheel(
                 f"Could not read {file.member.filename!r} from "
                 f"{wheel_zip.filename!r}: {error}"
             ) from error
-        except BlockedImportError:
+        except Exception:
             if file.written:
                 record.files[file.dest_path] = ("", "")
             raise
@@ -644,8 +646,8 @@ def _compile_wheel_files(record: _WheelInstallRecord) -> None:
 
 
 def _generate_scripts(
-    console: dict[str, str],
-    gui: dict[str, str],
+    console: list[str],
+    gui: list[str],
     scripts_dir: str,
     record: _WheelInstallRecord,
     *,
@@ -678,13 +680,8 @@ def _generate_scripts(
     # See https://bitbucket.org/pypa/distlib/issue/32/
     maker.set_mode = True
 
-    # Generate the console and GUI entry points specified in the wheel
-    scripts_to_generate = get_console_script_specs(console)
-
-    gui_scripts_to_generate = list(starmap("{} = {}".format, gui.items()))
-
-    generated_console_scripts = maker.make_multiple(scripts_to_generate)
-    maker.make_multiple(gui_scripts_to_generate, {"gui": True})
+    generated_console_scripts = maker.make_multiple(console)
+    maker.make_multiple(gui, {"gui": True})
 
     if warn_script_location:
         msg = message_about_scripts_not_on_PATH(generated_console_scripts)
@@ -716,25 +713,32 @@ def install_wheel(
 ) -> None:
     """Install a wheel and record the files written to the target scheme."""
     with ZipFile(wheel_path) as archive, req_error_context(req_description):
-        info_dir, metadata = parse_wheel(archive, name)
-        lib_dir = scheme.purelib if wheel_root_is_purelib(metadata) else scheme.platlib
-        distribution = select_backend().Distribution.from_wheel_archive(
-            archive, canonicalize_name(name), wheel_path, info_dir
+        wheel = parse_wheel(archive, name)
+        lib_dir = (
+            scheme.purelib if wheel_root_is_purelib(wheel.metadata) else scheme.platlib
+        )
+        distribution = get_wheel_distribution_from_metadata(
+            wheel, canonicalize_name(name), wheel_path
         )
         console, gui = get_entrypoints(distribution)
 
-        # Preparation must leave an existing installation alone if an import fails.
-        record = _WheelInstallRecord(info_dir, lib_dir)
+        # Validate all launchers before writing any files into the environment.
+        console_scripts = get_console_script_specs(console)
+        gui_scripts = list(starmap("{} = {}".format, gui.items()))
+        for spec in chain(console_scripts, gui_scripts):
+            _raise_for_invalid_entrypoint(spec, scheme.scripts)
+
+        record = _WheelInstallRecord(wheel.info_dir, lib_dir)
         with _record_wheel_installation(
-            archive, name, record, rollback_on_error=rollback_on_error
+            wheel.files["METADATA"], name, record, rollback_on_error=rollback_on_error
         ):
             _install_wheel_files(archive, scheme, record, console.keys() | gui.keys())
             if pycompile:
                 _compile_wheel_files(record)
 
             _generate_scripts(
-                console,
-                gui,
+                console_scripts,
+                gui_scripts,
                 scheme.scripts,
                 record,
                 script_executable=script_executable,
