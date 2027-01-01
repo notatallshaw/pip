@@ -1,0 +1,104 @@
+"""Pass original requirement provenance back to pip's error renderer."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from typing import TYPE_CHECKING
+
+from pip._vendor.nab_resolver.errors import ResolutionError
+from pip._vendor.nab_resolver.proofs import select_dependency_causes
+
+from pip._internal.exceptions import InstallationError
+
+from ..candidates import ExtrasCandidate
+from ..models import Candidate, Requirement
+from ..requirements import UnsatisfiableRequirement
+
+if TYPE_CHECKING:
+    from pip._vendor.nab_candidates.file_search import FileSearchProvider
+    from pip._vendor.nab_resolver.root import RootPackage
+    from pip._vendor.nab_resolver.types import RangeProtocol
+    from pip._vendor.packaging.ranges import VersionRange
+    from pip._vendor.packaging.requirements import Requirement as PinDeclaration
+
+    from pip._internal.resolution.nab.catalogue import (
+        CatalogueCandidate,
+        PipCandidateCatalogue,
+    )
+
+
+def native_requirement_causes(
+    catalogue: PipCandidateCatalogue,
+    proxy: FileSearchProvider[CatalogueCandidate, VersionRange, PinDeclaration],
+    *,
+    parent: str | RootPackage | None,
+    child: str,
+    parent_range: RangeProtocol[int] | None,
+) -> Iterator[tuple[Requirement, Candidate | None]]:
+    """Recover the original requirements represented by one proof cause."""
+    if parent is None:
+        yield from (
+            (req, None) for req in catalogue.collected.requirements if req.name == child
+        )
+        return
+
+    if not isinstance(parent, str) or parent_range is None:
+        return
+
+    for choice in proxy.matching_candidates(parent, parent_range):
+        data = catalogue.facts.get(choice)
+        if data is None:
+            continue
+
+        candidate = data.pip_candidate
+        if isinstance(candidate, ExtrasCandidate) and candidate.base.name == child:
+            base_requirement = catalogue.factory.make_requirement_from_candidate(
+                candidate.base
+            )
+            yield (base_requirement, candidate)
+
+        for requirement in data.requirements:
+            if requirement.name != child:
+                continue
+
+            yield (requirement, candidate)
+
+            # A rejected URL still needs its conflicting mandatory source.
+            if (
+                isinstance(requirement, UnsatisfiableRequirement)
+                and requirement.source_requirement is not None
+            ):
+                yield from (
+                    (root, None)
+                    for root in catalogue.collected.requirements
+                    if root.name == child and root.get_candidate_lookup()[0] is not None
+                )
+
+
+def catalogue_installation_error(
+    error: ResolutionError,
+    proxy: FileSearchProvider[CatalogueCandidate, VersionRange, PinDeclaration],
+    catalogue: PipCandidateCatalogue,
+) -> Exception:
+    """Render a prepared-query failure using pip's original declarations."""
+    selected = select_dependency_causes(
+        proxy.project_requirements(error.incompatibility, left_first=False)
+    )
+    records = [
+        record
+        for cause in selected
+        if isinstance(cause.package, str)
+        for record in native_requirement_causes(
+            catalogue,
+            proxy,
+            parent=cause.parent,
+            child=cause.package,
+            parent_range=cause.parent_range,
+        )
+    ]
+    if not records:
+        return InstallationError("No solution satisfies the requirements.")
+
+    return catalogue.factory.get_installation_error(
+        records, catalogue.collected.constraints
+    )

@@ -183,6 +183,8 @@ drop = [
   "bin/",
   # interpreter and OS specific msgpack libs
   "msgpack/*.so",
+  # Keep nab's conformance tests out of the installed wheel.
+  "nab_resolver/testing.py",
   # unneeded parts of setuptools
   "easy_install.py",
   "setuptools",
