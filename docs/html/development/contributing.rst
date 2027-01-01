@@ -20,6 +20,11 @@ should read and follow the project `AI policy`_.
 Submitting Pull Requests
 ========================
 
+Unless you're a pip maintainer or triager, discuss the change on the
+issue and wait for it to be assigned to you. Link the issue in your
+pull request description with ``Fixes #1234``, using your issue number.
+See the `contribution guidelines`_ for details.
+
 Submit pull requests against the ``main`` branch, providing a good
 description of what you're doing and why. You must have legal permission to
 distribute any code you contribute to pip and it must be available under the
@@ -78,14 +83,9 @@ NEWS Entries
 The ``NEWS.rst`` file is managed using `towncrier`_ and all non trivial changes
 must be accompanied by a news entry.
 
-To add an entry to the news file, first you need to have created an issue
-describing the change you want to make. A Pull Request itself *may* function as
-such, but it is preferred to have a dedicated issue (for example, in case the
-PR ends up rejected due to code quality reasons).
-
-Once you have an issue or pull request, you take the number and you create a
-file inside of the ``news/`` directory, named after that issue number with a
-"type" of ``removal``, ``feature``, ``bugfix``, or ``doc`` associated with it.
+Use the issue number for the news entry. If there's no issue, use the pull
+request number. Create a file in ``news/`` with the number and the type of
+change (``removal``, ``feature``, ``bugfix`` or ``doc``).
 
 If your issue or PR number is ``1234`` and this change is fixing a bug,
 then you would create a file ``news/1234.bugfix.rst``. PRs can span multiple
@@ -276,6 +276,7 @@ will initiate a vote among the existing maintainers.
     - CI Administration capabilities
     - ReadTheDocs Administration capabilities
 
+.. _`contribution guidelines`: https://github.com/pypa/pip/blob/main/.github/CONTRIBUTING.md#before-you-open-a-pull-request
 .. _`AI policy`: https://github.com/pypa/pip/blob/main/AI_POLICY.md
 .. _`Studies have shown`: https://smartbear.com/learn/code-review/best-practices-for-peer-code-review/
 .. _`resolve merge conflicts`: https://help.github.com/articles/resolving-a-merge-conflict-using-the-command-line

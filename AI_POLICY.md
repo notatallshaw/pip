@@ -71,7 +71,7 @@ In practice, this means:
   "An LLM wrote it" is *not* an acceptable response to questions or critique.
   If you cannot explain and defend the changes you submit, do not submit them and open a high-quality bug report or feature request instead.
 
-- Before you open a pull request, read the discussions on related issues and pull requests, including closed ones.
+- [Before you open a pull request](.github/CONTRIBUTING.md#before-you-open-a-pull-request), read the discussions on related issues and pull requests, including closed ones.
   Do not open a pull request for work someone else is already doing or for an approach we've ruled out.
   If you're unsure whether we'd welcome your change, ask us in the existing discussion first.
   Only humans may take part in these discussions.

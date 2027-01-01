@@ -1,0 +1,30 @@
+name: Validate the issue assignment query
+
+on:
+  pull_request:
+    paths:
+      - .github/scripts/check_issue_assignment.graphql
+      - .github/scripts/validate_issue_assignment.py
+      - .github/workflows/validate-issue-assignment.yml
+  schedule:
+    - cron: '17 5 * * MON'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    name: Validate against GitHub's GraphQL schema
+    if: github.event_name != 'schedule' || github.repository == 'pypa/pip'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: pipx run .github/scripts/validate_issue_assignment.py
