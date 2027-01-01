@@ -14,8 +14,8 @@ import sys
 import textwrap
 import warnings
 from base64 import urlsafe_b64encode
-from collections.abc import Collection, Generator, Iterator, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Collection, Generator, Iterable, Iterator, Sequence
+from dataclasses import dataclass
 from email.message import Message
 from importlib.util import cache_from_source
 from itertools import chain, starmap
@@ -60,13 +60,6 @@ logger = logging.getLogger(__name__)
 def _record_fields(digest: bytes, size: int) -> tuple[str, str]:
     encoded = urlsafe_b64encode(digest).decode("ascii").rstrip("=")
     return f"sha256={encoded}", str(size)
-
-
-def csv_io_kwargs(mode: str) -> dict[str, Any]:
-    """Return keyword arguments to properly open a CSV file
-    in the given mode.
-    """
-    return {"mode": mode, "newline": "", "encoding": "utf-8"}
 
 
 def wheel_root_is_purelib(metadata: Message) -> bool:
@@ -161,25 +154,20 @@ def message_about_scripts_not_on_PATH(scripts: Sequence[str]) -> str | None:
 
 
 def _fs_to_record_path(path: str, lib_dir: str) -> str:
-    """Return the path to write in the installed RECORD.
-
-    Prefer forward slashes and paths relative to the library directory.
-    Windows needs absolute paths across drives or shares. Keep native
-    absolute paths when an extended-length path would require "..".
-    """
-    if not WINDOWS:
-        return os.path.relpath(path, lib_dir)
-
-    if path.startswith("\\\\?\\"):
+    """Prefer paths relative to the library directory in the installed RECORD."""
+    # Windows does not expand ".." or convert "/" in extended-length paths.
+    if WINDOWS and path.startswith("\\\\?\\"):
         try:
-            relative = Path(path).relative_to(lib_dir)
+            return Path(path).relative_to(lib_dir).as_posix()
         except ValueError:
             return path
-        return relative.as_posix()
 
-    with contextlib.suppress(ValueError):
-        path = os.path.relpath(path, lib_dir)
-    return Path(path).as_posix()
+    try:
+        record_path = os.path.relpath(path, lib_dir)
+    except ValueError:
+        # Paths on different Windows drives or shares must stay absolute.
+        record_path = path
+    return record_path.replace(os.sep, "/")
 
 
 def get_console_script_specs(console: dict[str, str]) -> list[str]:
@@ -257,22 +245,13 @@ def get_console_script_specs(console: dict[str, str]) -> list[str]:
     return scripts_to_generate
 
 
-def _open_destination(path: str) -> BinaryIO:
-    """Replace the destination file without truncating a mapped library."""
-    # On Windows even exclusive creation can follow a dangling symlink.
-    if os.path.lexists(path):
-        os.unlink(path)
-
-    return open(path, "xb")
-
-
 @dataclass(slots=True)
 class ZipBackedFile:
     member: ZipInfo
     dest_path: str
     zip_file: ZipFile
+    record: _WheelInstallRecord
     is_script: bool = False
-    written: bool = field(default=False, init=False)
 
     def _first_block(self, source: IO[bytes]) -> bytes:
         if not self.is_script:
@@ -288,7 +267,7 @@ class ZipBackedFile:
 
         return b"#!" + os.fsencode(sys.executable) + os.linesep.encode("ascii")
 
-    def save(self) -> tuple[str, str]:
+    def save(self) -> None:
         """Copy the file and hash the bytes installed, including any new shebang."""
         try:
             source = self.zip_file.open(self.member)
@@ -304,8 +283,7 @@ class ZipBackedFile:
             block = self._first_block(source)
             digest = hashlib.sha256()
             size = 0
-            with _open_destination(self.dest_path) as dest:
-                self.written = True
+            with self.record.open_destination(self.dest_path) as dest:
                 while block:
                     size += dest.write(block)
                     digest.update(block)
@@ -314,7 +292,7 @@ class ZipBackedFile:
         if zip_item_is_executable(self.member):
             set_extracted_file_to_default_mode_plus_executable(self.dest_path)
 
-        return _record_fields(digest.digest(), size)
+        self.record.files[self.dest_path] = _record_fields(digest.digest(), size)
 
 
 class MissingCallableSuffix(InstallationError):
@@ -359,6 +337,15 @@ class PipScriptMaker(ScriptMaker):
 """)
 
 
+def _file_key(path: str) -> tuple[int, int] | str:
+    """Keep separate paths when the filesystem cannot supply a file ID."""
+    try:
+        stat = os.lstat(path)
+    except OSError:
+        return path
+    return (stat.st_dev, stat.st_ino) if stat.st_ino else path
+
+
 class _WheelInstallRecord:
     """Track the files pip writes for installation, recovery and rollback."""
 
@@ -369,17 +356,41 @@ class _WheelInstallRecord:
         self.record_path = os.path.join(self.dest_info_dir, "RECORD")
         self.file_mode = 0o666 & ~current_umask()
 
-        # A .data file can replace a file from the wheel root. Keep the last write.
+        # Keep paths in order of their last write, including .data replacements.
         self.files: dict[str, tuple[str, str]] = {}
+        self._check_aliases = False
+
+    def check_destination(self, path: str) -> bool:
+        """Check for an existing file before writing to this destination."""
+        # A previous write may have used another name for this file. Avoid
+        # looking up file IDs on installations with no such replacements.
+        exists = os.path.lexists(path)
+        if exists and path not in self.files:
+            self._check_aliases = True
+        return exists
+
+    def open_destination(self, path: str) -> BinaryIO:
+        """Replace the file without truncating a mapped library."""
+        # On Windows even exclusive creation can follow a dangling symlink.
+        if self.check_destination(path):
+            os.unlink(path)
+            self.files.pop(path, None)
+
+        # Track partial copies and scripts as soon as the file exists.
+        dest = open(path, "xb")
+        self.files[path] = ("", "")
+        return dest
 
     def record_bytes(self, path: str, contents: bytes) -> None:
+        self.files.pop(path, None)
         self.files[path] = _record_fields(
             hashlib.sha256(contents).digest(), len(contents)
         )
 
     def write_metadata(self, name: str, contents: bytes) -> None:
         path = os.path.join(self.dest_info_dir, name)
-        if not contents and not os.path.lexists(path):
+        exists = self.check_destination(path)
+        if not contents and not exists:
             # A new empty marker is complete as soon as it exists.
             Path(path).touch(exist_ok=False)
         else:
@@ -388,20 +399,36 @@ class _WheelInstallRecord:
 
         self.record_bytes(path, contents)
 
+    def installed_paths(self, *, include_record: bool = False) -> Iterable[str]:
+        """Return the last path used for each file on disk."""
+        paths: Iterable[str] = self.files
+        if include_record:
+            self.check_destination(self.record_path)
+            paths = chain(paths, (self.record_path,))
+
+        if not self._check_aliases:
+            return paths
+
+        # Look up identities after extraction. Replacing a file changes its inode.
+        return {_file_key(path): path for path in paths}.values()
+
     def write_record(self, *, recovery: bool = False) -> None:
         """Publish one row per destination, leaving partial files unhashed."""
-        rows = {
-            _fs_to_record_path(path, self.lib_dir): ("", "") if recovery else fields
-            for path, fields in self.files.items()
-        }
-        rows[_fs_to_record_path(self.record_path, self.lib_dir)] = ("", "")
+        rows = []
+        for path in self.installed_paths(include_record=True):
+            name = _fs_to_record_path(path, self.lib_dir)
+            fields = (
+                ("", "") if recovery or path == self.record_path else self.files[path]
+            )
+            rows.append((name, *fields))
+        rows.sort()
 
         with _generate_file(
-            self.record_path, self.file_mode, **csv_io_kwargs("w")
+            self.record_path, self.file_mode, mode="w", newline="", encoding="utf-8"
         ) as record_file:
             # The CSV options open a text file, but _generate_file is typed as binary.
             writer = csv.writer(cast("IO[str]", record_file))
-            writer.writerows((path, *rows[path]) for path in sorted(rows))
+            writer.writerows(rows)
 
 
 class _ScriptFileOperator(FileOperator):
@@ -413,8 +440,7 @@ class _ScriptFileOperator(FileOperator):
 
     def write_binary_file(self, path: str, data: bytes) -> None:
         self.ensure_dir(os.path.dirname(path))
-        with _open_destination(path) as dest:
-            self._install_record.files[path] = ("", "")
+        with self._install_record.open_destination(path) as dest:
             dest.write(data)
 
         self._install_record.record_bytes(path, data)
@@ -563,7 +589,9 @@ def _wheel_files(
                 f"install outside the target directory {base!r}"
             )
 
-        file = ZipBackedFile(member, dest, wheel_zip, is_script=scheme_key == "scripts")
+        file = ZipBackedFile(
+            member, dest, wheel_zip, record, is_script=scheme_key == "scripts"
+        )
         if file.is_script:
             scripts.append(file)
         elif scheme_key is not None:
@@ -593,13 +621,13 @@ def _install_wheel_files(
     entry_points: Collection[str],
 ) -> None:
     existing_parents = set()
-    record_path = os.path.normcase(record.record_path)
     for file in _wheel_files(wheel_zip, scheme, record):
         if file.is_script and _is_entrypoint_wrapper(file, entry_points):
             continue
 
-        # Only publish pip's RECORD, even if a .data file maps to the same path.
-        if os.path.normcase(file.dest_path) == record_path:
+        # Skip the wheel's RECORD, including an exact replacement from .data.
+        # Other names for this destination are handled when writing RECORD.
+        if file.dest_path == record.record_path:
             continue
 
         # Create directories only for files we install. Empty directories
@@ -610,24 +638,17 @@ def _install_wheel_files(
             existing_parents.add(parent_dir)
 
         try:
-            record.files[file.dest_path] = file.save()
+            file.save()
         except WHEEL_READ_ERRORS as error:
-            if file.written:
-                record.files[file.dest_path] = ("", "")
-
             raise UnsupportedWheel(
                 f"Could not read {file.member.filename!r} from "
                 f"{wheel_zip.filename!r}: {error}"
             ) from error
-        except Exception:
-            if file.written:
-                record.files[file.dest_path] = ("", "")
-            raise
 
 
 def _compile_wheel_files(record: _WheelInstallRecord) -> None:
     # Compile each destination once, after any .data replacements.
-    sources = sorted(path for path in record.files if path.endswith(".py"))
+    sources = sorted(path for path in record.installed_paths() if path.endswith(".py"))
     if not sources:
         return
 
@@ -637,9 +658,14 @@ def _compile_wheel_files(record: _WheelInstallRecord) -> None:
     ):
         warnings.filterwarnings("ignore")
         for path in sources:
-            if os.path.isfile(path) and _compile_wheel_file(path):
-                pyc_path = cache_from_source(path)
+            if not os.path.isfile(path):
+                continue
+
+            pyc_path = cache_from_source(path)
+            record.check_destination(pyc_path)
+            if _compile_wheel_file(path):
                 assert os.path.exists(pyc_path)
+                record.files.pop(pyc_path, None)
                 record.files[pyc_path] = ("", "")
 
     logger.debug(stdout.getvalue())

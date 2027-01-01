@@ -45,12 +45,10 @@ def main() -> int:
     original_summary = install.installed_packages_summary
     original_shutdown = logging.shutdown
 
-    def save(self: ZipBackedFile) -> tuple[str, str]:
-        fields = original_save(self)
+    def save(self: ZipBackedFile) -> None:
+        original_save(self)
         if interrupt and self.member.filename.endswith("/__init__.py"):
             __import__("wave")
-
-        return fields
 
     @contextlib.contextmanager
     def cleanup() -> Iterator[None]:

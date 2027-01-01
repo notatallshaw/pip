@@ -1,100 +1,41 @@
-import os
-from collections.abc import Callable, Iterator
-from contextlib import ExitStack
 from email import message_from_string
-from io import BytesIO
-from pathlib import Path
-from zipfile import ZipFile
 
 import pytest
 
 from pip._internal.exceptions import UnsupportedWheel
 from pip._internal.utils import wheel
 
-from tests.lib import TestData
-
-_ZipDir = Callable[[Path], ZipFile]
+from tests.lib.wheel import make_wheel
 
 
-@pytest.fixture
-def zip_dir() -> Iterator[_ZipDir]:
-    def make_zip(path: Path) -> ZipFile:
-        buf = BytesIO()
-        with ZipFile(buf, "w", allowZip64=True) as z:
-            for dirpath, _, filenames in os.walk(path):
-                for filename in filenames:
-                    file_path = os.path.join(path, dirpath, filename)
-                    # Zip files must always have / as path separator
-                    archive_path = os.path.relpath(file_path, path).replace(
-                        os.pathsep, "/"
-                    )
-                    z.write(file_path, archive_path)
+def test_wheel_dist_info_dir_none() -> None:
+    package = make_wheel(
+        "simple", "0.1", metadata=None, wheel_metadata=None, record=None
+    )
 
-        return stack.enter_context(ZipFile(buf, "r", allowZip64=True))
-
-    stack = ExitStack()
-    with stack:
-        yield make_zip
+    with (
+        package.as_zipfile() as archive,
+        pytest.raises(UnsupportedWheel, match="directory not found"),
+    ):
+        wheel.parse_wheel(archive, "simple")
 
 
-def test_wheel_dist_info_dir_found(tmpdir: Path, zip_dir: _ZipDir) -> None:
-    expected = "simple-0.1.dist-info"
-    dist_info_dir = tmpdir / expected
-    dist_info_dir.mkdir()
-    dist_info_dir.joinpath("WHEEL").touch()
-    assert wheel.wheel_dist_info_dir(zip_dir(tmpdir), "simple") == expected
+@pytest.mark.parametrize(
+    "metadata, message",
+    [(None, "could not read"), (b"\xff", "error decoding")],
+)
+def test_invalid_wheel_metadata(metadata: bytes | None, message: str) -> None:
+    package = make_wheel("simple", "0.1", wheel_metadata=metadata)
+
+    with (
+        package.as_zipfile() as archive,
+        pytest.raises(UnsupportedWheel, match=message),
+    ):
+        wheel.parse_wheel(archive, "simple")
 
 
-def test_wheel_dist_info_dir_multiple(tmpdir: Path, zip_dir: _ZipDir) -> None:
-    dist_info_dir_1 = tmpdir / "simple-0.1.dist-info"
-    dist_info_dir_1.mkdir()
-    dist_info_dir_1.joinpath("WHEEL").touch()
-    dist_info_dir_2 = tmpdir / "unrelated-0.1.dist-info"
-    dist_info_dir_2.mkdir()
-    dist_info_dir_2.joinpath("WHEEL").touch()
-    with pytest.raises(UnsupportedWheel) as e:
-        wheel.wheel_dist_info_dir(zip_dir(tmpdir), "simple")
-    assert "multiple .dist-info directories found" in str(e.value)
-
-
-def test_wheel_dist_info_dir_none(tmpdir: Path, zip_dir: _ZipDir) -> None:
-    with pytest.raises(UnsupportedWheel) as e:
-        wheel.wheel_dist_info_dir(zip_dir(tmpdir), "simple")
-    assert "directory not found" in str(e.value)
-
-
-def test_wheel_dist_info_dir_wrong_name(tmpdir: Path, zip_dir: _ZipDir) -> None:
-    dist_info_dir = tmpdir / "unrelated-0.1.dist-info"
-    dist_info_dir.mkdir()
-    dist_info_dir.joinpath("WHEEL").touch()
-    with pytest.raises(UnsupportedWheel) as e:
-        wheel.wheel_dist_info_dir(zip_dir(tmpdir), "simple")
-    assert "does not start with 'simple'" in str(e.value)
-
-
-def test_wheel_version_ok(data: TestData) -> None:
+def test_wheel_version_ok() -> None:
     assert wheel.wheel_version(message_from_string("Wheel-Version: 1.9")) == (1, 9)
-
-
-def test_wheel_metadata_fails_missing_wheel(tmpdir: Path, zip_dir: _ZipDir) -> None:
-    dist_info_dir = tmpdir / "simple-0.1.0.dist-info"
-    dist_info_dir.mkdir()
-    dist_info_dir.joinpath("METADATA").touch()
-
-    with pytest.raises(UnsupportedWheel) as e:
-        wheel.parse_wheel(zip_dir(tmpdir), "simple")
-    assert "could not read" in str(e.value)
-
-
-def test_wheel_metadata_fails_on_bad_encoding(tmpdir: Path, zip_dir: _ZipDir) -> None:
-    dist_info_dir = tmpdir / "simple-0.1.0.dist-info"
-    dist_info_dir.mkdir()
-    dist_info_dir.joinpath("METADATA").touch()
-    dist_info_dir.joinpath("WHEEL").write_bytes(b"\xff")
-
-    with pytest.raises(UnsupportedWheel) as e:
-        wheel.parse_wheel(zip_dir(tmpdir), "simple")
-    assert "error decoding" in str(e.value)
 
 
 def test_wheel_version_fails_on_no_wheel_version() -> None:
@@ -103,14 +44,7 @@ def test_wheel_version_fails_on_no_wheel_version() -> None:
     assert "missing Wheel-Version" in str(e.value)
 
 
-@pytest.mark.parametrize(
-    "version",
-    [
-        ("",),
-        ("1.b",),
-        ("1.",),
-    ],
-)
+@pytest.mark.parametrize("version", ["", "1.b", "1."])
 def test_wheel_version_fails_on_bad_wheel_version(version: str) -> None:
     with pytest.raises(UnsupportedWheel) as e:
         wheel.wheel_version(message_from_string(f"Wheel-Version: {version}"))

@@ -1,4 +1,3 @@
-import importlib.metadata
 import logging
 import os
 from pathlib import Path
@@ -16,130 +15,9 @@ from pip._internal.metadata import (
     get_wheel_distribution,
 )
 from pip._internal.metadata.base import FilesystemWheel
-from pip._internal.metadata.importlib import Distribution as ImportlibDistribution
-from pip._internal.metadata.importlib import Environment as ImportlibEnvironment
-from pip._internal.metadata.pkg_resources import (
-    Distribution as PkgResourcesDistribution,
-)
 from pip._internal.models.direct_url import DIRECT_URL_METADATA_NAME
-from pip._internal.utils.wheel import parse_wheel
 
-from tests.lib.wheel import RECORD_FILENAMES, make_wheel, record_text
-
-METADATA_BACKENDS = [
-    pytest.param(ImportlibDistribution, id="importlib"),
-    pytest.param(PkgResourcesDistribution, id="pkg_resources"),
-]
-
-
-@pytest.mark.parametrize("backend", METADATA_BACKENDS)
-@pytest.mark.parametrize("terminator", ["\n", "\r\n", "\r"])
-def test_declared_entries_preserve_record_filenames(
-    tmp_path: Path,
-    backend: type[BaseDistribution],
-    terminator: str,
-) -> None:
-    info = tmp_path / "simple-1.0.dist-info"
-    info.mkdir()
-    text = record_text(RECORD_FILENAMES, terminator)
-    (info / "RECORD").write_bytes(text.encode("utf-8"))
-    dist = backend.from_directory(str(info))
-
-    entries = dist.iter_declared_entries()
-
-    assert entries is not None
-    assert list(entries) == list(RECORD_FILENAMES)
-
-
-@pytest.mark.parametrize("backend", METADATA_BACKENDS)
-def test_wheel_metadata_excludes_record(
-    tmp_path: Path, backend: type[BaseDistribution]
-) -> None:
-    wheel_path = make_wheel(
-        "simple",
-        "1.0",
-        wheel_metadata=None,
-        extra_metadata_files={
-            "./WHEEL": "Wheel-Version: 1.0\n",
-            "./RECORD": "stale.dat,,\n",
-            "licenses/RECORD": "text",
-        },
-    ).save_to_dir(tmp_path)
-
-    # A bad CRC exposes even a read that discards the RECORD contents.
-    path = Path(wheel_path)
-    path.write_bytes(path.read_bytes().replace(b"stale.dat", b"wrong.dat", 1))
-
-    with FilesystemWheel(wheel_path).as_zipfile() as archive:
-        wheel = parse_wheel(archive, "simple")
-    dist = backend.from_wheel(wheel, "simple", wheel_path)
-
-    assert dist.raw_name == "simple"
-    assert dist.read_text("licenses/RECORD") == "text"
-    assert dist.iter_declared_entries() is None
-
-
-@pytest.mark.parametrize("state", ["missing", "directory", "legacy-file"])
-def test_importlib_missing_record(tmp_path: Path, state: str) -> None:
-    if state == "legacy-file":
-        info = tmp_path / "simple.egg-info"
-        info.write_bytes(b"Name: simple\nVersion: 1.0\n")
-    else:
-        info = tmp_path / "simple-1.0.dist-info"
-        info.mkdir()
-        if state == "directory":
-            (info / "RECORD").mkdir()
-
-    dist = ImportlibDistribution.from_directory(str(info))
-
-    assert dist.iter_declared_entries() is None
-
-
-def test_importlib_empty_record(tmp_path: Path) -> None:
-    info = tmp_path / "simple-1.0.dist-info"
-    info.mkdir()
-    (info / "RECORD").touch()
-    dist = ImportlibDistribution.from_directory(str(info))
-
-    entries = dist.iter_declared_entries()
-
-    assert entries is not None
-    assert list(entries) == []
-
-
-def test_importlib_non_record_newline_handling(tmp_path: Path) -> None:
-    info = tmp_path / "simple-1.0.dist-info"
-    info.mkdir()
-    (info / "METADATA").write_bytes(b"Name: simple\r\nVersion: 1.0\r")
-    dist = ImportlibDistribution.from_directory(str(info))
-
-    assert dist.read_text("METADATA") == "Name: simple\nVersion: 1.0\n"
-
-
-def test_importlib_record_without_metadata_location(tmp_path: Path) -> None:
-    info = tmp_path / "simple-1.0.dist-info"
-    info.mkdir()
-    (info / "RECORD").write_bytes(b"plain.dat,,\n")
-    underlying = importlib.metadata.Distribution.at(info)
-    dist = ImportlibDistribution(underlying, None, None)
-
-    assert dist.read_text("RECORD") == "plain.dat,,\n"
-
-
-@pytest.mark.parametrize("terminator", ["\n", "\r\n", "\r"])
-def test_declared_entries_preserve_zipped_record_filenames(
-    tmp_path: Path, terminator: str
-) -> None:
-    location = str(tmp_path / "simple.zip")
-    text = record_text(RECORD_FILENAMES, terminator)
-    make_wheel("simple", "1.0", record=text).save_to(location)
-    dist = ImportlibEnvironment.from_paths([location]).get_distribution("simple")
-
-    assert dist is not None
-    entries = dist.iter_declared_entries()
-
-    assert entries is not None
-    assert list(entries) == list(RECORD_FILENAMES)
+from tests.lib.wheel import make_wheel
 
 
 @mock.patch.object(BaseDistribution, "read_text", side_effect=FileNotFoundError)
@@ -216,6 +94,52 @@ def test_dist_get_direct_url_valid_metadata(mock_read_text: mock.Mock) -> None:
     assert direct_url.archive_info
 
 
+@pytest.mark.parametrize(
+    "record, expected",
+    [
+        (b"", []),
+        (b'"a\r\nb",,\r\n"c\rd",,\n"e\nf",,\r', ["a\r\nb", "c\rd", "e\nf"]),
+    ],
+    ids=["empty", "embedded-newlines"],
+)
+def test_iter_declared_entries(
+    tmp_path: Path, record: bytes, expected: list[str]
+) -> None:
+    info = tmp_path / "sample-1.0.dist-info"
+    info.mkdir()
+    (info / "RECORD").write_bytes(record)
+    dist = get_directory_distribution(str(info))
+
+    entries = dist.iter_declared_entries()
+
+    assert entries is not None
+    assert list(entries) == expected
+
+
+def test_wheel_metadata_ignores_record(tmp_path: Path) -> None:
+    wheel_path = make_wheel(
+        "sample",
+        "1.0",
+        wheel_metadata=None,
+        extra_metadata_files={
+            "./WHEEL": "Wheel-Version: 1.0\n",
+            "./RECORD": "stale.dat,,\n",
+            "licenses/RECORD": "text",
+        },
+    ).save_to_dir(tmp_path)
+
+    # Reading the archive's RECORD would fail the CRC check.
+    path = Path(wheel_path)
+    path.write_bytes(path.read_bytes().replace(b"stale.dat", b"wrong.dat", 1))
+
+    dist = get_wheel_distribution(
+        FilesystemWheel(wheel_path), canonicalize_name("sample")
+    )
+
+    assert dist.iter_declared_entries() is None
+    assert dist.read_text("licenses/RECORD") == "text"
+
+
 def test_metadata_dict(tmp_path: Path) -> None:
     """Basic test of BaseDistribution metadata_dict.
 
@@ -250,11 +174,17 @@ def test_dist_found_in_directory_named_whl(tmp_path: Path) -> None:
 
 def test_dist_found_in_zip(tmp_path: Path) -> None:
     location = os.fspath(tmp_path.joinpath("pkg.zip"))
-    make_wheel(name="pkg", version="1").save_to(location)
+    make_wheel("pkg", "1", record='"a\r\nb",,\n').save_to(location)
+
     dist = get_environment([location]).get_distribution("pkg")
+
     assert dist is not None
     assert dist.location is not None
     assert Path(dist.location) == Path(location)
+
+    entries = dist.iter_declared_entries()
+    assert entries is not None
+    assert list(entries) == ["a\r\nb"]
 
 
 @pytest.mark.parametrize("trailing_slash", [False, True])

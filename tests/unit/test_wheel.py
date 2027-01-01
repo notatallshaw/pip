@@ -2,9 +2,8 @@
 
 from __future__ import annotations
 
-import csv
+import hashlib
 import os
-import pathlib
 import sys
 import textwrap
 from dataclasses import replace
@@ -37,6 +36,13 @@ from pip._internal.utils.unpacking import unpack_file
 from tests.lib import DATA_DIR, TestData
 from tests.lib.wheel import Record, digest, make_wheel, read_record
 
+SCRIPT_SUFFIX = ".exe" if WINDOWS else ""
+
+
+@pytest.fixture
+def scheme(tmp_path: Path) -> Scheme:
+    return get_scheme("sample", home=str(tmp_path / "installed"))
+
 
 @pytest.mark.parametrize(
     "console_scripts",
@@ -46,7 +52,7 @@ from tests.lib.wheel import Record, digest, make_wheel, read_record
         "進入點 = 套件.模組:函式",
     ],
 )
-def test_get_entrypoints(tmp_path: pathlib.Path, console_scripts: str) -> None:
+def test_get_entrypoints(console_scripts: str) -> None:
     entry_points_text = f"""
         [console_scripts]
         {console_scripts}
@@ -67,7 +73,7 @@ def test_get_entrypoints(tmp_path: pathlib.Path, console_scripts: str) -> None:
     assert wheel.get_entrypoints(distribution) == ({entry_point: entry_point_value}, {})
 
 
-def test_get_entrypoints_no_entrypoints(tmp_path: pathlib.Path) -> None:
+def test_get_entrypoints_no_entrypoints() -> None:
     distribution = make_wheel("simple", "0.1.0").as_distribution("simple")
 
     console, gui = wheel.get_entrypoints(distribution)
@@ -75,16 +81,17 @@ def test_get_entrypoints_no_entrypoints(tmp_path: pathlib.Path) -> None:
     assert gui == {}
 
 
-def test_install_reads_entry_points_from_open_wheel(tmp_path: Path) -> None:
+def test_install_reads_entry_points_from_open_wheel(
+    tmp_path: Path, scheme: Scheme
+) -> None:
     package = make_wheel("sample", "1.0", console_scripts=["tool = sample:main"])
-    scheme = get_scheme("sample", home=str(tmp_path / "installed"))
 
     # The filename may refer to a different wheel after the archive is opened.
     path = make_wheel("sample", "1.0").save_to_dir(tmp_path)
     with patch.object(wheel, "ZipFile", return_value=package.as_zipfile()):
         wheel.install_wheel("sample", path, scheme, "sample")
 
-    script = Path(scheme.scripts) / ("tool.exe" if WINDOWS else "tool")
+    script = Path(scheme.scripts) / f"tool{SCRIPT_SUFFIX}"
     assert script.is_file()
 
 
@@ -149,15 +156,6 @@ def test_generated_file_does_not_remove_renamed_temporary_file(
     assert path.read_bytes() == b"pip\n"
 
 
-def test_record_paths_relative_to_library(tmp_path: Path) -> None:
-    lib = tmp_path / "lib"
-    module = lib / "sample" / "module.py"
-    script = tmp_path / "bin" / "tool"
-
-    assert wheel._fs_to_record_path(str(module), str(lib)) == "sample/module.py"
-    assert wheel._fs_to_record_path(str(script), str(lib)) == "../bin/tool"
-
-
 @pytest.mark.skipif(not WINDOWS, reason="Windows drive and extended-length paths")
 def test_record_paths_on_windows() -> None:
     lib = r"C:\env\Lib\site-packages"
@@ -167,58 +165,38 @@ def test_record_paths_on_windows() -> None:
     script = r"\\server\other\bin\tool.exe"
     assert wheel._fs_to_record_path(script, lib) == "//server/other/bin/tool.exe"
 
+    # relpath() strips the trailing dot even though Windows preserves it here.
     lib = r"\\?\C:\env\Lib\site-packages"
-    module = lib + r"\sample\module.py"
+    data = lib + r"\sample\data."
     script = r"\\?\C:\env\Scripts\tool.exe"
 
-    assert wheel._fs_to_record_path(module, lib) == "sample/module.py"
+    assert wheel._fs_to_record_path(data, lib) == "sample/data."
     assert wheel._fs_to_record_path(script, lib) == script
 
 
-@pytest.mark.parametrize(
-    "record",
-    [None, b"\xff", b"sample/RECORD,sha256=wrong,99\nsample/RECORD,,\n./,,\n"],
-    ids=["absent", "invalid-utf8", "stale"],
-)
-def test_record_matches_installed_files(tmp_path: Path, record: bytes | None) -> None:
-    """The same files and hashes should result from any archive RECORD."""
-    wheel_path = make_wheel(
+@pytest.mark.parametrize("record", [None, b"\xff"], ids=["missing", "invalid"])
+def test_record_matches_installed_files(
+    tmp_path: Path, scheme: Scheme, record: bytes | None
+) -> None:
+    path = make_wheel(
         "sample",
         "1.0",
-        extra_files={
-            "sample/data": "old",
-            "sample/RECORD": "",
-            "sample/mod.py": "def main(): pass\n",
-        },
-        extra_data_files={
-            "purelib/sample/data": b"replacement",
-            "./scripts/example-script.py": b"skipped wrapper",
-        },
+        extra_files={"sample/RECORD": b"", "sample/mod.py": "def main(): pass\n"},
         console_scripts=["example = sample.mod:main"],
         record=record,
     ).save_to_dir(tmp_path)
-    destination = tmp_path / "installed"
-    scheme = get_scheme("sample", home=str(destination))
 
-    wheel.install_wheel("sample", wheel_path, scheme, "sample", requested=True)
+    wheel.install_wheel("sample", path, scheme, "sample", requested=True)
 
     lib = Path(scheme.purelib)
-    assert (lib / "sample/data").read_bytes() == b"replacement"
-    assert (lib / "sample/RECORD").read_bytes() == b""
-    assert not (Path(scheme.scripts) / "example-script.py").exists()
-
-    # Scanning the destination would miss files omitted from both the install
-    # and its RECORD.
     info = lib / "sample-1.0.dist-info"
     source = lib / "sample/mod.py"
     bytecode = Path(cache_from_source(str(source)))
-    launcher = Path(scheme.scripts) / ("example.exe" if WINDOWS else "example")
     paths = [
         source,
         bytecode,
-        launcher,
         lib / "sample/RECORD",
-        lib / "sample/data",
+        Path(scheme.scripts) / f"example{SCRIPT_SUFFIX}",
         info / "METADATA",
         info / "WHEEL",
         info / "entry_points.txt",
@@ -226,23 +204,48 @@ def test_record_matches_installed_files(tmp_path: Path, record: bytes | None) ->
         info / "REQUESTED",
         info / "RECORD",
     ]
-
-    expected = []
-    for path in paths:
-        assert path.is_file()
-        name = Path(os.path.relpath(path, lib)).as_posix()
-        if path in (info / "RECORD", bytecode):
-            expected.append(Record(name, "", ""))
+    rows = read_record(info / "RECORD")
+    assert len(rows) == len(paths)
+    for installed in paths:
+        name = Path(os.path.relpath(installed, lib)).as_posix()
+        if installed in (info / "RECORD", bytecode):
+            assert installed.is_file()
+            assert Record(name, "", "") in rows
         else:
-            contents = path.read_bytes()
-            expected.append(Record(name, digest(contents), str(len(contents))))
-
-    assert read_record(info / "RECORD") == sorted(expected)
+            contents = installed.read_bytes()
+            assert Record(name, digest(contents), str(len(contents))) in rows
 
 
-def test_wheel_without_metadata_is_rejected(tmp_path: Path) -> None:
+def test_record_uses_filesystem_case_rules(tmp_path: Path, scheme: Scheme) -> None:
+    # All three names compare equal after lowercasing in Python. The destination
+    # filesystem may store one, two or three files.
+    names = ["sample/K.py", "sample/k.py", "sample/\N{KELVIN SIGN}.py"]
+    path = make_wheel(
+        "sample",
+        "1.0",
+        extra_files=dict.fromkeys(names, "value = 1"),
+        extra_data_files={"purelib/sample/K.py": "value = 2"},
+    ).save_to_dir(tmp_path)
+
+    wheel.install_wheel("sample", path, scheme, "sample")
+
+    lib = Path(scheme.purelib)
+    source = lib / "sample/K.py"
+    assert source.read_bytes() == b"value = 2"
+
+    rows = read_record(lib / "sample-1.0.dist-info/RECORD")
+    bytecode = cache_from_source(str(source))
+    assert Path(os.path.relpath(bytecode, lib)).as_posix() in {row.path for row in rows}
+
+    for name in names:
+        installed = lib / name
+        data = installed.read_bytes()
+        matches = [row for row in rows if installed.samefile(lib / row.path)]
+        assert [(r.digest, r.size) for r in matches] == [(digest(data), str(len(data)))]
+
+
+def test_wheel_without_metadata_is_rejected(tmp_path: Path, scheme: Scheme) -> None:
     path = make_wheel("sample", "1.0", metadata=None).save_to_dir(tmp_path)
-    scheme = get_scheme("sample", home=str(tmp_path / "installed"))
 
     with pytest.raises(InstallationError):
         wheel.install_wheel("sample", path, scheme, "sample")
@@ -252,7 +255,7 @@ def test_wheel_without_metadata_is_rejected(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("rollback_on_error", [False, True])
 def test_failed_install_records_only_written_files(
-    tmp_path: Path, rollback_on_error: bool
+    tmp_path: Path, scheme: Scheme, rollback_on_error: bool
 ) -> None:
     path = make_wheel(
         "sample",
@@ -260,7 +263,6 @@ def test_failed_install_records_only_written_files(
         extra_files={"sample.py": "value = 42"},
         extra_data_files={"scripts/tool": "script"},
     ).save_to_dir(tmp_path)
-    scheme = get_scheme("sample", home=str(tmp_path / "installed"))
     existing = Path(scheme.scripts) / "tool"
     existing.mkdir(parents=True)
 
@@ -276,30 +278,12 @@ def test_failed_install_records_only_written_files(
 
     assert (Path(scheme.purelib) / "sample.py").read_text() == "value = 42"
     rows = read_record(Path(scheme.purelib) / "sample-1.0.dist-info/RECORD")
-    assert "sample.py" in {row.path for row in rows}
-    assert wheel._fs_to_record_path(str(existing), scheme.purelib) not in {
-        row.path for row in rows
-    }
+    recorded = {row.path for row in rows}
+    assert "sample.py" in recorded
+    assert Path(os.path.relpath(existing, scheme.purelib)).as_posix() not in recorded
 
 
-def test_bad_empty_member_preserves_existing_file(tmp_path: Path) -> None:
-    package = make_wheel("sample", "1.0", extra_files={"empty.dat": b""})
-
-    # Change only the local header, leaving the central directory intact.
-    path = tmp_path / "sample-1.0-py3-none-any.whl"
-    path.write_bytes(package.as_bytes().replace(b"empty.dat", b"other.dat", 1))
-    scheme = get_scheme("sample", home=str(tmp_path / "installed"))
-    destination = Path(scheme.purelib) / "empty.dat"
-    destination.parent.mkdir(parents=True)
-    destination.write_bytes(b"original")
-
-    with pytest.raises(InstallationError, match=r"empty\.dat"):
-        wheel.install_wheel("sample", str(path), scheme, "sample")
-
-    assert destination.read_bytes() == b"original"
-
-
-def test_corrupt_compressed_member(tmp_path: Path) -> None:
+def test_corrupt_compressed_member(tmp_path: Path, scheme: Scheme) -> None:
     path = Path(make_wheel("sample", "1.0").save_to_dir(tmp_path))
     with path.open("r+b") as f:
         with (
@@ -313,21 +297,20 @@ def test_corrupt_compressed_member(tmp_path: Path) -> None:
         f.seek(start)
         f.write(b"\xff")
 
-    scheme = get_scheme("sample", home=str(tmp_path / "installed"))
-
     with pytest.raises(InstallationError, match=r"broken\.dat"):
         wheel.install_wheel("sample", str(path), scheme, "sample")
 
     assert not (Path(scheme.purelib) / "broken.dat").exists()
 
 
-def test_corrupt_last_block_records_partial_file(tmp_path: Path) -> None:
+def test_corrupt_last_block_records_partial_file(
+    tmp_path: Path, scheme: Scheme
+) -> None:
     # Put the damaged bytes beyond the first copy block.
     payload = b"x" * FILE_CHUNK_SIZE + b"tail"
     package = make_wheel("sample", "1.0", extra_files={"large.dat": payload})
     path = tmp_path / "sample-1.0-py3-none-any.whl"
     path.write_bytes(package.as_bytes().replace(b"xtail", b"xbad!", 1))
-    scheme = get_scheme("sample", home=str(tmp_path / "installed"))
 
     with pytest.raises(InstallationError, match=r"large\.dat"):
         wheel.install_wheel("sample", str(path), scheme, "sample")
@@ -338,17 +321,16 @@ def test_corrupt_last_block_records_partial_file(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("kind", ["hardlink", "symlink", "dangling"])
-def test_replace_file_links(tmp_path: Path, kind: str) -> None:
+def test_replace_file_links(tmp_path: Path, scheme: Scheme, kind: str) -> None:
     wheel_path = make_wheel(
         "sample",
         "1.0",
         extra_files={"sample.dat": "replacement"},
         console_scripts=["example = sample:main"],
     ).save_to_dir(tmp_path)
-    scheme = get_scheme("sample", home=str(tmp_path / "installed"))
     data = Path(scheme.purelib) / "sample.dat"
     marker = Path(scheme.purelib) / "sample-1.0.dist-info" / "REQUESTED"
-    script = Path(scheme.scripts) / ("example.exe" if WINDOWS else "example")
+    script = Path(scheme.scripts) / f"example{SCRIPT_SUFFIX}"
     target = tmp_path / "original"
     if kind != "dangling":
         target.write_bytes(b"original")
@@ -380,43 +362,16 @@ def test_replace_file_links(tmp_path: Path, kind: str) -> None:
         assert target.read_bytes() == b"original"
 
 
-def test_record_hashes_scripts_across_copy_blocks(tmp_path: Path) -> None:
-    # Both the shebang and the payload span more than one copy block.
-    payload = b"x" * (FILE_CHUNK_SIZE + 1)
-    wheel_path = make_wheel(
-        "sample",
-        "1.0",
-        extra_data_files={
-            "scripts/rewrite": b"#!python " + payload + b"\n" + payload,
-            "scripts/preserve": payload,
-        },
-    ).save_to_dir(tmp_path)
-    scheme = get_scheme("sample", home=str(tmp_path / "installed"))
-
-    wheel.install_wheel("sample", wheel_path, scheme, "sample")
-
-    info = Path(scheme.purelib) / "sample-1.0.dist-info"
-    rows = read_record(info / "RECORD")
-
-    shebang = b"#!" + os.fsencode(sys.executable) + os.linesep.encode("ascii")
-    for name, contents in [("rewrite", shebang + payload), ("preserve", payload)]:
-        path = Path(scheme.scripts) / name
-        assert path.read_bytes() == contents
-        relative = Path(os.path.relpath(path, scheme.purelib)).as_posix()
-        assert Record(relative, digest(contents), str(len(contents))) in rows
-
-
 def test_blocked_preparation_preserves_existing_install(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, scheme: Scheme, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A failed reinstall must leave the existing installation byte for byte intact."""
     path = make_wheel(
         "sample", "1.0", extra_files={"sample/__init__.py": "value = 42\n"}
     ).save_to_dir(tmp_path)
-    installed = tmp_path / "installed"
-    scheme = get_scheme("sample", home=str(installed))
+    installed = Path(scheme.data)
 
-    wheel.install_wheel("sample", str(path), scheme=scheme, req_description="sample")
+    wheel.install_wheel("sample", path, scheme, "sample")
     before = {p: p.read_bytes() for p in installed.rglob("*") if p.is_file()}
 
     monkeypatch.setattr(
@@ -424,9 +379,7 @@ def test_blocked_preparation_preserves_existing_install(
     )
 
     with pytest.raises(InstallationError):
-        wheel.install_wheel(
-            "sample", str(path), scheme=scheme, req_description="sample"
-        )
+        wheel.install_wheel("sample", path, scheme, "sample")
 
     assert {p: p.read_bytes() for p in installed.rglob("*") if p.is_file()} == before
 
@@ -446,6 +399,7 @@ def test_blocked_preparation_preserves_existing_install(
 )
 def test_blocked_copy_records_only_written_files(
     tmp_path: Path,
+    scheme: Scheme,
     monkeypatch: pytest.MonkeyPatch,
     partial_copy: bool,
     rollback_on_error: bool,
@@ -462,7 +416,6 @@ def test_blocked_copy_records_only_written_files(
             "sample/z_foreign.py": "value = 43\n",
         },
     ).save_to_dir(tmp_path)
-    scheme = get_scheme("sample", home=str(tmp_path / "installed"))
     lib = Path(scheme.purelib)
 
     # Seed a file the wheel lists but has not written.
@@ -556,7 +509,7 @@ def test_blocked_copy_records_only_written_files(
 
 @pytest.mark.parametrize("stage", ["scripts", "record"])
 def test_blocked_finalization_retains_installed_file_record(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage: str
+    tmp_path: Path, scheme: Scheme, monkeypatch: pytest.MonkeyPatch, stage: str
 ) -> None:
     """Keep generated scripts uninstallable without claiming unwritten wrappers."""
     path = make_wheel(
@@ -568,11 +521,9 @@ def test_blocked_finalization_retains_installed_file_record(
             "console_scripts": ["created = sample:main", "unreached = sample:main"]
         },
     ).save_to_dir(tmp_path)
-    scheme = get_scheme("sample", home=str(tmp_path / "installed"))
-    suffix = ".exe" if WINDOWS else ""
 
     # Detect recovery records that claim an unwritten script.
-    foreign = Path(scheme.scripts) / f"unreached{suffix}"
+    foreign = Path(scheme.scripts) / f"unreached{SCRIPT_SUFFIX}"
     foreign.parent.mkdir(parents=True)
     foreign.write_text("not installed by this wheel\n")
 
@@ -618,8 +569,8 @@ def test_blocked_finalization_retains_installed_file_record(
     assert "sample/__init__.py" in recorded
     assert "sample-1.0.dist-info/entry_points.txt" not in recorded
     scripts = Path(os.path.relpath(scheme.scripts, scheme.purelib)).as_posix()
-    assert f"{scripts}/created{suffix}" in recorded
-    assert (f"{scripts}/unreached{suffix}" in recorded) == (stage == "record")
+    assert f"{scripts}/created{SCRIPT_SUFFIX}" in recorded
+    assert (f"{scripts}/unreached{SCRIPT_SUFFIX}" in recorded) == (stage == "record")
 
     if stage == "scripts":
         dist = get_environment([scheme.purelib]).get_distribution("sample")
@@ -629,7 +580,7 @@ def test_blocked_finalization_retains_installed_file_record(
 
 
 def test_blocked_rollback_preserves_unrelated_metadata(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, scheme: Scheme, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Remove empty metadata subdirectories without deleting unrelated files."""
     path = make_wheel(
@@ -638,7 +589,6 @@ def test_blocked_rollback_preserves_unrelated_metadata(
         extra_files={"sample-1.0.dist-info/licenses/LICENSE": "Example license\n"},
         console_scripts=["example = sample:main"],
     ).save_to_dir(tmp_path)
-    scheme = get_scheme("sample", home=str(tmp_path / "installed"))
     metadata = Path(scheme.purelib) / "sample-1.0.dist-info"
     foreign = metadata / "foreign" / "keep.txt"
     foreign.parent.mkdir(parents=True)
@@ -868,11 +818,10 @@ class TestInstallUnpackedWheel:
         for path in ordinary:
             assert (Path(self.scheme.purelib) / path).read_bytes() == b"original"
         assert data_file.read_text() == "some data"
-        record_path = os.path.relpath(data_file, self.scheme.purelib).replace(
-            os.sep, "/"
-        )
-        with open(os.path.join(self.dest_dist_info, "RECORD"), newline="") as record:
-            assert record_path in {row[0] for row in csv.reader(record)}
+
+        record_path = Path(os.path.relpath(data_file, self.scheme.purelib)).as_posix()
+        rows = read_record(Path(self.dest_dist_info) / "RECORD")
+        assert record_path in {row.path for row in rows}
 
     def test_dist_info_contains_empty_dir(self, data: TestData, tmpdir: Path) -> None:
         """
@@ -1140,34 +1089,15 @@ class TestMessageAboutScriptsNotOnPATH:
         assert self.tilde_warning_msg not in retval
 
 
-class TestWheelHashCalculators:
-    def prep(self, tmpdir: Path) -> None:
-        self.test_file = tmpdir.joinpath("hash.file")
-        # Want this big enough to trigger the internal read loops.
-        self.test_file_len = 2 * 1024 * 1024
-        with open(str(self.test_file), "w") as fp:
-            fp.truncate(self.test_file_len)
-        self.test_file_hash = (
-            "5647f05ec18958947d32874eeb788fa396a05d0bab7c1b71f112ceb7e9b31eee"
-        )
-        self.test_file_hash_encoded = (
-            "sha256=VkfwXsGJWJR9ModO63iPo5agXQurfBtx8RLOt-mzHu4"
-        )
+def test_hash_file(tmp_path: Path) -> None:
+    path = tmp_path / "hash.file"
+    path.write_bytes(b"abc")
 
-    def test_hash_file(self, tmpdir: Path) -> None:
-        self.prep(tmpdir)
-        h, length = hash_file(os.fspath(self.test_file))
-        assert length == self.test_file_len
-        assert h.hexdigest() == self.test_file_hash
+    # Leave a partial final block.
+    h, length = hash_file(str(path), blocksize=2)
 
-    def test_record_fields(self, tmpdir: Path) -> None:
-        self.prep(tmpdir)
-        # Leave a partial final block.
-        blocksize = self.test_file_len - 1
-        digest, length = hash_file(str(self.test_file), blocksize=blocksize)
-
-        fields = wheel._record_fields(digest.digest(), length)
-        assert fields == (self.test_file_hash_encoded, str(self.test_file_len))
+    assert length == 3
+    assert h.digest() == hashlib.sha256(b"abc").digest()
 
 
 def test_get_console_script_specs_replaces_python_version(

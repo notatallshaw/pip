@@ -1,30 +1,23 @@
-import base64
-import csv
-import hashlib
 import os
 import platform
 import shutil
 import sysconfig
-import warnings
 from pathlib import Path
 from typing import Any
-from zipfile import ZIP_DEFLATED, ZipFile
+from zipfile import ZipFile
 
 import pytest
 
 from pip._internal.cli.status_codes import ERROR
-from pip._internal.utils.compat import WINDOWS
+from pip._internal.utils.misc import FILE_CHUNK_SIZE
 
-from tests.lib import PipTestEnvironment, TestData, create_basic_wheel_for_package
-from tests.lib.wheel import (
-    RECORD_FILENAMES,
-    Record,
-    WheelBuilder,
-    digest,
-    make_wheel,
-    read_record,
-    record_text,
+from tests.lib import (
+    PipTestEnvironment,
+    TestData,
+    assert_all_changes,
+    create_basic_wheel_for_package,
 )
+from tests.lib.wheel import Record, WheelBuilder, digest, make_wheel, read_record
 
 
 # assert_installed expects a package subdirectory, so give it to them
@@ -84,26 +77,26 @@ def test_install_from_broken_wheel(
         result.assert_installed("futurewheel", editable=False)
 
 
+@pytest.mark.filterwarnings("ignore:Duplicate name:UserWarning")
 def test_corrupt_member_before_a_duplicate_name(script: PipTestEnvironment) -> None:
-    package = make_wheel(
-        "simple", "1.0", extra_files={"sample.dat": b"first payload"}
-    ).save_to_dir(script.scratch_path)
+    package = make_wheel("simple", "1.0", extra_files={"sample.dat": b""})
+    path = Path(package.save_to_dir(script.scratch_path))
 
-    # A lookup by name would read the second, intact copy both times.
-    path = Path(package)
-    path.write_bytes(path.read_bytes().replace(b"first payload", b"wrong payload", 1))
-    with ZipFile(path, "a") as archive, warnings.catch_warnings():
-        warnings.filterwarnings(
-            "ignore", message="Duplicate name:", category=UserWarning
-        )
-        archive.writestr("sample.dat", b"second payload", compress_type=ZIP_DEFLATED)
+    # Corrupt only the empty member's local header. Opening by name would
+    # read the second, intact copy both times.
+    path.write_bytes(path.read_bytes().replace(b"sample.dat", b"broken.dat", 1))
+    with ZipFile(path, "a") as archive:
+        archive.writestr("sample.dat", b"replacement")
+
+    existing = script.site_packages_path / "sample.dat"
+    existing.write_bytes(b"original")
 
     result = script.pip("install", "--no-index", path, expect_error=True)
 
     assert result.returncode == ERROR
     assert "sample.dat" in result.stderr
     assert "Traceback" not in result.stderr
-    assert not (script.site_packages_path / "sample.dat").exists()
+    assert existing.read_bytes() == b"original"
 
 
 def test_basic_install_from_wheel(
@@ -368,126 +361,82 @@ def test_install_from_wheel_no_deps(
 def test_wheel_record_lines_in_deterministic_order(
     script: PipTestEnvironment, data: TestData
 ) -> None:
-    to_install = data.packages.joinpath("simplewheel-1.0-py2.py3-none-any.whl")
-    result = script.pip("install", to_install)
+    package = data.packages / "simplewheel-1.0-py2.py3-none-any.whl"
+    script.pip("install", package)
 
-    dist_info_folder = script.site_packages / "simplewheel-1.0.dist-info"
-    record_path = dist_info_folder / "RECORD"
-
-    result.did_create(dist_info_folder)
-    result.did_create(record_path)
-
-    record_path = result.files_created[record_path].full
-    record_lines = [p for p in Path(record_path).read_text().split("\n") if p]
-    assert record_lines == sorted(record_lines)
+    rows = read_record(script.site_packages_path / "simplewheel-1.0.dist-info/RECORD")
+    assert rows == sorted(rows)
 
 
 def test_wheel_record_lines_have_hash_for_data_files(
     script: PipTestEnvironment,
 ) -> None:
+    # The relocated file replaces the one at the wheel root.
     package = make_wheel(
         "simple",
         "0.1.0",
-        extra_data_files={
-            "purelib/info.txt": "c",
-        },
+        extra_files={"info.txt": "original"},
+        extra_data_files={"purelib/info.txt": "c"},
     ).save_to_dir(script.scratch_path)
+
     script.pip("install", package)
-    record_file = script.site_packages_path / "simple-0.1.0.dist-info" / "RECORD"
-    record_text = record_file.read_text()
-    record_rows = list(csv.reader(record_text.splitlines()))
-    records = {r[0]: r[1:] for r in record_rows}
-    assert records["info.txt"] == [
-        "sha256=Ln0sA6lQeuJl7PW1NWiFpTOTogKdJBOUmXJloaJa78Y",
-        "1",
+
+    assert (script.site_packages_path / "info.txt").read_bytes() == b"c"
+    rows = read_record(script.site_packages_path / "simple-0.1.0.dist-info/RECORD")
+    assert [row for row in rows if row.path == "info.txt"] == [
+        Record("info.txt", "sha256=Ln0sA6lQeuJl7PW1NWiFpTOTogKdJBOUmXJloaJa78Y", "1")
     ]
 
 
 def test_wheel_record_lines_have_updated_hash_for_scripts(
     script: PipTestEnvironment,
 ) -> None:
-    """
-    pip rewrites "#!python" shebang lines in scripts when it installs them;
-    make sure it updates the RECORD file correspondingly.
-    """
+    # Both the shebang and the rest of the script span multiple copy blocks.
+    payload = b"x" * (FILE_CHUNK_SIZE + 1)
     package = make_wheel(
         "simple",
         "0.1.0",
         extra_data_files={
-            "scripts/dostuff": "#!python\n",
+            "scripts/dostuff": b"#!python " + payload + b"\n" + payload,
+            "scripts/unchanged": payload,
         },
     ).save_to_dir(script.scratch_path)
+
     script.pip("install", package)
-    record_file = script.site_packages_path / "simple-0.1.0.dist-info" / "RECORD"
-    record_text = record_file.read_text()
-    record_rows = list(csv.reader(record_text.splitlines()))
-    records = {r[0]: r[1:] for r in record_rows}
 
-    script_path = script.bin_path / "dostuff"
-    script_contents = script_path.read_bytes()
-    assert not script_contents.startswith(b"#!python\n")
-
-    script_digest = hashlib.sha256(script_contents).digest()
-    script_digest_b64 = (
-        base64.urlsafe_b64encode(script_digest).decode("US-ASCII").rstrip("=")
-    )
-
-    script_record_path = os.path.relpath(
-        script_path, script.site_packages_path
-    ).replace(os.path.sep, "/")
-    assert records[script_record_path] == [
-        f"sha256={script_digest_b64}",
-        str(len(script_contents)),
-    ]
+    rows = read_record(script.site_packages_path / "simple-0.1.0.dist-info/RECORD")
+    interpreter = script.bin_path / f"python{script.exe}"
+    shebang = b"#!" + os.fsencode(interpreter) + os.linesep.encode("ascii")
+    for name, contents in [("dostuff", shebang + payload), ("unchanged", payload)]:
+        path = script.bin_path / name
+        assert path.read_bytes() == contents
+        relative = Path(os.path.relpath(path, script.site_packages_path)).as_posix()
+        assert Record(relative, digest(contents), str(len(contents))) in rows
 
 
 def test_record_preserves_special_filenames(script: PipTestEnvironment) -> None:
-    # Windows forbids double quotes and ASCII control characters in filenames.
-    filenames = [
-        name
-        for name in ("simple/data.txt", *RECORD_FILENAMES)
-        if not WINDOWS or ('"' not in name and all(ord(char) >= 32 for char in name))
-    ]
-    if not WINDOWS:
-        filenames.append(r"we\ird.dat")
+    filenames = ["comma,name.dat", "we\u2028ird.dat"]
+    if os.name != "nt":
+        filenames.extend(['quote"name.dat', "we\r\nird.dat", r"we\ird.dat"])
 
-    contents = b"package data\n"
     package = make_wheel(
         "simple",
         "1.0",
-        extra_files=dict.fromkeys(filenames, contents),
-        record=record_text([*filenames, "unrelated.txt"]),
+        extra_files=dict.fromkeys(filenames, b"data"),
+        record="unrelated.txt,,\n",
     ).save_to_dir(script.scratch_path)
 
-    # Protect both a phantom row and names that splitting a CSV field could create.
-    decoys = [
-        script.site_packages_path / name
-        for name in ("unrelated.txt", "weird.dat", "we", "ird.dat")
-    ]
-    for decoy in decoys:
-        decoy.write_bytes(b"unrelated data\n")
+    # Uninstall must leave the stale entry and pieces of split filenames alone.
+    for name in ("unrelated.txt", "weird.dat", "we", "ird.dat"):
+        (script.site_packages_path / name).write_bytes(b"unrelated")
 
-    script.pip("install", "--no-index", package)
-
-    record_file = script.site_packages_path / "simple-1.0.dist-info" / "RECORD"
-    payload_rows = [
-        row
-        for row in read_record(record_file)
-        if not row.path.startswith("simple-1.0.dist-info/")
-    ]
-
-    assert sorted(payload_rows) == sorted(
-        Record(name, digest(contents), str(len(contents))) for name in filenames
-    )
+    installed = script.pip("install", "--no-index", package)
     for name in filenames:
-        assert (script.site_packages_path / name).read_bytes() == contents
+        installed.did_create(script.site_packages / name)
 
-    script.pip("uninstall", "-y", "simple")
+    uninstalled = script.pip("uninstall", "-y", "simple")
 
-    for name in filenames:
-        assert not (script.site_packages_path / name).exists()
-    for decoy in decoys:
-        assert decoy.read_bytes() == b"unrelated data\n"
+    assert_all_changes(installed, uninstalled, [])
 
 
 @pytest.mark.usefixtures("enable_user_site")

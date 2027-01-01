@@ -3,7 +3,6 @@
 import logging
 import sys
 import zlib
-from collections.abc import Iterator
 from contextlib import suppress
 from email.message import Message
 from email.parser import Parser
@@ -44,14 +43,11 @@ class WheelMetadata(NamedTuple):
 def parse_wheel(wheel_zip: ZipFile, name: str) -> WheelMetadata:
     """Load .dist-info once, skipping RECORD, which pip writes at install time."""
     try:
-        info_dir = wheel_dist_info_dir(wheel_zip, name)
-        files = {}
-        for member, _, path in _dist_info_members(wheel_zip):
-            if member.is_dir() or path == "RECORD":
-                continue
-
-            files[path] = read_wheel_metadata_file(wheel_zip, member)
-
+        info_dir, members = _dist_info_members(wheel_zip, name)
+        files = {
+            path: read_wheel_metadata_file(wheel_zip, member)
+            for path, member in members
+        }
         metadata = wheel_metadata(files, info_dir)
         version = wheel_version(metadata)
         if "METADATA" not in files:
@@ -79,42 +75,40 @@ def wheel_member_parts(source: ZipFile, member: ZipInfo) -> list[str]:
     return parts
 
 
-def _dist_info_members(source: ZipFile) -> Iterator[tuple[ZipInfo, str, str]]:
+def _dist_info_members(
+    source: ZipFile, name: str
+) -> tuple[str, list[tuple[str, ZipInfo]]]:
+    """Find the wheel's metadata directory and the files pip needs to read."""
+    info_dirs = set()
+    members = []
     for member in source.infolist():
         if ".dist-info" not in member.filename:
             continue
 
         parts = wheel_member_parts(source, member)
-        if parts[0].endswith(".dist-info"):
-            yield member, parts[0], "/".join(parts[1:])
+        if not parts[0].endswith(".dist-info"):
+            continue
 
-
-def wheel_dist_info_dir(source: ZipFile, name: str) -> str:
-    """Returns the name of the contained .dist-info directory.
-
-    Raises AssertionError or UnsupportedWheel if not found, >1 found, or
-    it doesn't match the provided name.
-    """
-    info_dirs = sorted({directory for _, directory, _ in _dist_info_members(source)})
+        info_dirs.add(parts[0])
+        path = "/".join(parts[1:])
+        if not member.is_dir() and path != "RECORD":
+            members.append((path, member))
 
     if not info_dirs:
         raise UnsupportedWheel(".dist-info directory not found")
-
     if len(info_dirs) > 1:
         raise UnsupportedWheel(
-            "multiple .dist-info directories found: {}".format(", ".join(info_dirs))
+            "multiple .dist-info directories found: " + ", ".join(sorted(info_dirs))
         )
 
-    info_dir = info_dirs[0]
-
-    info_dir_name = canonicalize_name(info_dir)
+    info_dir = info_dirs.pop()
     canonical_name = canonicalize_name(name)
-    if not info_dir_name.startswith(canonical_name):
+    if not canonicalize_name(info_dir).startswith(canonical_name):
         raise UnsupportedWheel(
             f".dist-info directory {info_dir!r} does not start with {canonical_name!r}"
         )
 
-    return info_dir
+    return info_dir, members
 
 
 def read_wheel_metadata_file(source: ZipFile, member: ZipInfo) -> bytes:
