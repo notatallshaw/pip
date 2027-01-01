@@ -1,0 +1,1 @@
+Build ``RECORD`` from the files pip writes when installing a wheel.
