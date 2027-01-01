@@ -15,17 +15,16 @@ from pip._vendor.packaging.utils import NormalizedName, canonicalize_name
 from pip._vendor.packaging.version import Version
 from pip._vendor.packaging.version import parse as parse_version
 
-from pip._internal.exceptions import InstallationError, InvalidWheel, UnsupportedWheel
+from pip._internal.exceptions import InstallationError, UnsupportedWheel
 from pip._internal.metadata.base import (
     BaseDistribution,
     BaseEntryPoint,
     InfoPath,
-    Wheel,
 )
 from pip._internal.utils.misc import normalize_path
 from pip._internal.utils.packaging import get_requirement
 from pip._internal.utils.temp_dir import TempDirectory
-from pip._internal.utils.wheel import parse_wheel, read_wheel_metadata_file
+from pip._internal.utils.wheel import WheelMetadata
 
 from ._compat import (
     BadMetadata,
@@ -42,8 +41,7 @@ class WheelDistribution(importlib.metadata.Distribution):
     its implementation is too "lazy" for pip's needs (we can't keep the ZipFile
     handle open for the entire lifetime of the distribution object).
 
-    This implementation eagerly reads the entire metadata directory into the
-    memory instead, and operates from that.
+    This implementation loads the wheel metadata into memory, excluding RECORD.
     """
 
     def __init__(
@@ -53,26 +51,6 @@ class WheelDistribution(importlib.metadata.Distribution):
     ) -> None:
         self._files = files
         self.info_location = info_location
-
-    @classmethod
-    def from_zipfile(
-        cls,
-        zf: zipfile.ZipFile,
-        name: str,
-        location: str,
-    ) -> WheelDistribution:
-        info_dir, _ = parse_wheel(zf, name)
-        paths = (
-            (name, pathlib.PurePosixPath(name.split("/", 1)[-1]))
-            for name in zf.namelist()
-            if name.startswith(f"{info_dir}/")
-        )
-        files = {
-            relpath: read_wheel_metadata_file(zf, fullpath)
-            for fullpath, relpath in paths
-        }
-        info_location = pathlib.PurePosixPath(location, info_dir)
-        return cls(files, info_location)
 
     def iterdir(self, path: InfoPath) -> Iterator[pathlib.PurePosixPath]:
         # Only allow iterating through the metadata directory.
@@ -134,13 +112,13 @@ class Distribution(BaseDistribution):
         return cls(dist, metadata_path.parent, None)
 
     @classmethod
-    def from_wheel(cls, wheel: Wheel, name: str) -> BaseDistribution:
-        try:
-            with wheel.as_zipfile() as zf:
-                dist = WheelDistribution.from_zipfile(zf, name, wheel.location)
-        except zipfile.BadZipFile as e:
-            raise InvalidWheel(wheel.location, name) from e
-        return cls(dist, dist.info_location, pathlib.PurePosixPath(wheel.location))
+    def from_wheel(
+        cls, wheel: WheelMetadata, name: str, location: str
+    ) -> BaseDistribution:
+        path = pathlib.PurePosixPath(location)
+        files = {pathlib.PurePosixPath(k): v for k, v in wheel.files.items()}
+        dist = WheelDistribution(files, path / wheel.info_dir)
+        return cls(dist, dist.info_location, path)
 
     @property
     def location(self) -> str | None:
@@ -192,6 +170,22 @@ class Distribution(BaseDistribution):
             yield child.name
 
     def read_text(self, path: InfoPath) -> str:
+        if str(path) == "RECORD" and isinstance(
+            self._info_location, (pathlib.Path, zipfile.Path)
+        ):
+            # Translating line endings would change filenames containing CR or CRLF.
+            try:
+                return self._info_location.joinpath("RECORD").read_bytes().decode()
+            except (
+                FileNotFoundError,
+                IsADirectoryError,
+                KeyError,
+                NotADirectoryError,
+                PermissionError,
+            ):
+                # Let importlib handle missing or unreadable metadata.
+                pass
+
         content = self._dist.read_text(str(path))
         if content is None:
             raise FileNotFoundError(path)

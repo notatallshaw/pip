@@ -11,7 +11,7 @@ def interrupt_write(event: str, args: tuple[Any, ...]) -> None:
     if sys.argv[2] == "uninstall" and event == "os.rename":
         path = args[0]
         suffixes = ("/recoveryprobe/",)
-    elif sys.argv[2] == "metadata" and event == "open" and args[1] == "w":
+    elif sys.argv[2] == "metadata" and event == "open" and args[1] in ("w", "x"):
         path = args[0]
         suffixes = ("recoveryprobe-2.0.dist-info/METADATA",)
     elif sys.argv[2] in ("scripts", "rollback") and event == "os.rename":

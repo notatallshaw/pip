@@ -190,6 +190,12 @@ def digest(contents: bytes) -> str:
     return f"sha256={urlsafe_b64encode_nopad(sha256(contents).digest())}"
 
 
+def read_record(path: Path) -> list[Record]:
+    """Read RECORD rows with quoted filenames and duplicate entries intact."""
+    with path.open(encoding="utf-8", newline="") as stream:
+        return [Record(*row) for row in csv.reader(stream)]
+
+
 def record_file_maker_wrapper(
     name: str,
     version: str,

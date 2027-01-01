@@ -16,7 +16,7 @@ from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Se
 from dataclasses import dataclass
 from functools import cache, partial, wraps
 from io import StringIO
-from itertools import filterfalse, tee, zip_longest
+from itertools import zip_longest
 from pathlib import Path
 from types import FunctionType, TracebackType
 from typing import (
@@ -64,7 +64,6 @@ __all__ = [
 
 logger = logging.getLogger(__name__)
 
-T = TypeVar("T")
 F = TypeVar("F", bound=Callable[..., Any])
 ExcInfo = tuple[type[BaseException], BaseException, TracebackType]
 VersionInfo = tuple[int, int, int]
@@ -671,19 +670,6 @@ def pairwise(iterable: Iterable[Any]) -> Iterator[tuple[Any, Any]]:
     """
     iterable = iter(iterable)
     return zip_longest(iterable, iterable)
-
-
-def partition(
-    pred: Callable[[T], bool], iterable: Iterable[T]
-) -> tuple[Iterable[T], Iterable[T]]:
-    """
-    Use a predicate to partition entries into false entries and true entries,
-    like
-
-        partition(is_odd, range(10)) --> 0 2 4 6 8   and  1 3 5 7 9
-    """
-    t1, t2 = tee(iterable)
-    return filterfalse(pred, t1), filter(pred, t2)
 
 
 def _build_backend_hook(func: F) -> F:

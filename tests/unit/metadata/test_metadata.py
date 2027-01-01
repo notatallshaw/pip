@@ -94,6 +94,52 @@ def test_dist_get_direct_url_valid_metadata(mock_read_text: mock.Mock) -> None:
     assert direct_url.archive_info
 
 
+@pytest.mark.parametrize(
+    "record, expected",
+    [
+        (b"", []),
+        (b'"a\r\nb",,\r\n"c\rd",,\n"e\nf",,\r', ["a\r\nb", "c\rd", "e\nf"]),
+    ],
+    ids=["empty", "embedded-newlines"],
+)
+def test_iter_declared_entries(
+    tmp_path: Path, record: bytes, expected: list[str]
+) -> None:
+    info = tmp_path / "sample-1.0.dist-info"
+    info.mkdir()
+    (info / "RECORD").write_bytes(record)
+    dist = get_directory_distribution(str(info))
+
+    entries = dist.iter_declared_entries()
+
+    assert entries is not None
+    assert list(entries) == expected
+
+
+def test_wheel_metadata_ignores_record(tmp_path: Path) -> None:
+    wheel_path = make_wheel(
+        "sample",
+        "1.0",
+        wheel_metadata=None,
+        extra_metadata_files={
+            "./WHEEL": "Wheel-Version: 1.0\n",
+            "./RECORD": "stale.dat,,\n",
+            "licenses/RECORD": "text",
+        },
+    ).save_to_dir(tmp_path)
+
+    # Reading the archive's RECORD would fail the CRC check.
+    path = Path(wheel_path)
+    path.write_bytes(path.read_bytes().replace(b"stale.dat", b"wrong.dat", 1))
+
+    dist = get_wheel_distribution(
+        FilesystemWheel(wheel_path), canonicalize_name("sample")
+    )
+
+    assert dist.iter_declared_entries() is None
+    assert dist.read_text("licenses/RECORD") == "text"
+
+
 def test_metadata_dict(tmp_path: Path) -> None:
     """Basic test of BaseDistribution metadata_dict.
 
@@ -128,11 +174,17 @@ def test_dist_found_in_directory_named_whl(tmp_path: Path) -> None:
 
 def test_dist_found_in_zip(tmp_path: Path) -> None:
     location = os.fspath(tmp_path.joinpath("pkg.zip"))
-    make_wheel(name="pkg", version="1").save_to(location)
+    make_wheel("pkg", "1", record='"a\r\nb",,\n').save_to(location)
+
     dist = get_environment([location]).get_distribution("pkg")
+
     assert dist is not None
     assert dist.location is not None
     assert Path(dist.location) == Path(location)
+
+    entries = dist.iter_declared_entries()
+    assert entries is not None
+    assert list(entries) == ["a\r\nb"]
 
 
 @pytest.mark.parametrize("trailing_slash", [False, True])

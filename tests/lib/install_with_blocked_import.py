@@ -46,9 +46,9 @@ def main() -> int:
     original_shutdown = logging.shutdown
 
     def save(self: ZipBackedFile) -> None:
-        if interrupt and self.src_record_path.endswith(".dist-info/RECORD"):
-            __import__("wave")
         original_save(self)
+        if interrupt and self.member.filename.endswith("/__init__.py"):
+            __import__("wave")
 
     @contextlib.contextmanager
     def cleanup() -> Iterator[None]:

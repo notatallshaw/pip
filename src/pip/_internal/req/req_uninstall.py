@@ -434,6 +434,12 @@ class UninstallPathSet:
 
                 try:
                     for path in sorted(compact(for_rename)):
+                        # A previous move may have removed another name for this file.
+                        try:
+                            os.lstat(path)
+                        except FileNotFoundError:
+                            continue
+
                         moved.stash(path)
                         logger.verbose("Removing file or directory %s", path)
 

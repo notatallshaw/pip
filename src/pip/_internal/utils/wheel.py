@@ -1,9 +1,13 @@
 """Support functions for working with wheel files."""
 
 import logging
+import sys
+import zlib
+from contextlib import suppress
 from email.message import Message
 from email.parser import Parser
-from zipfile import BadZipFile, ZipFile
+from typing import NamedTuple
+from zipfile import BadZipFile, ZipFile, ZipInfo
 
 from pip._vendor.packaging.utils import canonicalize_name
 
@@ -11,80 +15,117 @@ from pip._internal.exceptions import UnsupportedWheel
 
 VERSION_COMPATIBLE = (1, 0)
 
+# zipfile can raise decoder errors directly. A CPython build with zlib but
+# without liblzma or libzstd can still read deflated wheels.
+WHEEL_READ_ERRORS: tuple[type[Exception], ...] = (BadZipFile, EOFError, zlib.error)
+with suppress(ImportError):
+    import lzma
+
+    WHEEL_READ_ERRORS += (lzma.LZMAError,)
+
+if sys.version_info >= (3, 14):
+    with suppress(ImportError):
+        from compression import zstd
+
+        WHEEL_READ_ERRORS += (zstd.ZstdError,)
+
+_METADATA_READ_ERRORS = WHEEL_READ_ERRORS + (KeyError, RuntimeError)
 
 logger = logging.getLogger(__name__)
 
 
-def parse_wheel(wheel_zip: ZipFile, name: str) -> tuple[str, Message]:
-    """Extract information from the provided wheel, ensuring it meets basic
-    standards.
+class WheelMetadata(NamedTuple):
+    info_dir: str
+    metadata: Message
+    files: dict[str, bytes]
 
-    Returns the name of the .dist-info directory and the parsed WHEEL metadata.
-    """
+
+def parse_wheel(wheel_zip: ZipFile, name: str) -> WheelMetadata:
+    """Load .dist-info once, skipping RECORD, which pip writes at install time."""
     try:
-        info_dir = wheel_dist_info_dir(wheel_zip, name)
-        metadata = wheel_metadata(wheel_zip, info_dir)
+        info_dir, members = _dist_info_members(wheel_zip, name)
+        files = {
+            path: read_wheel_metadata_file(wheel_zip, member)
+            for path, member in members
+        }
+        metadata = wheel_metadata(files, info_dir)
         version = wheel_version(metadata)
+        if "METADATA" not in files:
+            raise UnsupportedWheel(f"{info_dir}/METADATA is missing")
     except UnsupportedWheel as e:
-        raise UnsupportedWheel(f"{name} has an invalid wheel, {e}")
+        raise UnsupportedWheel(f"{name} has an invalid wheel, {e}") from e
 
     check_compatibility(version, name)
+    return WheelMetadata(info_dir, metadata, files)
 
-    return info_dir, metadata
+
+def wheel_member_parts(source: ZipFile, member: ZipInfo) -> list[str]:
+    """Split a wheel path using POSIX separators on all hosts."""
+    parts = member.filename.split("/")
+    if "" in parts or "." in parts:
+        parts = [part for part in parts if part and part != "."]
+
+    # Resolving ".." could move a file into a different installation scheme.
+    if not parts or member.filename.startswith("/") or ".." in parts:
+        raise UnsupportedWheel(
+            f"The wheel {source.filename!r} contains an invalid path: "
+            f"{member.filename!r}"
+        )
+
+    return parts
 
 
-def wheel_dist_info_dir(source: ZipFile, name: str) -> str:
-    """Returns the name of the contained .dist-info directory.
+def _dist_info_members(
+    source: ZipFile, name: str
+) -> tuple[str, list[tuple[str, ZipInfo]]]:
+    """Find the wheel's metadata directory and the files pip needs to read."""
+    info_dirs = set()
+    members = []
+    for member in source.infolist():
+        if ".dist-info" not in member.filename:
+            continue
 
-    Raises AssertionError or UnsupportedWheel if not found, >1 found, or
-    it doesn't match the provided name.
-    """
-    # Zip file path separators must be /
-    subdirs = {p.split("/", 1)[0] for p in source.namelist()}
+        parts = wheel_member_parts(source, member)
+        if not parts[0].endswith(".dist-info"):
+            continue
 
-    info_dirs = [s for s in subdirs if s.endswith(".dist-info")]
+        info_dirs.add(parts[0])
+        path = "/".join(parts[1:])
+        if not member.is_dir() and path != "RECORD":
+            members.append((path, member))
 
     if not info_dirs:
         raise UnsupportedWheel(".dist-info directory not found")
-
     if len(info_dirs) > 1:
         raise UnsupportedWheel(
-            "multiple .dist-info directories found: {}".format(", ".join(info_dirs))
+            "multiple .dist-info directories found: " + ", ".join(sorted(info_dirs))
         )
 
-    info_dir = info_dirs[0]
-
-    info_dir_name = canonicalize_name(info_dir)
+    info_dir = info_dirs.pop()
     canonical_name = canonicalize_name(name)
-    if not info_dir_name.startswith(canonical_name):
+    if not canonicalize_name(info_dir).startswith(canonical_name):
         raise UnsupportedWheel(
             f".dist-info directory {info_dir!r} does not start with {canonical_name!r}"
         )
 
-    return info_dir
+    return info_dir, members
 
 
-def read_wheel_metadata_file(source: ZipFile, path: str) -> bytes:
+def read_wheel_metadata_file(source: ZipFile, member: ZipInfo) -> bytes:
     try:
-        return source.read(path)
-        # BadZipFile for general corruption, KeyError for missing entry,
-        # and RuntimeError for password-protected files
-    except (BadZipFile, KeyError, RuntimeError) as e:
-        raise UnsupportedWheel(f"could not read {path!r} file: {e!r}")
+        return source.read(member)
+    except _METADATA_READ_ERRORS as e:
+        raise UnsupportedWheel(f"could not read {member.filename!r} file: {e!r}") from e
 
 
-def wheel_metadata(source: ZipFile, dist_info_dir: str) -> Message:
-    """Return the WHEEL metadata of an extracted wheel, if possible.
-    Otherwise, raise UnsupportedWheel.
-    """
+def wheel_metadata(files: dict[str, bytes], dist_info_dir: str) -> Message:
     path = f"{dist_info_dir}/WHEEL"
-    # Zip file path separators must be /
-    wheel_contents = read_wheel_metadata_file(source, path)
-
     try:
-        wheel_text = wheel_contents.decode()
+        wheel_text = files["WHEEL"].decode()
+    except KeyError as e:
+        raise UnsupportedWheel(f"could not read {path!r} file") from e
     except UnicodeDecodeError as e:
-        raise UnsupportedWheel(f"error decoding {path!r}: {e!r}")
+        raise UnsupportedWheel(f"error decoding {path!r}: {e!r}") from e
 
     # FeedParser (used by Parser) does not raise any exceptions. The returned
     # message may have .defects populated, but for backwards-compatibility we

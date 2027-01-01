@@ -4,7 +4,6 @@ import email.message
 import email.parser
 import logging
 import os
-import zipfile
 from collections.abc import Collection, Iterable, Iterator, Mapping
 from typing import (
     NamedTuple,
@@ -18,20 +17,18 @@ from pip._vendor.packaging.version import parse as parse_version
 
 from pip._internal.exceptions import (
     InstallationError,
-    InvalidWheel,
     NoneMetadataError,
     UnsupportedWheel,
 )
 from pip._internal.utils.egg_link import egg_link_path_from_location
 from pip._internal.utils.misc import display_path, normalize_path
-from pip._internal.utils.wheel import parse_wheel, read_wheel_metadata_file
+from pip._internal.utils.wheel import WheelMetadata
 
 from .base import (
     BaseDistribution,
     BaseEntryPoint,
     BaseEnvironment,
     InfoPath,
-    Wheel,
 )
 
 __all__ = ["NAME", "Distribution", "Environment"]
@@ -136,22 +133,12 @@ class Distribution(BaseDistribution):
         return cls(dist)
 
     @classmethod
-    def from_wheel(cls, wheel: Wheel, name: str) -> BaseDistribution:
-        try:
-            with wheel.as_zipfile() as zf:
-                info_dir, _ = parse_wheel(zf, name)
-                metadata_dict = {
-                    path.split("/", 1)[-1]: read_wheel_metadata_file(zf, path)
-                    for path in zf.namelist()
-                    if path.startswith(f"{info_dir}/")
-                }
-        except zipfile.BadZipFile as e:
-            raise InvalidWheel(wheel.location, name) from e
-        except UnsupportedWheel as e:
-            raise UnsupportedWheel(f"{name} has an invalid wheel, {e}")
+    def from_wheel(
+        cls, wheel: WheelMetadata, name: str, location: str
+    ) -> BaseDistribution:
         dist = pkg_resources.DistInfoDistribution(
-            location=wheel.location,
-            metadata=InMemoryMetadata(metadata_dict, wheel.location),
+            location=location,
+            metadata=InMemoryMetadata(wheel.files, location),
             project_name=name,
         )
         return cls(dist)

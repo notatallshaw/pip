@@ -91,6 +91,12 @@ combination with ``--quiet``).
 
 The format of the JSON report is described in :doc:`../reference/installation-report`.
 
+When installing a wheel, pip lists each file it writes in the package's
+``.dist-info/RECORD``. Two writes can use the same path, or different names
+that refer to the same file, such as ``pkg/a.py`` and ``pkg/A.py`` on a
+case-insensitive filesystem. Both entries remain in ``RECORD``. The earlier
+hash and size may no longer match the installed file.
+
 Installation Order
 ------------------
 

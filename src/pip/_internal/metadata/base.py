@@ -3,6 +3,7 @@ from __future__ import annotations
 import csv
 import email.message
 import functools
+import io
 import json
 import logging
 import pathlib
@@ -31,6 +32,7 @@ from pip._internal.models.direct_url import (
 from pip._internal.utils.egg_link import egg_link_path_from_sys_path
 from pip._internal.utils.misc import is_local, normalize_path
 from pip._internal.utils.urls import url_to_path
+from pip._internal.utils.wheel import WheelMetadata
 
 from ._json import msg_to_json
 
@@ -125,17 +127,10 @@ class BaseDistribution(Protocol):
         raise NotImplementedError()
 
     @classmethod
-    def from_wheel(cls, wheel: Wheel, name: str) -> BaseDistribution:
-        """Load the distribution from a given wheel.
-
-        :param wheel: A concrete wheel definition.
-        :param name: File name of the wheel.
-
-        :raises InvalidWheel: Whenever loading of the wheel causes a
-            :py:exc:`zipfile.BadZipFile` exception to be thrown.
-        :raises UnsupportedWheel: If the wheel is a valid zip, but malformed
-            internally.
-        """
+    def from_wheel(
+        cls, wheel: WheelMetadata, name: str, location: str
+    ) -> BaseDistribution:
+        """Load the distribution from a parsed wheel at the given location."""
         raise NotImplementedError()
 
     def __repr__(self) -> str:
@@ -468,8 +463,10 @@ class BaseDistribution(Protocol):
             text = self.read_text("RECORD")
         except FileNotFoundError:
             return None
-        # This extra Path-str cast normalizes entries.
-        return (str(pathlib.Path(row[0])) for row in csv.reader(text.splitlines()))
+
+        # Let csv handle embedded line breaks, then normalize each path.
+        rows = csv.reader(io.StringIO(text, newline=""))
+        return (str(pathlib.Path(row[0])) for row in rows)
 
     def _iter_declared_entries_from_legacy(self) -> Iterator[str] | None:
         try:
