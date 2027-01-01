@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import os
 import sys
-import textwrap
 from dataclasses import replace
 from email import message_from_string
 from importlib.util import cache_from_source
@@ -15,7 +14,6 @@ from zipfile import ZIP_DEFLATED, ZipExtFile, ZipFile
 
 import pytest
 
-from pip._vendor.packaging.requirements import Requirement
 from pip._vendor.packaging.utils import canonicalize_name
 
 from pip._internal.exceptions import BlockedImportError, InstallationError
@@ -613,230 +611,109 @@ def test_blocked_rollback_preserves_unrelated_metadata(
 
 
 class TestInstallUnpackedWheel:
-    """
-    Tests for moving files from wheel src to scheme paths
-    """
-
-    def prep(self, data: TestData, tmp_path: Path) -> None:
-        # Since Path implements __add__, os.path.join returns a Path object.
-        # Passing Path objects to interfaces expecting str (like
-        # `compileall.compile_file`) can cause failures, so we normalize it
-        # to a string here.
-        tmpdir = str(tmp_path)
-        self.name = "sample"
-        self.wheelpath = make_wheel(
+    @pytest.fixture
+    def sample_wheel(self, tmp_path: Path) -> str:
+        return make_wheel(
             "sample",
-            "1.2.0",
-            metadata_body=textwrap.dedent("""
-                A sample Python project
-                =======================
-
-                ...
-                """),
-            metadata_updates={
-                "Requires-Dist": ["peppercorn"],
-            },
+            "1.0",
             extra_files={
-                "sample/__init__.py": textwrap.dedent('''
-                    __version__ = '1.2.0'
-
-                    def main():
-                        """Entry point for the application script"""
-                        print("Call your main application code here")
-                    '''),
+                "sample/__init__.py": "def main(): pass\n",
                 "sample/package_data.dat": "some data",
             },
-            extra_metadata_files={
-                "DESCRIPTION.rst": textwrap.dedent("""
-                    A sample Python project
-                    =======================
-
-                    ...
-                    """),
-                "top_level.txt": "sample\n",
-                "empty_dir/empty_dir/": "",
-            },
-            extra_data_files={
-                "data/my_data/data_file": "some data",
-            },
+            extra_metadata_files={"empty_dir/empty_dir/": ""},
+            extra_data_files={"data/my_data/data_file": "some data"},
             entry_points={
                 "console_scripts": ["sample = sample:main"],
                 "gui_scripts": ["sample2 = sample:main"],
             },
-        ).save_to_dir(tmpdir)
-        self.req = Requirement("sample")
-        self.src = os.path.join(tmpdir, "src")
-        self.dest = os.path.join(tmpdir, "dest")
-        self.scheme = Scheme(
-            purelib=os.path.join(self.dest, "lib"),
-            platlib=os.path.join(self.dest, "lib"),
-            headers=os.path.join(self.dest, "headers"),
-            scripts=os.path.join(self.dest, "bin"),
-            data=os.path.join(self.dest, "data"),
-        )
-        self.src_dist_info = os.path.join(self.src, "sample-1.2.0.dist-info")
-        self.dest_dist_info = os.path.join(
-            self.scheme.purelib, "sample-1.2.0.dist-info"
-        )
+        ).save_to_dir(tmp_path)
 
-    def assert_permission(self, path: str, mode: int) -> None:
-        target_mode = os.stat(path).st_mode & 0o777
-        assert (target_mode & mode) == mode, oct(target_mode)
-
-    def assert_installed(self, expected_permission: int) -> None:
-        # lib
-        assert os.path.isdir(os.path.join(self.scheme.purelib, "sample"))
-        # dist-info
-        metadata = os.path.join(self.dest_dist_info, "METADATA")
-        self.assert_permission(metadata, expected_permission)
-        record = os.path.join(self.dest_dist_info, "RECORD")
-        self.assert_permission(record, expected_permission)
-        # data files
-        data_file = os.path.join(self.scheme.data, "my_data", "data_file")
-        assert os.path.isfile(data_file)
-        # package data
-        pkg_data = os.path.join(self.scheme.purelib, "sample", "package_data.dat")
-        assert os.path.isfile(pkg_data)
-
-    def test_std_install(self, data: TestData, tmpdir: Path) -> None:
-        self.prep(data, tmpdir)
-        wheel.install_wheel(
-            self.name,
-            self.wheelpath,
-            scheme=self.scheme,
-            req_description=str(self.req),
-        )
-        self.assert_installed(0o644)
-
-    @pytest.mark.parametrize("user_mask, expected_permission", [(0o27, 0o640)])
-    def test_std_install_with_custom_umask(
-        self, data: TestData, tmpdir: Path, user_mask: int, expected_permission: int
+    @pytest.mark.parametrize("umask", [0o022, 0o027])
+    def test_std_install(
+        self, tmp_path: Path, sample_wheel: str, scheme: Scheme, umask: int
     ) -> None:
-        """Test that the files created after install honor the permissions
-        set when the user sets a custom umask"""
-
-        prev_umask = os.umask(user_mask)
+        # Compare against a normal file on the same filesystem under this umask.
+        reference = tmp_path / "reference"
+        previous = os.umask(umask)
         try:
-            self.prep(data, tmpdir)
-            wheel.install_wheel(
-                self.name,
-                self.wheelpath,
-                scheme=self.scheme,
-                req_description=str(self.req),
-            )
-            self.assert_installed(expected_permission)
+            reference.touch()
+            wheel.install_wheel("sample", sample_wheel, scheme, "sample")
         finally:
-            os.umask(prev_umask)
+            os.umask(previous)
 
-    def test_std_install_requested(self, data: TestData, tmpdir: Path) -> None:
-        self.prep(data, tmpdir)
-        wheel.install_wheel(
-            self.name,
-            self.wheelpath,
-            scheme=self.scheme,
-            req_description=str(self.req),
-            requested=True,
-        )
-        self.assert_installed(0o644)
-        requested_path = os.path.join(self.dest_dist_info, "REQUESTED")
-        assert os.path.isfile(requested_path)
+        lib = Path(scheme.purelib)
+        info = lib / "sample-1.0.dist-info"
+        assert (info / "METADATA").stat().st_mode == reference.stat().st_mode
+        assert (info / "RECORD").stat().st_mode == reference.stat().st_mode
+        assert not (info / "empty_dir").exists()
+        assert not (info / "REQUESTED").exists()
+        assert (lib / "sample/package_data.dat").is_file()
+        assert (Path(scheme.data) / "my_data/data_file").is_file()
 
-    def test_std_install_with_direct_url(self, data: TestData, tmpdir: Path) -> None:
-        """Test that install_wheel creates direct_url.json metadata when
-        provided with a direct_url argument. Also test that the RECORDS
-        file contains an entry for direct_url.json in that case.
-        Note direct_url.url is intentionally different from wheelpath,
-        because wheelpath is typically the result of a local build.
-        """
-        self.prep(data, tmpdir)
+    def test_std_install_with_direct_url(
+        self, sample_wheel: str, scheme: Scheme
+    ) -> None:
         direct_url = DirectUrl(
             url="file:///home/user/archive.tgz",
             archive_info=ArchiveInfo(),
         )
+
         wheel.install_wheel(
-            self.name,
-            self.wheelpath,
-            scheme=self.scheme,
-            req_description=str(self.req),
+            "sample",
+            sample_wheel,
+            scheme,
+            "sample",
             direct_url=direct_url,
+            requested=True,
         )
-        direct_url_path = os.path.join(self.dest_dist_info, DIRECT_URL_METADATA_NAME)
-        self.assert_permission(direct_url_path, 0o644)
-        with open(direct_url_path, "rb") as f1:
-            expected_direct_url_json = direct_url.to_json()
-            direct_url_json = f1.read().decode("utf-8")
-            assert direct_url_json == expected_direct_url_json
-        # check that the direc_url file is part of RECORDS
-        with open(os.path.join(self.dest_dist_info, "RECORD")) as f2:
-            assert DIRECT_URL_METADATA_NAME in f2.read()
 
-    def test_install_prefix(self, data: TestData, tmpdir: Path) -> None:
+        info = Path(scheme.purelib) / "sample-1.0.dist-info"
+        assert (info / "REQUESTED").is_file()
+
+        path = info / DIRECT_URL_METADATA_NAME
+        contents = direct_url.to_json().encode()
+        assert path.stat().st_mode == (info / "METADATA").stat().st_mode
+        assert path.read_bytes() == contents
+        assert Record(
+            f"{info.name}/{path.name}", digest(contents), str(len(contents))
+        ) in read_record(info / "RECORD")
+
+    def test_install_prefix(self, sample_wheel: str, tmp_path: Path) -> None:
         prefix = os.path.join(os.path.sep, "some", "path")
-        self.prep(data, tmpdir)
-        scheme = get_scheme(
-            self.name,
-            user=False,
-            home=None,
-            root=str(tmpdir),  # Casting needed for CPython 3.10+. See GH-10358.
-            isolated=False,
-            prefix=prefix,
-        )
-        wheel.install_wheel(
-            self.name,
-            self.wheelpath,
-            scheme=scheme,
-            req_description=str(self.req),
-        )
+        scheme = get_scheme("sample", root=str(tmp_path), prefix=prefix)
 
+        wheel.install_wheel("sample", sample_wheel, scheme, "sample")
+
+        dest = tmp_path / "some/path"
         bin_dir = "Scripts" if WINDOWS else "bin"
-        assert os.path.exists(os.path.join(tmpdir, "some", "path", bin_dir))
-        assert os.path.exists(os.path.join(tmpdir, "some", "path", "my_data"))
+        assert (dest / bin_dir / f"sample{SCRIPT_SUFFIX}").is_file()
+        assert (dest / "my_data/data_file").is_file()
 
-    def test_install_root_data_scheme(self, data: TestData, tmp_path: Path) -> None:
-        self.prep(data, tmp_path)
-        data_file = tmp_path / "root-data" / "data_file"
+    def test_install_root_data_scheme(self, tmp_path: Path, scheme: Scheme) -> None:
         # Use a root scheme while keeping every destination under tmp_path.
+        data_file = tmp_path / "root-data" / "data_file"
         data_path = data_file.relative_to(tmp_path.anchor).as_posix()
-        self.scheme = replace(self.scheme, data=tmp_path.anchor)
+        scheme = replace(scheme, data=tmp_path.anchor)
 
         # Only the wheel's own top-level .data directory is relocated.
-        ordinary = ["file.data", "other.data/purelib/a", "pkg/sample-1.2.0.data/b"]
-        self.wheelpath = make_wheel(
-            self.name,
-            "1.2.0",
+        ordinary = ["file.data", "other.data/purelib/a", "pkg/sample-1.0.data/b"]
+        path = make_wheel(
+            "sample",
+            "1.0",
             extra_files=dict.fromkeys(ordinary, b"original"),
             extra_data_files={f"./data/{data_path}": "some data"},
-        ).save_to_dir(str(tmp_path))
+        ).save_to_dir(tmp_path)
 
-        wheel.install_wheel(
-            self.name,
-            self.wheelpath,
-            scheme=self.scheme,
-            req_description=str(self.req),
-        )
+        wheel.install_wheel("sample", path, scheme, "sample")
 
-        for path in ordinary:
-            assert (Path(self.scheme.purelib) / path).read_bytes() == b"original"
+        lib = Path(scheme.purelib)
+        for name in ordinary:
+            assert (lib / name).read_bytes() == b"original"
         assert data_file.read_text() == "some data"
 
-        record_path = Path(os.path.relpath(data_file, self.scheme.purelib)).as_posix()
-        rows = read_record(Path(self.dest_dist_info) / "RECORD")
+        record_path = Path(os.path.relpath(data_file, lib)).as_posix()
+        rows = read_record(lib / "sample-1.0.dist-info/RECORD")
         assert record_path in {row.path for row in rows}
-
-    def test_dist_info_contains_empty_dir(self, data: TestData, tmpdir: Path) -> None:
-        """
-        Test that empty dirs are not installed
-        """
-        # e.g. https://github.com/pypa/pip/issues/1632#issuecomment-38027275
-        self.prep(data, tmpdir)
-        wheel.install_wheel(
-            self.name,
-            self.wheelpath,
-            scheme=self.scheme,
-            req_description=str(self.req),
-        )
-        self.assert_installed(0o644)
-        assert not os.path.isdir(os.path.join(self.dest_dist_info, "empty_dir"))
 
     @pytest.mark.parametrize(
         "path",
@@ -849,70 +726,48 @@ class TestInstallUnpackedWheel:
         ],
     )
     def test_wheel_install_rejects_bad_paths(
-        self, data: TestData, tmpdir: Path, path: str
+        self, tmp_path: Path, scheme: Scheme, path: str
     ) -> None:
-        self.prep(data, tmpdir)
         wheel_path = make_wheel(
             "simple", "0.1.0", extra_files={path: "example contents\n"}
-        ).save_to_dir(tmpdir)
-        with pytest.raises(InstallationError) as e:
-            wheel.install_wheel(
-                "simple",
-                str(wheel_path),
-                scheme=self.scheme,
-                req_description="simple",
-            )
+        ).save_to_dir(tmp_path)
 
-        exc_text = str(e.value)
-        assert os.path.basename(wheel_path) in exc_text
-        assert "example" in exc_text
-        assert not (Path(self.scheme.scripts) / "example").exists()
+        with pytest.raises(InstallationError) as error:
+            wheel.install_wheel("simple", wheel_path, scheme, "simple")
+
+        assert os.path.basename(wheel_path) in str(error.value)
+        assert "example" in str(error.value)
+        assert not (Path(scheme.scripts) / "example").exists()
 
     @pytest.mark.parametrize("entrypoint", ["hello = hello", "hello = hello:"])
     @pytest.mark.parametrize("entrypoint_type", ["console_scripts", "gui_scripts"])
     def test_invalid_entrypoints_fail(
-        self, data: TestData, tmpdir: Path, entrypoint: str, entrypoint_type: str
+        self, tmp_path: Path, scheme: Scheme, entrypoint: str, entrypoint_type: str
     ) -> None:
-        self.prep(data, tmpdir)
-        wheel_path = make_wheel(
+        path = make_wheel(
             "simple", "0.1.0", entry_points={entrypoint_type: [entrypoint]}
-        ).save_to_dir(tmpdir)
+        ).save_to_dir(tmp_path)
 
         with pytest.raises(InstallationError):
-            wheel.install_wheel(
-                "simple",
-                str(wheel_path),
-                scheme=self.scheme,
-                req_description="simple",
-            )
+            wheel.install_wheel("simple", path, scheme, "simple")
 
-        assert not Path(self.scheme.purelib).exists()
+        assert not Path(scheme.purelib).exists()
 
     @pytest.mark.parametrize("bad_name", ["../../outside", "..", "."])
     @pytest.mark.parametrize("entry_point_type", ["console_scripts", "gui_scripts"])
     def test_wheel_install_rejects_entry_point_path_traversal(
-        self, data: TestData, tmpdir: Path, bad_name: str, entry_point_type: str
+        self, tmp_path: Path, scheme: Scheme, bad_name: str, entry_point_type: str
     ) -> None:
-        """An entry point name with separators or ``..`` must not install a
-        script outside the scripts directory.
-        """
-        self.prep(data, tmpdir)
-        wheel_path = make_wheel(
+        path = make_wheel(
             "simple",
             "0.1.0",
             entry_points={entry_point_type: [f"{bad_name} = simple:main"]},
-        ).save_to_dir(tmpdir)
-        with pytest.raises(InstallationError) as e:
-            wheel.install_wheel(
-                "simple",
-                str(wheel_path),
-                scheme=self.scheme,
-                req_description="simple",
-            )
+        ).save_to_dir(tmp_path)
 
-        assert "outside the scripts directory" in str(e.value)
-        # Nothing was written outside the install destination.
-        assert not os.path.exists(os.path.join(str(tmpdir), "outside"))
+        with pytest.raises(InstallationError, match="outside the scripts directory"):
+            wheel.install_wheel("simple", path, scheme, "simple")
+
+        assert not (tmp_path / "outside").exists()
 
 
 class TestMessageAboutScriptsNotOnPATH:
