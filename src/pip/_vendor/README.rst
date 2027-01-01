@@ -97,6 +97,8 @@ Modifications
 * ``pkg_resources`` has been modified to import its dependencies from
   ``pip._vendor``, and to use the vendored copy of ``platformdirs``
   rather than ``appdirs``.
+* ``nab-resolver`` excludes ``nab_resolver.testing``, which provides tests for
+  resolver providers.
 * ``packaging`` has been modified to import its dependencies from
   ``pip._vendor``.
 * ``CacheControl`` has been modified to import its dependencies from
