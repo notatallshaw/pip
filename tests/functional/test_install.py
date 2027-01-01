@@ -934,8 +934,6 @@ def test_basic_install_from_local_directory(
 ) -> None:
     args = ["install", "--no-build-isolation"]
     if resolver:
-        # The suite may already have selected nab through the environment.
-        script.environ.pop("PIP_USE_FEATURE", None)
         args.append(resolver)
 
     result = script.pip(*args, data.packages / "FSPkg")

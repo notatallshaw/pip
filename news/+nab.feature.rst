@@ -1,5 +1,5 @@
-Add ``--use-feature=nab`` to try pip's experimental dependency resolver.
+Use nab, pip's new dependency resolver, by default.
 
-If pip stops with ``resolution-too-deep``, try running
-``python -m pip install --use-feature=nab -r requirements.txt``.
-The new resolver may choose different compatible versions.
+Pip can now resolve some combinations of packages that previously failed
+with ``resolution-too-deep``. It may choose different compatible versions.
+If you used ``--use-feature=nab``, remove that option from your commands.
