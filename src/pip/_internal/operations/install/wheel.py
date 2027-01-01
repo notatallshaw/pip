@@ -14,11 +14,12 @@ import sys
 import textwrap
 import warnings
 from base64 import urlsafe_b64encode
-from collections.abc import Collection, Generator, Iterable, Iterator, Sequence
+from collections.abc import Collection, Generator, Iterator, Sequence
 from dataclasses import dataclass
 from email.message import Message
 from importlib.util import cache_from_source
 from itertools import chain, starmap
+from operator import itemgetter
 from pathlib import Path, PurePosixPath
 from typing import IO, Any, BinaryIO, cast
 from zipfile import ZipFile, ZipInfo
@@ -55,11 +56,6 @@ from pip._internal.utils.unpacking import (
 from pip._internal.utils.wheel import WHEEL_READ_ERRORS, parse_wheel, wheel_member_parts
 
 logger = logging.getLogger(__name__)
-
-
-def _record_fields(digest: bytes, size: int) -> tuple[str, str]:
-    encoded = urlsafe_b64encode(digest).decode("ascii").rstrip("=")
-    return f"sha256={encoded}", str(size)
 
 
 def wheel_root_is_purelib(metadata: Message) -> bool:
@@ -246,6 +242,24 @@ def get_console_script_specs(console: dict[str, str]) -> list[str]:
 
 
 @dataclass(slots=True)
+class _InstalledFile:
+    path: str
+    digest: str = ""
+    size: str = ""
+
+    def set_hash(self, digest: bytes, size: int) -> None:
+        encoded = urlsafe_b64encode(digest).decode("ascii").rstrip("=")
+        self.digest = f"sha256={encoded}"
+        self.size = str(size)
+
+    @classmethod
+    def from_bytes(cls, path: str, contents: bytes) -> _InstalledFile:
+        file = cls(path)
+        file.set_hash(hashlib.sha256(contents).digest(), len(contents))
+        return file
+
+
+@dataclass(slots=True)
 class ZipBackedFile:
     member: ZipInfo
     dest_path: str
@@ -283,7 +297,8 @@ class ZipBackedFile:
             block = self._first_block(source)
             digest = hashlib.sha256()
             size = 0
-            with self.record.open_destination(self.dest_path) as dest:
+            file = _InstalledFile(self.dest_path)
+            with self.record.open_destination(file) as dest:
                 while block:
                     size += dest.write(block)
                     digest.update(block)
@@ -292,7 +307,7 @@ class ZipBackedFile:
         if zip_item_is_executable(self.member):
             set_extracted_file_to_default_mode_plus_executable(self.dest_path)
 
-        self.record.files[self.dest_path] = _record_fields(digest.digest(), size)
+        file.set_hash(digest.digest(), size)
 
 
 class MissingCallableSuffix(InstallationError):
@@ -337,15 +352,6 @@ class PipScriptMaker(ScriptMaker):
 """)
 
 
-def _file_key(path: str) -> tuple[int, int] | str:
-    """Keep separate paths when the filesystem cannot supply a file ID."""
-    try:
-        stat = os.lstat(path)
-    except OSError:
-        return path
-    return (stat.st_dev, stat.st_ino) if stat.st_ino else path
-
-
 class _WheelInstallRecord:
     """Track the files pip writes for installation, recovery and rollback."""
 
@@ -356,72 +362,42 @@ class _WheelInstallRecord:
         self.record_path = os.path.join(self.dest_info_dir, "RECORD")
         self.file_mode = 0o666 & ~current_umask()
 
-        # Keep paths in order of their last write, including .data replacements.
-        self.files: dict[str, tuple[str, str]] = {}
-        self._check_aliases = False
+        # Record each write, including files replaced during installation.
+        self.files: list[_InstalledFile] = []
 
-    def check_destination(self, path: str) -> bool:
-        """Check for an existing file before writing to this destination."""
-        # A previous write may have used another name for this file. Avoid
-        # looking up file IDs on installations with no such replacements.
-        exists = os.path.lexists(path)
-        if exists and path not in self.files:
-            self._check_aliases = True
-        return exists
-
-    def open_destination(self, path: str) -> BinaryIO:
+    def open_destination(self, file: _InstalledFile) -> BinaryIO:
         """Replace the file without truncating a mapped library."""
         # On Windows even exclusive creation can follow a dangling symlink.
-        if self.check_destination(path):
-            os.unlink(path)
-            self.files.pop(path, None)
+        if os.path.lexists(file.path):
+            os.unlink(file.path)
 
         # Track partial copies and scripts as soon as the file exists.
-        dest = open(path, "xb")
-        self.files[path] = ("", "")
+        dest = open(file.path, "xb")
+        self.files.append(file)
         return dest
-
-    def record_bytes(self, path: str, contents: bytes) -> None:
-        self.files.pop(path, None)
-        self.files[path] = _record_fields(
-            hashlib.sha256(contents).digest(), len(contents)
-        )
 
     def write_metadata(self, name: str, contents: bytes) -> None:
         path = os.path.join(self.dest_info_dir, name)
-        exists = self.check_destination(path)
-        if not contents and not exists:
+        if not contents and not os.path.lexists(path):
             # A new empty marker is complete as soon as it exists.
             Path(path).touch(exist_ok=False)
         else:
             with _generate_file(path, self.file_mode) as f:
                 f.write(contents)
 
-        self.record_bytes(path, contents)
-
-    def installed_paths(self, *, include_record: bool = False) -> Iterable[str]:
-        """Return the last path used for each file on disk."""
-        paths: Iterable[str] = self.files
-        if include_record:
-            self.check_destination(self.record_path)
-            paths = chain(paths, (self.record_path,))
-
-        if not self._check_aliases:
-            return paths
-
-        # Look up identities after extraction. Replacing a file changes its inode.
-        return {_file_key(path): path for path in paths}.values()
+        self.files.append(_InstalledFile.from_bytes(path, contents))
 
     def write_record(self, *, recovery: bool = False) -> None:
-        """Publish one row per destination, leaving partial files unhashed."""
+        """Write one row per write, leaving recovery rows unhashed."""
         rows = []
-        for path in self.installed_paths(include_record=True):
-            name = _fs_to_record_path(path, self.lib_dir)
-            fields = (
-                ("", "") if recovery or path == self.record_path else self.files[path]
-            )
+        for file in self.files:
+            name = _fs_to_record_path(file.path, self.lib_dir)
+            fields = ("", "") if recovery else (file.digest, file.size)
             rows.append((name, *fields))
-        rows.sort()
+        rows.append((_fs_to_record_path(self.record_path, self.lib_dir), "", ""))
+
+        # Preserve the order of writes to the same path.
+        rows.sort(key=itemgetter(0))
 
         with _generate_file(
             self.record_path, self.file_mode, mode="w", newline="", encoding="utf-8"
@@ -440,10 +416,9 @@ class _ScriptFileOperator(FileOperator):
 
     def write_binary_file(self, path: str, data: bytes) -> None:
         self.ensure_dir(os.path.dirname(path))
-        with self._install_record.open_destination(path) as dest:
+        file = _InstalledFile.from_bytes(path, data)
+        with self._install_record.open_destination(file) as dest:
             dest.write(data)
-
-        self._install_record.record_bytes(path, data)
 
 
 @contextlib.contextmanager
@@ -473,10 +448,10 @@ def _write_recovery_record(metadata: bytes, record: _WheelInstallRecord) -> None
 
     # Uninstall must not infer wrappers that were never generated.
     entry_points = os.path.join(record.dest_info_dir, "entry_points.txt")
-    if entry_points in record.files:
+    if any(file.path == entry_points for file in record.files):
         with contextlib.suppress(FileNotFoundError):
             os.unlink(entry_points)
-        del record.files[entry_points]
+        record.files = [file for file in record.files if file.path != entry_points]
 
     record.write_record(recovery=True)
 
@@ -496,9 +471,9 @@ def _record_wheel_installation(
         if rollback_on_error:
             # Undo writes before the caller restores any previous installation.
             try:
-                for path in record.files:
+                for file in record.files:
                     with contextlib.suppress(FileNotFoundError):
-                        os.unlink(path)
+                        os.unlink(file.path)
 
                 # Empty dist-info directories still look like installed distributions.
                 for directory, _, _ in os.walk(record.dest_info_dir, topdown=False):
@@ -626,7 +601,6 @@ def _install_wheel_files(
             continue
 
         # Skip the wheel's RECORD, including an exact replacement from .data.
-        # Other names for this destination are handled when writing RECORD.
         if file.dest_path == record.record_path:
             continue
 
@@ -647,8 +621,8 @@ def _install_wheel_files(
 
 
 def _compile_wheel_files(record: _WheelInstallRecord) -> None:
-    # Compile each destination once, after any .data replacements.
-    sources = sorted(path for path in record.installed_paths() if path.endswith(".py"))
+    # Compile the final contents of each source path after .data replacements.
+    sources = sorted({file.path for file in record.files if file.path.endswith(".py")})
     if not sources:
         return
 
@@ -661,12 +635,10 @@ def _compile_wheel_files(record: _WheelInstallRecord) -> None:
             if not os.path.isfile(path):
                 continue
 
-            pyc_path = cache_from_source(path)
-            record.check_destination(pyc_path)
             if _compile_wheel_file(path):
+                pyc_path = cache_from_source(path)
                 assert os.path.exists(pyc_path)
-                record.files.pop(pyc_path, None)
-                record.files[pyc_path] = ("", "")
+                record.files.append(_InstalledFile(pyc_path))
 
     logger.debug(stdout.getvalue())
 

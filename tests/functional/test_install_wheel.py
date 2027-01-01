@@ -368,24 +368,30 @@ def test_wheel_record_lines_in_deterministic_order(
     assert rows == sorted(rows)
 
 
-def test_wheel_record_lines_have_hash_for_data_files(
-    script: PipTestEnvironment,
+@pytest.mark.parametrize("destination", ["Data.txt", "data.txt"])
+def test_wheel_record_keeps_each_write(
+    script: PipTestEnvironment, destination: str
 ) -> None:
-    # The relocated file replaces the one at the wheel root.
     package = make_wheel(
         "simple",
         "0.1.0",
-        extra_files={"info.txt": "original"},
-        extra_data_files={"purelib/info.txt": "c"},
+        extra_files={"Data.txt": b"first"},
+        extra_data_files={f"purelib/{destination}": b"second"},
     ).save_to_dir(script.scratch_path)
 
-    script.pip("install", package)
+    # Keep the directory shared so uninstall must move each file separately.
+    (script.site_packages_path / "unrelated.txt").touch()
+    installed = script.pip("install", package)
 
-    assert (script.site_packages_path / "info.txt").read_bytes() == b"c"
+    assert (script.site_packages_path / destination).read_bytes() == b"second"
     rows = read_record(script.site_packages_path / "simple-0.1.0.dist-info/RECORD")
-    assert [row for row in rows if row.path == "info.txt"] == [
-        Record("info.txt", "sha256=Ln0sA6lQeuJl7PW1NWiFpTOTogKdJBOUmXJloaJa78Y", "1")
+    assert [row for row in rows if row.path in ("Data.txt", destination)] == [
+        Record("Data.txt", digest(b"first"), "5"),
+        Record(destination, digest(b"second"), "6"),
     ]
+
+    uninstalled = script.pip("uninstall", "-y", "simple")
+    assert_all_changes(installed, uninstalled, [])
 
 
 def test_wheel_record_lines_have_updated_hash_for_scripts(

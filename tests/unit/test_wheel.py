@@ -214,34 +214,6 @@ def test_record_matches_installed_files(
             assert Record(name, digest(contents), str(len(contents))) in rows
 
 
-def test_record_uses_filesystem_case_rules(tmp_path: Path, scheme: Scheme) -> None:
-    # All three names compare equal after lowercasing in Python. The destination
-    # filesystem may store one, two or three files.
-    names = ["sample/K.py", "sample/k.py", "sample/\N{KELVIN SIGN}.py"]
-    path = make_wheel(
-        "sample",
-        "1.0",
-        extra_files=dict.fromkeys(names, "value = 1"),
-        extra_data_files={"purelib/sample/K.py": "value = 2"},
-    ).save_to_dir(tmp_path)
-
-    wheel.install_wheel("sample", path, scheme, "sample")
-
-    lib = Path(scheme.purelib)
-    source = lib / "sample/K.py"
-    assert source.read_bytes() == b"value = 2"
-
-    rows = read_record(lib / "sample-1.0.dist-info/RECORD")
-    bytecode = cache_from_source(str(source))
-    assert Path(os.path.relpath(bytecode, lib)).as_posix() in {row.path for row in rows}
-
-    for name in names:
-        installed = lib / name
-        data = installed.read_bytes()
-        matches = [row for row in rows if installed.samefile(lib / row.path)]
-        assert [(r.digest, r.size) for r in matches] == [(digest(data), str(len(data)))]
-
-
 def test_wheel_without_metadata_is_rejected(tmp_path: Path, scheme: Scheme) -> None:
     path = make_wheel("sample", "1.0", metadata=None).save_to_dir(tmp_path)
 
