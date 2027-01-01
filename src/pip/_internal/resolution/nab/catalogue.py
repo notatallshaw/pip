@@ -17,13 +17,13 @@ from __future__ import annotations
 from collections import defaultdict, deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Final, NoReturn
+from typing import TYPE_CHECKING, Final, NoReturn, overload
 
 from pip._vendor.nab_candidates.admission import (
     IncompleteAdmissionError,
     dependency_names,
 )
-from pip._vendor.nab_candidates.records import record_fields
+from pip._vendor.nab_candidates.records import record_fields, replace_record
 from pip._vendor.nab_candidates.release_search import PythonFileResolution
 from pip._vendor.nab_candidates.versions import (
     VersionCandidate,
@@ -105,6 +105,29 @@ class CatalogueCandidate(VersionCandidate):
         )
 
 
+class _ExtraChoices(Sequence[CatalogueCandidate]):
+    """Count and visit the base files in finder order, naming the requested extra."""
+
+    def __init__(self, package: str, files: Sequence[CatalogueCandidate]) -> None:
+        self.package = package
+        self.files = files
+
+    def __len__(self) -> int:
+        return len(self.files)
+
+    @overload
+    def __getitem__(self, index: int) -> CatalogueCandidate: ...
+
+    @overload
+    def __getitem__(self, index: slice) -> _ExtraChoices: ...
+
+    def __getitem__(self, index: int | slice) -> CatalogueCandidate | _ExtraChoices:
+        if isinstance(index, slice):
+            return _ExtraChoices(self.package, self.files[index])
+
+        return replace_record(self.files[index], package=self.package)
+
+
 @dataclass(slots=True)
 class CandidateMetadata:
     """Keep the selected pip candidate and its original dependency declarations."""
@@ -154,11 +177,11 @@ class PipCandidateCatalogue(
         self.templates: dict[str, InstallRequirement] = {}
         self.file_groups: dict[tuple[str, str, bool], list[CatalogueCandidate]] = {}
 
-        self.roots = self.ranges(self.collected.requirements, roots=True)
         self.constraints = {
             package: constraint.specifier.to_range()
             for package, constraint in self.collected.constraints.items()
         }
+        self.roots = self.ranges(self.collected.requirements, roots=True)
 
     def eligible_for_upgrade(self, package: str) -> bool:
         return self.upgrade_all or self.base_name(package) in self.upgrade_projects
@@ -257,12 +280,15 @@ class PipCandidateCatalogue(
                 allowed = ireq.specifier.to_range()
             else:
                 allowed = VersionRange.empty()
+
             name = requirement.name
             if name != requirement.project_name:
-                constraint = self.collected.constraints.get(requirement.project_name)
+                constraint = self.constraints.get(requirement.project_name)
                 if constraint is not None:
-                    allowed &= constraint.specifier.to_range()
-            ranges[name] = ranges.get(name, VersionRange.full()) & allowed
+                    allowed &= constraint
+
+            previous = ranges.get(name)
+            ranges[name] = allowed if previous is None else previous & allowed
         return ranges
 
     def preparation_template(
@@ -306,10 +332,10 @@ class PipCandidateCatalogue(
     def input_bounds(self, package: str) -> VersionRange:
         """Intersect immutable base, extras and constraint version declarations."""
         base = self.base_name(package)
-        allowed = self.roots.get(base, VersionRange.full())
+        allowed = self.roots.get(base, self.full_range())
         if package != base:
-            allowed &= self.roots.get(package, VersionRange.full())
-        return allowed & self.constraints.get(base, VersionRange.full())
+            allowed &= self.roots.get(package, self.full_range())
+        return allowed & self.constraints.get(base, self.full_range())
 
     def read_choices(self, package: str) -> tuple[CatalogueCandidate, ...]:
         """List inputs, installed choices and finder files without index metadata."""
@@ -352,6 +378,22 @@ class PipCandidateCatalogue(
                 available.append(choice)
 
         return tuple(preferred + available)
+
+    def ordered(
+        self, package: str, allowed: VersionRange, /
+    ) -> Sequence[CatalogueCandidate]:
+        base = self.base_name(package)
+        if base != package and self.cached_choices(package) is None:
+            # Link constraints prepare a template for the requested extras.
+            # Other files have the same order as their base candidates.
+            constraint = self.collected.constraints.get(base)
+            if constraint is None or not constraint.links:
+                choices = super().ordered(base, allowed)
+                if choices:
+                    return _ExtraChoices(package, choices)
+
+        # An empty order needs the original listing to explain a conflict.
+        return super().ordered(package, allowed)
 
     def order_candidates(
         self,
@@ -760,7 +802,9 @@ class PipCandidateCatalogue(
         try_live: bool = False,
     ) -> CandidateSelection[CatalogueCandidate]:
         for package, allowed in self.roots.items():
-            if (allowed & self.constraints.get(package, VersionRange.full())).is_empty:
+            if package in self.constraints:
+                allowed &= self.constraints[package]
+            if allowed.is_empty:
                 self.reject_input(package.partition("[")[0])
 
         pins = list(pinned(self.collected.requirements))

@@ -3,6 +3,7 @@ from pathlib import Path
 import pytest
 
 from pip._vendor.nab_resolver.errors import ResolutionLimitError
+from pip._vendor.packaging.ranges import VersionRange
 from pip._vendor.packaging.version import Version
 
 from pip._internal.exceptions import InstallationError
@@ -47,24 +48,50 @@ def test_extras_keep_the_exact_wheel_and_version_label() -> None:
         assert base.artifact is choice.artifact
 
 
-def test_preparing_a_wheel_rules_out_lower_ranked_builds(
-    factory: Factory, finder: PackageFinder, tmp_path: Path
-) -> None:
-    for build in ("1", "2"):
-        make_wheel("pkg", "1").save_to(tmp_path / f"pkg-1-{build}-py3-none-any.whl")
-    finder.search_scope = SearchScope([str(tmp_path)], [], True)
-    roots = factory.collect_root_requirements([install_req_from_line("pkg")])
+def test_extra_order_keeps_the_full_listing_for_file_search(factory: Factory) -> None:
+    roots = factory.collect_root_requirements(
+        [install_req_from_line("simple[fast]>=2")]
+    )
     catalogue = PipCandidateCatalogue(
         CandidateSources(factory, roots),
         ignore_dependencies=False,
         upgrade_strategy="to-satisfy-only",
     )
-    preferred, other = catalogue.choices("pkg")
+
+    package = "simple[fast]"
+    newest = catalogue.ordered(package, VersionRange.singleton(Version("3")))
+
+    assert catalogue.cached_choices(package) is None
+    assert len(newest) == 1
+    assert newest[0].package == package
+    assert newest[0].artifact is catalogue.choices("simple")[0].artifact
+
+    files = catalogue.choices(package)
+    assert [item.label for item in files] == ["3.0", "2.0", "1.0"]
+    assert newest[0] == files[0]
+
+
+@pytest.mark.parametrize("package", ["pkg", "pkg[fast]"])
+def test_preparing_a_wheel_rules_out_lower_ranked_builds(
+    factory: Factory, finder: PackageFinder, tmp_path: Path, package: str
+) -> None:
+    for build in ("1", "2"):
+        wheel = make_wheel("pkg", "1", metadata_updates={"Provides-Extra": ["fast"]})
+        wheel.save_to(tmp_path / f"pkg-1-{build}-py3-none-any.whl")
+    finder.search_scope = SearchScope([str(tmp_path)], [], True)
+    roots = factory.collect_root_requirements([install_req_from_line(package)])
+    catalogue = PipCandidateCatalogue(
+        CandidateSources(factory, roots),
+        ignore_dependencies=False,
+        upgrade_strategy="to-satisfy-only",
+    )
+    preferred, other = catalogue.ordered(package, catalogue.full_range())
 
     assert catalogue.prepare(preferred) is not None
 
     # Nab looks for untried files before accepting a solution after backtracking.
-    assert catalogue.facts[other] is None
+    assert catalogue.facts[catalogue.base_candidate(other)] is None
+    assert catalogue.prepare(other) is None
 
 
 @pytest.mark.parametrize("rounds", [5, 6])
