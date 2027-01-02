@@ -6,7 +6,9 @@ Thank you for your pull request! Before submitting, please make sure you've:
 
 ## What does this PR do?
 
-<!-- What problem does this solve? Include the issue number if applicable. -->
+<!-- What problem does this solve?
+Unless you're a pip maintainer or triager, add "Fixes #NUMBER" below
+with the number of the issue assigned to you. -->
 
 ## PR Checklist:
 <!--- Go over all the following points, and put an `x` in all the boxes that apply. -->

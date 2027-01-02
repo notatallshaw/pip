@@ -1,0 +1,29 @@
+# GitHub allows up to ten linked issues per PR and ten assignees per issue.
+query CheckIssueAssignment($id: ID!) {
+  node(id: $id) {
+    ... on PullRequest {
+      state
+      repository {
+        id
+      }
+      author {
+        ... on Node {
+          id
+        }
+      }
+      closingIssuesReferences(first: 10) {
+        nodes {
+          state
+          repository {
+            id
+          }
+          assignees(first: 10) {
+            nodes {
+              id
+            }
+          }
+        }
+      }
+    }
+  }
+}

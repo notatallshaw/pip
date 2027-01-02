@@ -1,9 +1,7 @@
 ```{note}
 This section of the documentation is currently being written. The pip
-developers welcome your help to complete this documentation. If
-you're interested in helping out, please let us know in the
-[tracking issue](https://github.com/pypa/pip/issues/6583), or
-just submit a pull request and mention it in that tracking issue.
+developers welcome your help to complete this documentation. See
+{doc}`contributing` for how to propose a change.
 ```
 
 # Issue Triage
@@ -74,6 +72,14 @@ GitHub displays for first-time visitors to the repository
 **needs rebase or merge**
 
 : marks PRs that have merge conflicts
+
+Use these labels to ask another maintainer to review your pull request.
+
+**state: needs maintainer review**
+: You'll wait for another maintainer to approve before merging.
+
+**state: wants maintainer review**
+: You may merge if no one responds.
 
 ### Automation
 
@@ -148,6 +154,15 @@ The lifecycle of an issue (bug or support) generally looks like:
      progress can be made
    - actual issue was with another project or related to system
      configuration and pip cannot (or will not) be adapted for it
+
+### Assigning issues
+
+Assign an issue only once the contributor has explained why they want
+to work on it and you've agreed on the change. For a small fix, a
+sentence in the discussion may be enough.
+
+If the assignment check closed a pull request by mistake, check the
+issue link and assignment, then reopen the pull request.
 
 ### Requesting information
 
